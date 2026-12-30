@@ -2587,6 +2587,7 @@ pub(crate) mod tests {
             player_use: true,
             toss_speed: 0.0,
             min_ditch_speed: 0.0,
+            die_action: Default::default(),
             rows: Vec::new(),
             links: Vec::new(),
             turret: None,
@@ -2620,6 +2621,7 @@ pub(crate) mod tests {
             player_use: true,
             toss_speed: 0.0,
             min_ditch_speed: 0.0,
+            die_action: Default::default(),
             rows: vec![EntranceToSeatRow {
                 link_name: way,
                 can_enter: true,

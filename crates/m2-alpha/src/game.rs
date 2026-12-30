@@ -3542,6 +3542,7 @@ impl Game {
                 .scene
                 .people
                 .traffic(&cars, self.combat.damage_table.as_ref());
+            self.scene.people.shove(&world.physics, dt);
             // The cars that hit someone, as scene vehicles, for her
             // disguise ([`crate::npc::VEHICLE_HIT_GIVES_AWAY`]).
             let hits = std::mem::take(&mut self.scene.people.vehicle_hits);
@@ -4001,26 +4002,35 @@ impl Game {
         p.step(dt);
     }
 
-    /// The soldiers killed this tick leave what their death script picks,
-    /// what their template's `SpawnOnDeath`s name that is a pickup (as a
-    /// broken crate's do), and the weapons they carry that are pickups
-    /// themselves, where they fell: the `VZ Soldier`'s `Assault Rifle`
+    /// The soldiers killed this tick, on foot or in a seat, leave what their
+    /// death script picks, what their template's `SpawnOnDeath`s name that
+    /// is a pickup (as a broken crate's do), and the gun in their hands
+    /// ([`gun_dropped`]), where they fell: the `VZ Soldier`'s `Assault Rifle`
     /// (8000436f) has its own `Pickup` records (an equipment record of
     /// radius 1.5, and 8 `Assault Rifle Bullet`) and the ak47's model, so
     /// the rifle a soldier dropped lies there to be taken (PC data,
     /// 2026-10-09).
     fn drop_pickups(&mut self) {
-        let deaths = self.scene.people.take_deaths();
+        let on_foot = self.scene.people.take_deaths().into_iter();
+        let seated = std::mem::take(&mut self.scene.seat_deaths).into_iter();
+        let deaths: Vec<_> = on_foot
+            .map(|(at, spawn, who)| (at, spawn, who, false))
+            .chain(seated.map(|(at, who)| (at, None, Some(who), true)))
+            .collect();
         let Some(world) = &self.scene.world else {
             return;
         };
         let templates = &world.index.template_db;
-        for (at, spawn) in deaths {
+        for (at, spawn, who, seated) in deaths {
             // Their template, and its labels (the first contract's AT
-            // defenders are heavy rocket soldiers).
-            let template = spawn
-                .and_then(|e| world.index.spawns.iter().find(|s| s.entity == e))
-                .and_then(|s| s.template.as_deref());
+            // defenders are heavy rocket soldiers). Their own, not the
+            // layers' spawn's alone: one put out of a seat or made by the
+            // scripts has no spawn there, and a spawner's is another's.
+            let template = who.as_deref().or_else(|| {
+                spawn
+                    .and_then(|e| world.index.spawns.iter().find(|s| s.entity == e))
+                    .and_then(|s| s.template.as_deref())
+            });
             let id = template.and_then(|t| templates.id(t));
             let labels = id
                 .and_then(|id| templates.leavings.labels.get(&id))
@@ -4030,11 +4040,10 @@ impl Game {
                 heavy: is("HeavySoldier"),
                 rocket: is("RocketSoldier"),
                 machine_gun: is("MGSoldier"),
-                seated: false,
+                seated,
             };
-            // What the template names: its pickups on dying, and the
-            // weapons it carries, those with their own `Pickup` records
-            // dropped as they are.
+            // What the template names: its pickups on dying, and the gun
+            // in its hands.
             let mut left = template.map_or_else(Vec::new, |t| crate::mission::leaves(templates, t));
             let name_of = |t: u32| templates.by_id(t).map_or("?", |t| t.0);
             let equipment = id
@@ -4044,13 +4053,14 @@ impl Game {
                 .iter()
                 .map(|&w| format!("{} {}", name_of(w), crate::mission::records(templates, w)))
                 .collect();
-            let guns: Vec<_> = equipment
-                .iter()
-                .filter_map(|&w| crate::mission::pickup(templates, w))
+            let guns: Vec<_> = id
+                .and_then(|id| gun_dropped(templates, id))
+                .into_iter()
                 .collect();
             eprintln!(
-                "drop: a {} dies at {at:.1}; its template leaves [{}] and carries [{}]",
+                "drop: a {}{} dies at {at:.1}; its template leaves [{}] and carries [{}]",
                 template.unwrap_or("soldier"),
+                if seated { " in a seat" } else { "" },
                 left.iter()
                     .map(|l| name_of(l.template))
                     .collect::<Vec<_>>()
@@ -4074,9 +4084,12 @@ impl Game {
                 );
             }
             left.extend(guns);
-            if let Some(name) =
-                self.drops
-                    .on_death(soldier, Some(self.combat.grenades), self.combat.hp)
+            // The script is the soldiers': a car's civilian driver has none.
+            let scripted = !seated || template.and_then(crate::npc::faction_of).is_some();
+            if scripted
+                && let Some(name) =
+                    self.drops
+                        .on_death(soldier, Some(self.combat.grenades), self.combat.hp)
             {
                 match templates
                     .id(name)
@@ -8937,6 +8950,18 @@ fn vehicle_words(kind: &str, mass: f32) -> Vec<u32> {
     words
 }
 
+/// The gun a person of template `id` drops on dying, as a pickup.
+///
+/// From the 360 code: entering `Die`, `DieAnimatedRagdoll` or `Dead`, in
+/// whatever stance, so in a seat as well as on foot, a person who is no
+/// player drops the primary weapon of their inventory and nothing else of
+/// it (`WeaponUser_OnState` 0x82280FF8, 0x8228F170;
+/// [`m2_engine::tuning::primaries`]). It is only to be taken up if its
+/// template has a `Pickup` record.
+fn gun_dropped(templates: &m2_engine::world::Templates, id: u32) -> Option<crate::flights::Leaves> {
+    crate::mission::pickup(templates, *templates.primaries.get(&id)?)
+}
+
 /// Those put out of vehicle `v`'s (`vehicles[i]`) seats (`out`, by
 /// template and its own model) stand by its door, in the looks they had
 /// seated, and fight her or run from her (at `her`;
@@ -11855,6 +11880,51 @@ mod tests {
             velocity: Vec3::ZERO,
         };
         game.pursuers.send(kind, "Vza", "x".into(), arrival)
+    }
+
+    // Play test: a soldier no spawn of the layers' stands for dropped
+    // nothing. Put out of a vehicle and killed, he drops the gun in his
+    // hands and not what else he carries (0x8228F170).
+    #[test]
+    fn one_put_out_of_a_vehicle_drops_his_gun_and_only_that() {
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        let mut index = m2_engine::WorldIndex::default();
+        let db = &mut index.template_db;
+        for (id, name) in [(1, "VZ Heavy"), (2, "RPG"), (3, "Pistol")] {
+            db.names.insert(id, name.to_owned());
+        }
+        db.equipment.insert(1, vec![3, 2]);
+        db.primaries.insert(1, 2);
+        for id in [2, 3] {
+            let info = m2_engine::pickup::PickupInfo {
+                kind: m2_engine::pickup::EQUIPMENT,
+                radius: 1.5,
+                ammo: None,
+                rounds: 0,
+                gives: Vec::new(),
+                walked: Vec::new(),
+                heals: 0,
+                icon: None,
+                effect: None,
+            };
+            db.leavings.pickups.insert(id, info);
+        }
+        game.scene.world = Some(World::by_hand(index).unwrap());
+        let people = &mut game.scene.people;
+        people.set_hostile(["Vza"].into_iter().collect());
+        let at = Vec3::new(5.0, 0.0, 0.0);
+        assert!(people.put_out("VZ Heavy", Some(1), None, at, Vec3::ZERO));
+        let n = people.npcs.last_mut().unwrap();
+        assert!(n.soldier && n.spawn.is_none());
+        n.hurt(1000.0, Vec3::ZERO);
+        game.drop_pickups();
+        let left: Vec<_> = (game.scene.flights.pickups().iter())
+            .map(|p| p.what.template)
+            .collect();
+        assert_eq!(left, [2]);
+        // Once.
+        game.drop_pickups();
+        assert_eq!(game.scene.flights.pickups().len(), 1);
     }
 
     /// The car that takes a slot is not sunk, nor a wreck smoking, because

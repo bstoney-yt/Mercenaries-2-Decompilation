@@ -9739,6 +9739,7 @@ mod tests {
             player_use: true,
             toss_speed: -1.0,
             min_ditch_speed: 5.0,
+            die_action: Default::default(),
             rows: vec![
                 row(0x5a56_10d8, true, true),
                 row(0x004f_a930, true, false),

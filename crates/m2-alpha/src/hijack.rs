@@ -439,6 +439,53 @@ pub struct Rider {
     pub seat_idle: Option<m2_engine::seat_aim::SeatIdle>,
 }
 
+/// A vehicle's rider killed in their seat, while their death plays there
+/// ([`m2_engine::seats::DieAction`]).
+#[derive(Debug)]
+pub struct DyingRider {
+    pub rider: Rider,
+    /// Their template.
+    who: String,
+    action: m2_engine::seats::DieAction,
+    /// Their death's clip in the rig, and how much of it is left, seconds:
+    /// with none it is over at once.
+    clip: usize,
+    left: f32,
+    /// Where their clips' origin goes, and how it is turned: the
+    /// vehicle's model space, under the seat's carrying parts.
+    at: Vec3,
+    turn: Quat,
+}
+
+/// What of a dying rider's body is still to come after `dt` more seconds:
+/// `Some` left of the clip, `None` once it is over.
+fn death_left(left: f32, dt: f32) -> Option<f32> {
+    Some(left - dt).filter(|l| *l > 0.0)
+}
+
+/// Where the gun of a rider killed at `seat` (in the world) lies: on the
+/// ground beside their vehicle (at `at`, hull `(lo, hi)`), on their side
+/// of it. Invented: the 360 gives it a body of its own where it was held,
+/// thrown up at 2 m/s (0x8228F170, 0x820C77A4), and it lies where it
+/// lands; a pickup here has none, and on the seat it would hang in the
+/// air as the vehicle drives on.
+fn gun_lands(physics: &m2_engine::Physics, at: Mat4, (lo, hi): (Vec3, Vec3), seat: Vec3) -> Vec3 {
+    let p = at.inverse().transform_point3(seat);
+    let x = if p.x < (lo.x + hi.x) * 0.5 {
+        lo.x - GUN_CLEAR
+    } else {
+        hi.x + GUN_CLEAR
+    };
+    let from = at.transform_point3(Vec3::new(x, p.y.max(hi.y), p.z));
+    match physics.cast_ray(from, Vec3::NEG_Y, 30.0) {
+        Some((d, _)) => from - Vec3::Y * d,
+        None => at.transform_point3(Vec3::new(x, 0.0, p.z)),
+    }
+}
+
+/// How far off the hull a crewman's gun lies, metres (invented).
+const GUN_CLEAR: f32 = 0.4;
+
 /// Where a rider's clip goes on its seat (the vehicle's or prop's model
 /// space), posing their rig. On a seat idle seat ([`Rider::seat_idle`]):
 /// the aim clips by the turret's angles (`aim`: its yaw bone's place and
@@ -639,6 +686,20 @@ fn seat_idle_frame(
         ),
         started,
     )
+}
+
+/// The body of `r`, a `who` killed in their seat, leaves it where they
+/// are, limp from the pose they are in, at `velocity`. False when their
+/// kind isn't in.
+fn body_falls(game: &mut Game, who: &str, r: &Rider, velocity: Vec3) -> bool {
+    let world = game.scene.world.as_ref();
+    let model = world.and_then(|w| w.index.template_db.get(who)?.model);
+    let at = r.frame.transform_point3(Vec3::ZERO);
+    let ahead = r.frame.transform_vector3(Vec3::Z);
+    let facing = ahead.x.atan2(ahead.z);
+    let pose = r.rig.posed().0.iter().map(|m| r.frame * *m).collect();
+    let people = &mut game.scene.people;
+    people.fall_dead(who, model, r.outfit.clone(), (at, facing), (pose, velocity))
 }
 
 /// The seated death's actions: `InVehicle` `Die`, whose `Complete` goes
@@ -1370,15 +1431,133 @@ impl Hijacks {
         clips
     }
 
+    /// The rider in seat `seat` of vehicle `i` is killed there: their gun
+    /// falls ([`crate::scene::Scene::seat_deaths`]) and they die as the
+    /// seat's `SeatDieAction` says ([`m2_engine::seats::DieAction`]).
+    /// Ours: the seat counts as empty from here on, where the 360's rider
+    /// holds it until they are out of it.
+    fn rider_dies(&mut self, game: &mut Game, i: usize, seat: u32) {
+        let Some(v) = game.scene.vehicles.get_mut(i) else {
+            return;
+        };
+        let who = v
+            .crew
+            .iter()
+            .find(|(s, _)| seat_hash(s) == seat)
+            .map(|c| c.1.clone());
+        v.crew.retain(|(s, _)| seat_hash(s) != seat);
+        let action = v
+            .spec
+            .seating
+            .as_ref()
+            .and_then(|s| Some(s.seats[s.seat(seat)?].die_action))
+            .unwrap_or_default();
+        let hull = v.spec.hull;
+        let carry = v.spec.seat_carry(seat, v.turret, &v.aims);
+        let key = (v.spec.model, v.spec.label.to_ascii_lowercase(), seat);
+        let at =
+            v.id.zip(game.scene.world.as_ref())
+                .and_then(|(id, w)| Some((w.physics.vehicle_transform(id)?, &w.physics)));
+        let placed = game
+            .scene
+            .riders
+            .iter()
+            .position(|r| r.prop.is_none() && r.vehicle == i && r.seat == seat);
+        let (Some(who), Some((at, physics)), Some(p)) = (who, at, placed) else {
+            eprintln!(
+                "rider: vehicle {i}'s {seat:08x} rider is killed, not in play: the seat empties"
+            );
+            return;
+        };
+        let mut r = game.scene.riders.remove(p);
+        let from = r.frame.transform_point3(Vec3::ZERO);
+        let lies = gun_lands(physics, at, hull, from);
+        game.scene.seat_deaths.push((lies, who.clone()));
+        // Where his clips' origin is now, a gunner's turned with his gun.
+        let playing = r.rig.animator.current().map_or(0, |c| c.0);
+        let (_, turn, place) = ((at * carry).inverse()
+            * r.frame
+            * Mat4::from_translation(-seat_offset(&r.rig, playing)))
+        .to_scale_rotation_translation();
+        let clip = action.plays().and_then(|a| {
+            let State::Ready(loaded) = &self.state else {
+                return None;
+            };
+            let set = self.rider_seats.get(&key).copied().flatten()?.set;
+            seat_action_clip(&loaded.clips, Some(seat), set, a)
+        });
+        let bound = clip.and_then(|c| self.rider_bind(game, c, r.kind));
+        let (mut index, mut left) = (playing, 0.0);
+        if let (Some(b), Some(a)) = (bound, action.plays()) {
+            left = b.info.duration;
+            let mut clips = r.rig.clips.to_vec();
+            index = clips.len();
+            clips.push(b);
+            r.rig.clips = std::sync::Arc::new(clips);
+            r.rig.seat_blend = None;
+            r.rig
+                .animator
+                .play_action(index, true, m2_assets::name_hash(a));
+        }
+        eprintln!(
+            "rider: vehicle {i}'s {seat:08x} rider, a {who}, is killed: {action:?}, clip {clip:08x?} \
+             of {left:.2} s"
+        );
+        game.scene.dying_riders.push(DyingRider {
+            rider: r,
+            who,
+            action,
+            clip: index,
+            left,
+            at: place,
+            turn,
+        });
+    }
+
+    /// Plays the deaths of those killed in their seats, and when one is
+    /// over leaves their body where the seat's action leaves one: limp
+    /// from the pose they died in. A vehicle wrecked or gone ends it early
+    /// (inferred).
+    fn step_dying(&mut self, game: &mut Game, dt: f32) {
+        for mut d in std::mem::take(&mut game.scene.dying_riders) {
+            let now = game
+                .scene
+                .vehicles
+                .get(d.rider.vehicle)
+                .filter(|v| !v.wrecked)
+                .zip(game.scene.world.as_ref())
+                .and_then(|(v, w)| {
+                    let id = v.id?;
+                    let carry = v.spec.seat_carry(d.rider.seat, v.turret, &v.aims);
+                    let at = w.physics.vehicle_transform(id)?;
+                    Some((at * carry, w.physics.vehicle_velocity(id)))
+                });
+            if let (Some((at, _)), Some(left)) = (now, death_left(d.left, dt)) {
+                d.left = left;
+                d.rider.rig.advance(dt);
+                d.rider.frame = at * seat_frame(d.at, d.turn, seat_offset(&d.rider.rig, d.clip));
+                game.scene.dying_riders.push(d);
+                continue;
+            }
+            let body = d.action.leaves_body()
+                && body_falls(game, &d.who, &d.rider, now.map_or(Vec3::ZERO, |n| n.1));
+            eprintln!(
+                "rider: the {} killed in vehicle {}'s {:08x} is out of the seat: {}",
+                d.who,
+                d.rider.vehicle,
+                d.rider.seat,
+                if body { "their body falls" } else { "gone" }
+            );
+        }
+    }
+
     fn seat_riders(&mut self, game: &mut Game, dt: f32) {
-        // Riders her rounds killed leave their seats
+        // Riders her rounds killed die in their seats
         // ([`crate::combat::Combat::round_into_riders`]).
         for (i, seat) in std::mem::take(&mut game.combat.rider_kills) {
-            if let Some(v) = game.scene.vehicles.get_mut(i) {
-                v.crew.retain(|(s, _)| seat_hash(s) != seat);
-                eprintln!("rider: vehicle {i}'s {seat:08x} rider is killed; the seat empties");
-            }
+            self.rider_dies(game, i, seat);
         }
+        self.step_dying(game, dt);
         let mut riders = std::mem::take(&mut game.scene.riders);
         let mut tally = RiderTally::default();
         let here = game.focus();
@@ -1805,13 +1984,14 @@ impl Hijacks {
             .find(|c| c.1 == rider)
             .map(|c| c.2.clone());
         let at = r.frame.transform_point3(Vec3::ZERO);
-        let ahead = r.frame.transform_vector3(Vec3::Z);
+        // His gun falls like any soldier's. From the 360's data: every
+        // emplaced gun's seat is `SeatDieAction` 2, out at once and limp.
         let fell = who.as_ref().is_some_and(|who| {
-            let world = game.scene.world.as_ref();
-            let model = world.and_then(|w| w.index.template_db.get(who)?.model);
-            let facing = ahead.x.atan2(ahead.z);
-            let people = &mut game.scene.people;
-            people.fall_dead(who, model, r.outfit.clone(), at, facing)
+            game.scene.seat_deaths.push((
+                at - r.frame.transform_vector3(Vec3::Z) * GUN_CLEAR,
+                who.clone(),
+            ));
+            body_falls(game, who, r, Vec3::ZERO)
         });
         eprintln!(
             "rider: {} ({rider:#x}), gunner of emplaced gun {:#x}, is killed at {at:.1}; the gun \
@@ -1824,13 +2004,18 @@ impl Hijacks {
     /// Forgets the parts set, doors and riders' looks of the vehicles whose
     /// slot another has taken: the new one is dressed for itself, its doors
     /// as it was made.
-    fn forget_reused(&mut self, scene: &crate::scene::Scene) {
+    fn forget_reused(&mut self, scene: &mut crate::scene::Scene) {
+        let mut forgotten = Vec::new();
         for i in scene.reused_since(&mut self.reused_seen) {
             self.dressed.retain(|d| d.0 != i);
             self.doors.retain(|d, _| d.0 != i);
             self.rider_looks.retain(|l, _| l.0 != i);
+            forgotten.push(i);
             self.told_bike = self.told_bike.filter(|&b| b != i);
         }
+        scene
+            .dying_riders
+            .retain(|d| !forgotten.contains(&d.rider.vehicle));
     }
 
     /// While she drives (and no hijack plays), she sits in the driver's
@@ -1838,7 +2023,7 @@ impl Hijacks {
     /// tilted with the vehicle. Runs after the game's tick, like
     /// [`place`](Self::place).
     pub fn seat(&mut self, game: &mut Game, dt: f32) {
-        self.forget_reused(&game.scene);
+        self.forget_reused(&mut game.scene);
         let State::Ready(loaded) = &self.state else {
             return;
         };
@@ -4347,6 +4532,150 @@ pub(crate) mod tests {
         let mission = Mission::new(GameData::default(), "Jennifer", [0.0; 3]).unwrap();
         let clips = ClipTimes::default();
         Hijacks::with(State::Ready(Box::new(Loaded { mission, clips })), None)
+    }
+
+    /// A game with a world, in it a jeep with a driver's seat (0,
+    /// `SeatDieAction` 0) and a gunner's (1), a `VZ Soldier` in each, whose
+    /// rifle is a pickup.
+    fn crewed_jeep() -> Game {
+        use m2_engine::seats::{DieAction, Seat as SeatRecord, VehicleSeats};
+        let mut game = Play::new(&[]).game;
+        let mut index = m2_engine::WorldIndex::default();
+        let db = &mut index.template_db;
+        let (soldier, rifle, grenade) = (1u32, 2u32, 3u32);
+        for (id, name) in [
+            (soldier, "VZ Soldier"),
+            (rifle, "Rifle"),
+            (grenade, "Grenade"),
+        ] {
+            db.names.insert(id, name.to_owned());
+        }
+        db.equipment.insert(soldier, vec![grenade, rifle]);
+        db.primaries.insert(soldier, rifle);
+        for id in [rifle, grenade] {
+            let info = m2_engine::pickup::PickupInfo {
+                kind: m2_engine::pickup::EQUIPMENT,
+                radius: 1.5,
+                ammo: None,
+                rounds: 0,
+                gives: Vec::new(),
+                walked: Vec::new(),
+                heals: 0,
+                icon: None,
+                effect: None,
+            };
+            db.leavings.pickups.insert(id, info);
+        }
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        world.physics = crate::npc::tests::ground();
+        let seat = |name: &str, die_action| SeatRecord {
+            name: m2_assets::name_hash(name),
+            hardpoint: None,
+            driver: name == "seat_driver",
+            gunner: name != "seat_driver",
+            hijackable: true,
+            player_use: true,
+            toss_speed: 0.0,
+            min_ditch_speed: 0.0,
+            die_action,
+            rows: Vec::new(),
+            links: Vec::new(),
+            turret: None,
+            flags: Default::default(),
+            camera: None,
+        };
+        let spec = crate::npc::tests::tank(Default::default()).with_seating(Some(
+            std::sync::Arc::new(VehicleSeats {
+                seats: vec![
+                    seat("seat_driver", DieAction::AnimThenDisappear),
+                    seat("seat_gunner", DieAction::AnimThenRagdoll),
+                ],
+                ..Default::default()
+            }),
+        ));
+        let id = (world.physics).add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let mut v = crate::traffic::tests::parked(spec, id, 0x50);
+        let who = "VZ Soldier".to_owned();
+        v.crew = vec![
+            ("seat_driver".to_owned(), who.clone()),
+            ("seat_gunner".to_owned(), who),
+        ];
+        game.scene.vehicles = vec![v];
+        game.scene.world = Some(world);
+        let kind = crate::npc::tests::kind("vz_hum_soldier", false);
+        let rig = kind.rig.clone();
+        game.scene.people.add_kind(kind);
+        for (name, x) in [("seat_driver", 0.5), ("seat_gunner", -0.5)] {
+            game.scene.riders.push(Rider {
+                vehicle: 0,
+                prop: None,
+                guid: None,
+                seat: m2_assets::name_hash(name),
+                kind: 0,
+                rig: rig.clone(),
+                outfit: Vec::new(),
+                frame: Mat4::from_translation(Vec3::new(x, 1.0, 0.0)),
+                body: m2_engine::weapons::SeatedBody::READ,
+                seat_idle: None,
+            });
+        }
+        game
+    }
+
+    // Play test: soldiers shot out of a jeep vanished without a body, and
+    // none dropped his gun. The gunner's seat leaves his body
+    // (`SeatDieAction` 1, 0x82287EC0), the driver's (0) does not, and each
+    // drops the gun in his hands and nothing else (0x82280FF8).
+    #[test]
+    fn a_jeeps_crew_shot_in_their_seats_drop_their_guns_and_the_gunner_his_body() {
+        for (seat, bodies) in [("seat_driver", 0), ("seat_gunner", 1)] {
+            let mut game = crewed_jeep();
+            let hash = m2_assets::name_hash(seat);
+            game.combat.rider_kills.push((0, hash));
+            ready().seat(&mut game, 1.0 / 60.0);
+            let v = &game.scene.vehicles[0];
+            assert!(v.crew.iter().all(|(s, _)| s != seat) && v.crew.len() == 1);
+            assert_eq!(game.scene.people.npcs.len(), bodies, "{seat}");
+            assert!(game.scene.people.npcs.iter().all(|n| !n.alive));
+            assert!(
+                game.scene.dying_riders.is_empty(),
+                "no clip here: over at once"
+            );
+            game.step(Default::default(), 1.0 / 60.0);
+            let guns: Vec<_> = game.scene.flights.pickups().to_vec();
+            assert_eq!(guns.len(), 1, "{seat}: {guns:?}");
+            assert_eq!(guns[0].what.template, 2, "his rifle, not his grenade");
+            // On the ground at his side of the hull, within her reach.
+            let (at, hull) = (guns[0].at, v_hull(&game));
+            assert!(at.y < 0.3 && at.x.abs() > hull.1.x && at.x.abs() < hull.1.x + 1.0);
+            assert_eq!(at.x > 0.0, seat == "seat_driver");
+        }
+    }
+
+    fn v_hull(game: &Game) -> (Vec3, Vec3) {
+        game.scene.vehicles[0].spec.hull
+    }
+
+    // A death's clip runs its length in the seat, then the body comes.
+    #[test]
+    fn a_seated_death_lasts_as_long_as_its_clip() {
+        let mut game = crewed_jeep();
+        let mut h = ready();
+        game.combat
+            .rider_kills
+            .push((0, m2_assets::name_hash("seat_gunner")));
+        for (i, seat) in std::mem::take(&mut game.combat.rider_kills) {
+            h.rider_dies(&mut game, i, seat);
+        }
+        game.scene.dying_riders[0].left = 0.5;
+        for _ in 0..4 {
+            h.step_dying(&mut game, 0.1);
+            assert!(game.scene.people.npcs.is_empty());
+        }
+        assert_eq!(game.scene.dying_riders.len(), 1, "still in the seat");
+        h.step_dying(&mut game, 0.11);
+        assert!(game.scene.dying_riders.is_empty());
+        assert_eq!(game.scene.people.npcs.len(), 1);
     }
 
     /// The jeep that takes the slot of another of its model (a Retry's) is

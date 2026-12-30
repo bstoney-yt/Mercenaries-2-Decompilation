@@ -2314,6 +2314,15 @@ pub struct Npc {
     death_posted: bool,
     /// Killed since [`People::take_deaths`] last looked.
     died: bool,
+    /// Their template's name, where known: a spawner's pick's own, and of
+    /// those with no spawn of the layers' too (put out of a seat).
+    pub template: Option<String>,
+    /// The pose (nodes, in the world) their body goes limp from: that of
+    /// the seat they were killed in ([`People::fall_dead`]). `None`: as
+    /// they stand.
+    fall_from: Option<Vec<Mat4>>,
+    /// What a vehicle moved them at last update ([`People::shove`]), m/s.
+    shoved: Vec3,
     /// Turning done standing still lately, radians, fading by half every
     /// [`SPIN_FADE`] seconds (for checking: someone spinning on the spot).
     spun: f32,
@@ -2826,6 +2835,9 @@ impl Npc {
             shouted: false,
             closing_in_said: false,
             died: false,
+            template: None,
+            fall_from: None,
+            shoved: Vec3::ZERO,
             kind,
             soldier: spawn.is_some(),
             character: Character::new(at),
@@ -8453,6 +8465,7 @@ impl People {
         let mut n = Npc::new(kind, &self.kinds[kind].rig, at, 0.0, brain, Some(guid));
         n.outfit = self.dress_as(kind, template);
         n.soldier = true;
+        n.template = Some(template.to_owned());
         n.faction = faction_of(template);
         (n.gun, n.launcher) = self.weapons_of(kind, template);
         eprintln!("people: the scripts' {template} ({guid:#x}) comes into play at {at:.1}");
@@ -10152,6 +10165,7 @@ impl People {
         );
         n.outfit = outfit.unwrap_or_else(|| self.dress_as(kind, template));
         n.put_out = true;
+        n.template = Some(template.to_owned());
         if let Some(f) = faction_of(template).filter(|f| self.fights_for(f)) {
             n.faction = Some(f);
             n.soldier = true;
@@ -10162,11 +10176,12 @@ impl People {
         true
     }
 
-    /// A gunner of template `template` killed on an emplaced gun: his body
-    /// goes down where he sat, `at`, facing `facing`, in his looks. Ours in
-    /// how it falls (limp at once); that a dead rider leaves the seat is
-    /// the 360's (0x822A5D98). His death is told apart
-    /// ([`crate::scene::Scene::gunners_killed`]).
+    /// Someone of template `template` killed in a seat that leaves a body
+    /// ([`m2_engine::seats::DieAction::leaves_body`]): it goes limp where
+    /// they sat, `at`, facing `facing`, in their looks, from the pose
+    /// (nodes, in the world) they died in, at `velocity` (inferred: the
+    /// vehicle's). Their death is told apart (an emplaced gunner's:
+    /// [`crate::scene::Scene::gunners_killed`]).
     /// A foe counts as a soldier here ([`put_out`](Self::put_out)), but his is
     /// no death of [`take_deaths`](Self::take_deaths): one killed in a seat
     /// leaves no pickup ([`crate::drops`], from the game's `Soldier` script).
@@ -10175,13 +10190,15 @@ impl People {
         template: &str,
         model: Option<u32>,
         outfit: Vec<bool>,
-        at: Vec3,
-        facing: f32,
+        (at, facing): (Vec3, f32),
+        (pose, velocity): (Vec<Mat4>, Vec3),
     ) -> bool {
         let made = self.put_out(template, model, Some(outfit), at, at);
         if let Some(n) = self.npcs.last_mut().filter(|_| made) {
             n.facing = facing;
-            n.no_casualty(|n| n.hurt(n.hp + 1.0, Vec3::ZERO));
+            n.landed = true;
+            n.no_casualty(|n| n.hurt(n.hp + 1.0, velocity));
+            n.fall_from = Some(pose).filter(|p| p.len() == n.rig.skeleton.parents.len());
             n.killed_by_her = false;
             n.hurt_by_her = false;
             n.died = false;
@@ -11017,7 +11034,10 @@ impl People {
                 None => {
                     let (nodes, _) = npc.rig.posed();
                     let body = npc.model_matrix();
-                    let world: Vec<Mat4> = nodes.iter().map(|m| body * *m).collect();
+                    let world: Vec<Mat4> = npc
+                        .fall_from
+                        .take()
+                        .unwrap_or_else(|| nodes.iter().map(|m| body * *m).collect());
                     let id = physics.add_ragdoll_named(
                         &npc.rig.skeleton.name_hashes,
                         &npc.rig.skeleton.parents,
@@ -11156,7 +11176,8 @@ impl People {
                     };
                     let touch = m2_engine::run_over::Touch {
                         person_mass: PERSON_MASS,
-                        person_velocity: n.character.velocity,
+                        // One the hull already takes along moves with it.
+                        person_velocity: n.character.velocity + n.shoved,
                         body_mass: mass,
                         body_velocity: velocity,
                         normal,
@@ -11183,10 +11204,9 @@ impl People {
                         continue;
                     }
                     let push = velocity * 1.1 + Vec3::Y * (2.0 + speed * 0.15);
-                    // The proxy is pushed out of the hull's way: its speed
-                    // along the normal made at least the vehicle's
-                    // (inferred: the character proxy's interaction with a
-                    // body moving into it).
+                    // Thrown on at least at the vehicle's speed along the
+                    // normal (inferred: what their proxy had when the
+                    // ragdoll takes over from it).
                     let along = normal.dot(n.character.velocity);
                     let closing = normal.dot(velocity);
                     if closing > along {
@@ -11286,6 +11306,28 @@ impl People {
         self.deeds.extend(deeds);
         self.remark_struck(&struck);
         killed
+    }
+
+    /// Vehicles moving into people take them along, however slowly
+    /// ([`Physics::shove_by_vehicles`]); after
+    /// [`traffic`](Self::traffic), whose hits go by how they moved before.
+    /// Not the limp (no proxy: their body meets the hull itself), nor
+    /// those riding or held in a seat; those about to go limp still are.
+    pub fn shove(&mut self, physics: &Physics, dt: f32) {
+        for n in &mut self.npcs {
+            n.shoved = Vec3::ZERO;
+            let riding = n.seat.is_some()
+                || n.using
+                    .as_ref()
+                    .is_some_and(|(_, phase)| !matches!(phase, UsePhase::Walk(_)));
+            let up = n.alive && n.down.is_none();
+            let falling = n.fall_from.is_none() && (n.fling.is_some() || n.dying.is_some());
+            if n.landed && n.ragdoll.is_none() && !riding && (up || falling) {
+                n.shoved = physics
+                    .shove_by_vehicles(&mut n.character, dt)
+                    .unwrap_or_default();
+            }
+        }
     }
 
     /// Who shouts this tick: a soldier the first tick they are on alert,
@@ -12203,14 +12245,14 @@ impl People {
         self.killed = killed.into_iter().collect();
     }
 
-    /// Soldiers killed since the last call: where each fell and the
-    /// layer entity that placed them.
-    pub fn take_deaths(&mut self) -> Vec<(Vec3, Option<u32>)> {
+    /// Soldiers killed since the last call: where each fell, the layer
+    /// entity that placed them and their template.
+    pub fn take_deaths(&mut self) -> Vec<(Vec3, Option<u32>, Option<String>)> {
         self.npcs
             .iter_mut()
             .filter_map(|n| {
                 (std::mem::take(&mut n.died) && n.soldier)
-                    .then_some((n.character.position, n.spawn))
+                    .then(|| (n.character.position, n.spawn, n.template.clone()))
             })
             .collect()
     }
@@ -13265,6 +13307,7 @@ impl People {
             // list with soldiers in it is no soldier (before, all were of
             // the first entry's army).
             let pick = listed.and_then(|i| s.list.get(i)).map(|p| p.0.as_str());
+            npc.template = pick.or(s.template.as_deref()).map(str::to_owned);
             npc.faction = match pick {
                 Some(t) => faction_of(t),
                 None => [s.template.as_deref(), Some(s.name.as_str())]
@@ -18718,6 +18761,47 @@ pub(crate) mod tests {
         assert!(people.npcs[0].alive);
     }
 
+    // Play test: soldiers run over passed through the jeep. A tank coming
+    // at one under the 6 m/s that hurts pushes him along before it.
+    #[test]
+    fn a_slow_vehicle_pushes_people_and_does_not_pass_through_them() {
+        const DT: f32 = 1.0 / 60.0;
+        let mut physics = ground();
+        let spec = tank(Default::default());
+        let hull = spec.hull;
+        let id = physics.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let mut people = People::default();
+        let mut n = Npc::new(
+            0,
+            &rig(),
+            Vec3::new(0.3, 0.05, 4.5),
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(1),
+        );
+        n.landed = true;
+        people.npcs.push(n);
+        let velocity = Vec3::Z * 4.0;
+        for _ in 0..120 {
+            physics.set_vehicle_velocity(id, velocity);
+            physics.step(DT);
+            let n = &mut people.npcs[0].character;
+            physics.move_character(n, Vec3::ZERO, None, DT);
+            let at = physics.vehicle_transform(id).unwrap();
+            people.traffic(&[(at, velocity, hull, 1000.0)], None);
+            people.shove(&physics, DT);
+        }
+        let nose = physics.vehicle_transform(id).unwrap().w_axis.z + hull.1.z;
+        let n = &people.npcs[0];
+        assert!(
+            n.character.position.z > nose,
+            "{} of {nose}",
+            n.character.position
+        );
+        assert!(n.alive && n.down.is_none() && n.hp == n.most_hp);
+        assert!(n.shoved.z > 3.0, "taken along at {}", n.shoved);
+    }
+
     // With the damage table, a car hurts by the 360's proxy contact
     // ([`m2_engine::run_over`]) times their row's `Car` cell: nothing
     // under 6 m/s of closing; at 8 m/s two tonnes knock a `Human` (3x)
@@ -19000,7 +19084,13 @@ pub(crate) mod tests {
         let mut people = People::default();
         people.add_kind(kind("VZ Soldier", true));
         let at = Vec3::new(2.0, 1.0, 0.0);
-        assert!(people.fall_dead("VZ Soldier", Some(1), vec![true], at, 0.5));
+        assert!(people.fall_dead(
+            "VZ Soldier",
+            Some(1),
+            vec![true],
+            (at, 0.5),
+            Default::default()
+        ));
         let n = &people.npcs[0];
         assert!(!n.alive && !n.killed_by_her && n.spawn.is_none());
         assert_eq!(n.character.position, at);
@@ -19017,7 +19107,13 @@ pub(crate) mod tests {
         people.kinds[0].gun = Some(rifle());
         people.set_hostile(["Vza"].into_iter().collect());
         let at = Vec3::new(2.0, 1.0, 0.0);
-        assert!(people.fall_dead("VZ Soldier", Some(1), vec![true], at, 0.5));
+        assert!(people.fall_dead(
+            "VZ Soldier",
+            Some(1),
+            vec![true],
+            (at, 0.5),
+            Default::default()
+        ));
         assert_eq!(people.npcs.len(), 1);
         let n = &people.npcs[0];
         assert!(!n.alive && !n.flees() && !n.alert);
