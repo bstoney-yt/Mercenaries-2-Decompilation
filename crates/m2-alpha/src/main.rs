@@ -168,6 +168,7 @@ mod spawn_log;
 mod spray_check;
 mod startup;
 mod strikes;
+mod structure_check;
 mod subtitles;
 mod support;
 mod support_press;
@@ -658,6 +659,9 @@ struct Options {
     jump_check: bool,
     /// `--low-roof-check`: swum in under a quay ([`low_roof_check`]).
     low_roof_check: bool,
+    /// `--structure-check`: what each kind of structure loses to each
+    /// weapon class, against the damage table ([`structure_check`]).
+    structure_check: bool,
     /// `--drown-check` with `--mission --skip-to OilCon020`: who dies in
     /// deep water and who swims ([`drown_check`]).
     drown_check: bool,
@@ -1699,6 +1703,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--marker-test" => o.marker_test = true,
             "--jump-check" => o.jump_check = true,
             "--low-roof-check" => o.low_roof_check = true,
+            "--structure-check" => o.structure_check = true,
             "--drown-check" => o.drown_check = true,
             "--walk-check" => o.walk_check = true,
             "--walk-seconds" => o.walk_seconds = Some(value()?.parse()?),
@@ -4480,6 +4485,16 @@ fn screenshot_scene(
     } else if options.low_roof_check && game.on_foot && game.scene.player.is_some() {
         let mut i = 0u32;
         low_roof_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
+    } else if options.structure_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        structure_check::run(&mut game, tick, |game, intent| {
             game.step(intent, tick);
             i += 1;
             if i.is_multiple_of(30) {
