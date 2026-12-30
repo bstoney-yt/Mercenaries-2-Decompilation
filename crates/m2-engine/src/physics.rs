@@ -180,7 +180,7 @@ struct HavokFriction<'a> {
 }
 
 impl r::PhysicsHooks for HavokFriction<'_> {
-    /// Loose pieces of one object never meet each other; any others meet
+    /// One object's own bodies never meet each other; any others meet
     /// by their groups ([`filtered_apart`]).
     fn filter_contact_pair(&self, context: &r::PairFilterContext) -> Option<r::SolverFlags> {
         let (Some(a), Some(b)) = (
@@ -317,7 +317,8 @@ fn max_speed_fade(top: f32, speed: f32) -> f32 {
     ((top - speed.abs()) / (0.1 * top).max(1e-3)).clamp(0.0, 1.0)
 }
 
-/// Whether two colliders are of one object's system group, so never meet.
+/// Whether two colliders are of one object's system group, so never meet:
+/// a broken model's pieces, a tank's hull, turret and gun.
 ///
 /// From the 360 code: the world's group filter (0x824CD1A0) refuses a
 /// pair whose filter words (system group in the top 16 bits) share a
@@ -8575,6 +8576,25 @@ impl Physics {
                 }
             }
         }
+        // One object, one system group ([`filtered_apart`]): its turret and
+        // gun never meet its hull. From the 360 code, as there; inferred
+        // for these: that their records pick the group nearly all do (0).
+        // Before, a gun inside its hull met it, and each step
+        // [`change_masses_at_cars`](Self::change_masses_at_cars) took the
+        // gun for a loose body and pushed both the same way.
+        if let Some(h) = &hinge {
+            let system = self.new_system();
+            let parts = [Some(body), Some(h.body), h.gun.as_ref().map(|g| g.body)];
+            for b in parts.into_iter().flatten() {
+                let colliders = (self.world.bodies.get(b)).map(|b| b.colliders().to_vec());
+                for c in colliders.unwrap_or_default() {
+                    if let Some(c) = self.world.colliders.get_mut(c) {
+                        c.user_data = system;
+                        c.set_active_hooks(c.active_hooks() | r::ActiveHooks::FILTER_CONTACT_PAIRS);
+                    }
+                }
+            }
+        }
         let own = CarHandling {
             top: spec.tuning.max_speed.unwrap_or(top),
             reverse_top: match spec.tuning.engine {
@@ -9247,6 +9267,25 @@ impl Physics {
         let q = Quat::from_array(hull.position().rotation.to_array()).inverse()
             * Quat::from_array(turret.position().rotation.to_array());
         Some(2.0 * q.y.atan2(q.w))
+    }
+
+    /// How far a vehicle's turret and gun on bodies of their own are off
+    /// their hinges, the further of the two, metres; `None` for one without
+    /// (for the checks).
+    pub fn hinges_off(&self, id: VehicleId) -> Option<f32> {
+        let v = self.vehicles.get(id.0).and_then(Option::as_ref)?;
+        let h = v.hinge.as_ref()?;
+        let w = &self.world;
+        let gun = h.gun.as_ref().map(|g| (h.body, g.body));
+        let pairs = std::iter::once((v.controller.chassis, h.body)).chain(gun);
+        pairs
+            .flat_map(|(a, b)| w.impulse_joints.joints_between(a, b))
+            .filter_map(|(_, j)| {
+                let on = |h, at| Some(vec3(w.bodies.get(h)?.position().transform_point(at)));
+                let first = on(j.body1(), j.data.local_anchor1())?;
+                Some(first.distance(on(j.body2(), j.data.local_anchor2())?))
+            })
+            .reduce(f32::max)
     }
 
     /// An AI pilot's stick messages for a helicopter
@@ -10274,10 +10313,13 @@ impl Physics {
             body.set_linear_damping(m.linear_damping);
             body.set_angular_damping(m.angular_damping);
             let old: Vec<_> = body.colliders().to_vec();
-            let groups = old
+            // Its system group too ([`filtered_apart`]): an object keeps its
+            // groups through rebuilds (0x8216C428), and here its turret and
+            // gun stay on the wreck.
+            let kept = old
                 .first()
                 .and_then(|&h| self.world.colliders.get(h))
-                .map(|c| c.collision_groups());
+                .map(|c| (c.collision_groups(), c.user_data, c.active_hooks()));
             let chassis = v.controller.chassis;
             for h in old {
                 self.bumpers.remove(&h);
@@ -10295,8 +10337,11 @@ impl Physics {
                 let mut c = r::ColliderBuilder::new(shape)
                     .friction(m.friction)
                     .friction_combine_rule(r::CoefficientCombineRule::Min);
-                if let Some(g) = groups {
-                    c = c.collision_groups(g);
+                if let Some((groups, system, hooks)) = kept {
+                    c = c
+                        .collision_groups(groups)
+                        .user_data(system)
+                        .active_hooks(hooks);
                 }
                 let c = if i == 0 {
                     c.mass_properties(mass)
@@ -10506,36 +10551,73 @@ impl Physics {
         }
     }
 
-    /// Puts a vehicle at `position` facing `rotation`, at rest (for the
-    /// offscreen checks).
+    /// Puts a vehicle at `position` facing `rotation`, at rest: its hull,
+    /// and its turret and gun as they stand on it.
+    ///
+    /// From the 360 code: an object's transform set (0x82181D78, its physics
+    /// actor's +0x84) goes to its main body, and each of its other bodies is
+    /// moved by what that one was. Before, only the hull was put here.
+    /// VzaCon001's AMX30, brought 1.8 m up to a delivery's hook, was doing
+    /// 41 m/s a second later (2026-12-29); a stand-in tank brought up as far
+    /// had its gun left inside the hull and was thrown at 58 m/s. At rest is
+    /// the port's own.
     pub fn place_vehicle(&mut self, id: VehicleId, position: Vec3, rotation: Quat) {
         self.let_go_vehicle(id);
         let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
             return;
         };
-        if let Some(body) = self.world.bodies.get_mut(v.controller.chassis) {
-            body.set_position(pose(position, rotation.normalize()), true);
-            body.set_linvel(vector(Vec3::ZERO), true);
-            body.set_angvel(vector(Vec3::ZERO), true);
+        let hinge = v.hinge.as_ref();
+        let bodies = std::iter::once(v.controller.chassis)
+            .chain(hinge.map(|h| h.body))
+            .chain(hinge.and_then(|h| h.gun.as_ref()).map(|g| g.body));
+        let to = pose(position, rotation.normalize());
+        let Some(was) = (self.world.bodies.get(v.controller.chassis)).map(|b| *b.position()) else {
+            return;
+        };
+        for h in bodies {
+            if let Some(body) = self.world.bodies.get_mut(h) {
+                let on_hull = was.inv_mul(body.position());
+                body.set_position(to * on_hull, true);
+                body.set_linvel(vector(Vec3::ZERO), true);
+                body.set_angvel(vector(Vec3::ZERO), true);
+            }
         }
     }
 
-    /// Turns an overturned vehicle upright where it is.
+    /// Turns an overturned vehicle upright where it is: its hull, and its
+    /// turret and gun as they stand on it. Invented: how the original rights
+    /// one was not found.
+    ///
+    /// Inferred: that its turret and gun come along. From the 360 code, a
+    /// tank's transform set (0x82181D78, its physics actor's +0x84) takes
+    /// each of its other bodies by what its main one was moved, but nothing
+    /// was found that rights a vehicle by it. Before, they stayed 1.5 m under
+    /// its hull as they lay, and their joints threw it about.
     pub fn right_vehicle(&mut self, id: VehicleId) {
         let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
             return;
         };
-        if let Some(body) = self.world.bodies.get_mut(v.controller.chassis) {
-            let p = *body.position();
-            let forward = p.rotation * r::Vector::Z;
-            let yaw = forward.x.atan2(forward.z);
-            let t = p.translation + r::Vector::Y * 1.5;
-            body.set_position(
-                r::Pose::from_parts(t, r::Rotation::from_rotation_y(yaw)),
-                true,
-            );
-            body.set_linvel(r::Vector::ZERO, true);
-            body.set_angvel(r::Vector::ZERO, true);
+        let chassis = v.controller.chassis;
+        let hinge = v.hinge.as_ref();
+        let parts = std::iter::once(chassis)
+            .chain(hinge.map(|h| h.body))
+            .chain(hinge.and_then(|h| h.gun.as_ref()).map(|g| g.body));
+        let Some(was) = self.world.bodies.get(chassis).map(|b| *b.position()) else {
+            return;
+        };
+        let forward = was.rotation * r::Vector::Z;
+        let yaw = forward.x.atan2(forward.z);
+        let to = r::Pose::from_parts(
+            was.translation + r::Vector::Y * 1.5,
+            r::Rotation::from_rotation_y(yaw),
+        );
+        for h in parts {
+            if let Some(body) = self.world.bodies.get_mut(h) {
+                let on_hull = was.inv_mul(body.position());
+                body.set_position(to * on_hull, true);
+                body.set_linvel(r::Vector::ZERO, true);
+                body.set_angvel(r::Vector::ZERO, true);
+            }
         }
     }
 
@@ -13189,6 +13271,8 @@ mod delivery_tests;
 mod head_on_tests;
 #[cfg(test)]
 mod heli_path_tests;
+#[cfg(test)]
+mod righting_tests;
 
 #[cfg(test)]
 mod tests {

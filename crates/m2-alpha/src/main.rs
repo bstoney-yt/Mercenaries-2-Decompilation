@@ -73,6 +73,7 @@ mod combat;
 mod config;
 mod coop;
 mod cover;
+mod crew_gun_check;
 mod death;
 mod decal_draw;
 mod destruct;
@@ -143,8 +144,10 @@ mod puppet;
 mod pursuers;
 mod raw;
 mod reinforce;
+mod requests;
 mod ride;
 mod ridehijack;
+mod right_tank_check;
 mod roads;
 mod round_check;
 mod route;
@@ -154,6 +157,7 @@ mod scenes;
 mod sea_check;
 mod shell;
 mod shopcheck;
+mod slung_tank_check;
 mod social;
 mod soldier_round_check;
 mod sound;
@@ -379,6 +383,9 @@ struct Options {
     /// `--soldier-round-check`: how fast soldiers' rounds and hers fly
     /// ([`soldier_round_check`]).
     soldier_round_check: bool,
+    /// `--crew-gun-check`: which guns of crewed vehicles fire at her
+    /// ([`crew_gun_check`]).
+    crew_gun_check: bool,
     /// `--vehicle-round-check`: how fast her vehicles' shells and rockets
     /// fly, and an AI gunner's ([`vehicle_round_check`]).
     vehicle_round_check: bool,
@@ -839,9 +846,15 @@ struct Options {
     /// `--roof-check`: a car is laid on its roof near her and left
     /// ([`roof_check`]).
     roof_check: bool,
+    /// `--slung-tank-check`: a tank hooked for a delivery, by how far it is
+    /// brought to the hook ([`slung_tank_check`]).
+    slung_tank_check: bool,
     /// `--sink-jennifer`: `--sink-check` as Xenia's Jennifer run (100 of
     /// 100): the car's put-out must leave her at the health clamp's floor.
     sink_jennifer: bool,
+    /// `--right-tank-check`: an overturned tank turned back up
+    /// ([`right_tank_check`]).
+    right_tank_check: bool,
     /// `--mine-check`: in the mission, the nearest placed mine is blasted
     /// by an RPG and, should it stand, run into by a jeep; logs
     /// `mine-check:` lines ([`mines::MineCheck`]).
@@ -1204,6 +1217,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--round-check" => o.round_check = true,
             "--spray-check" => o.spray_check = true,
             "--soldier-round-check" => o.soldier_round_check = true,
+            "--crew-gun-check" => o.crew_gun_check = true,
             "--vehicle-round-check" => o.vehicle_round_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
@@ -1403,9 +1417,17 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.roof_check = true;
                 o.drive = true;
             }
+            "--slung-tank-check" => {
+                o.slung_tank_check = true;
+                o.drive = true;
+            }
             "--sink-jennifer" => {
                 o.sink_check = true;
                 o.sink_jennifer = true;
+                o.drive = true;
+            }
+            "--right-tank-check" => {
+                o.right_tank_check = true;
                 o.drive = true;
             }
             "--mine-check" => {
@@ -2498,6 +2520,13 @@ fn run(
             anyhow::bail!("--soldier-round-check needs the game (--install)");
         };
         let pass = soldier_round_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.crew_gun_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--crew-gun-check needs the game (--install)");
+        };
+        let pass = crew_gun_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.vehicle_round_check {
@@ -7021,6 +7050,12 @@ fn mission_for_screenshot(
                     a.support_denied = true;
                 }
                 support_denials = denials;
+                // Asked only once a call is turned down.
+                a.anti_air = if a.wants_anti_air() {
+                    link.anti_air()
+                } else {
+                    Vec::new()
+                };
                 let deaths = spans::time("autoplay read: deaths_watched", || {
                     link.deaths_watched(game)
                 });
@@ -10459,9 +10494,16 @@ fn drive_for_screenshot(
         roof_check(game, tick);
         return Ok(());
     }
+    if options.slung_tank_check {
+        slung_tank_check::run(game, options.vehicle.as_deref());
+        return Ok(());
+    }
     if options.impact_check {
         impact_check(game, tick);
         return Ok(());
+    }
+    if options.right_tank_check {
+        return right_tank(backend, game, fov, aspect, tick);
     }
     if let Some(hold) = options.ladder_check {
         ladder_check(game, hold, tick);
@@ -13135,6 +13177,38 @@ fn roof_check(game: &mut Game, tick: f32) {
             "roof-check: FAIL the {label}: on its roof at {still:?} s, burning (s, health left) {alight:?}, below {below:.0}, wrecked at {gone:?} s"
         ),
     }
+}
+
+/// `--right-tank-check`: the check itself is [`right_tank_check::run`]; here
+/// the island's tanks are parked first when none is loaded, waiting up to
+/// 90 s.
+fn right_tank(
+    backend: &mut WgpuBackend,
+    game: &mut Game,
+    fov: f32,
+    aspect: f32,
+    tick: f32,
+) -> anyhow::Result<()> {
+    if right_tank_check::pick(game).is_none() {
+        let all = game.scene.catalogue.as_ref().map(|c| &c.vehicles);
+        let tanks: Vec<m2_engine::CatalogueEntry> = (all.into_iter().flatten())
+            .filter(|e| e.kind == "tank")
+            .cloned()
+            .collect();
+        eprintln!("right-tank-check: parking {} tanks", tanks.len());
+        if !tanks.is_empty() {
+            game.park_more(tanks);
+            let waited = Instant::now();
+            while right_tank_check::pick(game).is_none()
+                && waited.elapsed() < Duration::from_secs(90)
+            {
+                game.step(Intent::default(), tick);
+                render(backend, game, fov, aspect, None)?;
+            }
+        }
+    }
+    right_tank_check::run(game);
+    Ok(())
 }
 
 /// `--impact-check`: rounds fired straight down at the ground every 4 m

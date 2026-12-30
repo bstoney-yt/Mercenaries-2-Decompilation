@@ -602,6 +602,7 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
         else {
             return Ok(MultiValue::from_iter([Value::Boolean(false)]));
         };
+        let left = w.seat_held(guid);
         if !put_out_for(w, guid, vehicle, seat) {
             return Ok(MultiValue::from_iter([Value::Boolean(false)]));
         }
@@ -612,6 +613,7 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
             vehicle,
             seat: if driver { "d" } else { "p" }.into(),
             instant,
+            left,
         });
         Ok(MultiValue::from_iter([Value::Boolean(moved)]))
     })?;

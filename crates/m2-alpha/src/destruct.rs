@@ -450,11 +450,27 @@ pub struct Destruction {
     burning: HashMap<StaticKey, f32>,
     /// What those that caught alight show, for the fight to start
     /// ([`update`](Self::update)): their model's `DamageState`'s effects.
-    alight: Vec<(u32, Shows)>,
+    /// By prop, and whether another's strike lit it.
+    alight: Vec<(u32, Shows, bool)>,
     /// Worn down and blowing up, to be set off by the fight
     /// ([`crate::combat::Combat::set_off`]): where, its template, and
     /// what its model's `CollapseState` starts (effect name hash, where).
-    pub set_off: Vec<(Vec3, u32, Shows)>,
+    /// And whether it is held against her.
+    pub set_off: Vec<(Vec3, u32, Shows, bool)>,
+    /// The blast worn by now is another's strike's
+    /// ([`crate::strikes::Strikes::hers`]).
+    pub others_strike: bool,
+    /// The props, and the island's objects by their entity too, whose last
+    /// hurt was such a strike's, or came of it: a burning one's ticks, a
+    /// falling part's on its neighbours, a link's. What they set off and
+    /// light, however late, is not hers ([`hurt_now`](Self::hurt_now)).
+    ///
+    /// Inferred: the 360 keeps no such tie, but picks who did each hit
+    /// anew from the suspects (0x822F1FB0).
+    struck_by_others: HashSet<u32>,
+    /// Those of [`brought_down`](Self::brought_down) such a strike wore
+    /// through (emptied with it).
+    pub brought_down_by_others: HashSet<u32>,
     /// The state layers' props worn through that blew up as their
     /// template's blast and were taken away (a placed water mine: its
     /// script hears of its death, [`crate::mines::report`]).
@@ -526,6 +542,7 @@ impl Destruction {
             self.nodes.remove(&e);
             self.worn.remove(&key);
             self.burning.remove(&key);
+            self.struck_by_others.remove(&e);
         }
     }
 
@@ -534,6 +551,34 @@ impl Destruction {
     /// for it is not started ([`Combat::object_gone`] ends what was).
     pub fn object_gone(&mut self, guid: u32) {
         self.alight.retain(|a| a.0 != guid);
+    }
+
+    /// Prop `e` is hurt now: whether by another's strike is kept with it,
+    /// the last hurt's word standing, as with the island's explosives
+    /// ([`crate::combat::Explosive::by_another`]).
+    fn hurt_now(&mut self, e: u32) {
+        if self.others_strike {
+            self.struck_by_others.insert(e);
+        } else {
+            self.struck_by_others.remove(&e);
+        }
+    }
+
+    /// Whether a script's target `e`, brought down now, is another's
+    /// strike's doing: such a strike wore it through, or it isn't worn
+    /// through (`wrecked`) but was caught by blasts or a ram none of which
+    /// was hers (`hers`). The fires its wreck lights are then not hers.
+    pub fn felled_by_others(&mut self, e: u32, wrecked: bool, hers: bool) -> bool {
+        let others = self.brought_down_by_others.contains(&e) || !wrecked && !hers;
+        if others {
+            self.struck_by_others.insert(e);
+        }
+        others
+    }
+
+    /// Whether prop `e`'s last hurt was another's strike's.
+    pub fn struck_by_others(&self, e: u32) -> bool {
+        self.struck_by_others.contains(&e)
     }
 
     /// Burns the state layers' props alight on by `dt` seconds: each
@@ -568,6 +613,8 @@ impl Destruction {
                 ticks += 1;
             }
             let at = props.centre(e).unwrap_or(Vec3::ZERO);
+            // Its ticks are whoever's hurt it last.
+            self.others_strike = self.struck_by_others(e);
             for _ in 0..ticks {
                 let cause = Cause::Blast(BlastPush::none(at));
                 if !self.burning.contains_key(&key)
@@ -576,6 +623,7 @@ impl Destruction {
                     break;
                 }
             }
+            self.others_strike = false;
         }
     }
 
@@ -682,6 +730,9 @@ impl Destruction {
             return false;
         };
         let (most, whole) = self.health_of(world, props, key).unwrap_or_default();
+        if worn.nodes.iter().any(|n| n.2.before > 0) {
+            self.hurt_now(e);
+        }
         for &(node, damage, did) in &worn.nodes {
             if did.before == 0 {
                 continue;
@@ -865,6 +916,9 @@ impl Destruction {
         let Some((template, durability)) = self.wearable(world, props, key) else {
             return false;
         };
+        if let StaticKey::Entity(e) = key {
+            self.hurt_now(e);
+        }
         let db = &world.index.template_db;
         let health = durability.health;
         let taken = match key {
@@ -893,14 +947,17 @@ impl Destruction {
                     b.seconds_to_burn_out(health - taken)
                 );
                 self.burning.insert(key, 0.0);
-                self.alight
-                    .push((e, props.state_effects(e, m2_engine::StateFx::DAMAGE)));
+                let shows = props.state_effects(e, m2_engine::StateFx::DAMAGE);
+                self.alight.push((e, shows, self.others_strike));
             }
             return false;
         }
         self.burning.remove(&key);
         if let StaticKey::Entity(e) = key {
             self.brought_down.insert(e);
+            if self.others_strike {
+                self.brought_down_by_others.insert(e);
+            }
         }
         let name = db.names.get(&template).map_or("?", String::as_str);
         eprintln!(
@@ -920,7 +977,8 @@ impl Destruction {
             let shows = props.state_effects(e, m2_engine::StateFx::COLLAPSE);
             eprintln!("destruct: {key:?} blows up at {centre:.1}");
             props.hide(&mut world.physics, [e]);
-            self.set_off.push((centre, template, shows));
+            let hers = !self.others_strike;
+            self.set_off.push((centre, template, shows, hers));
             self.blew_up.insert(e);
             return true;
         }
@@ -1139,6 +1197,8 @@ impl Destruction {
     ) {
         self.destroyed.insert(i);
         let o = world.index.objects[i];
+        self.hurt_now(key(i));
+        self.hurt_now(o.entity);
         let loose = world.loose_mass(i);
         if world.object_model(i).is_some_and(|m| m.has_wreck()) && props.adopt(install, key(i), &o)
         {
@@ -1513,10 +1573,16 @@ impl Destruction {
             let Some(targets) = world.index.falls_with.get(&e).cloned() else {
                 continue;
             };
+            // Whoever's brought that down brings these down.
+            self.others_strike = self.struck_by_others(e);
             for t in targets {
                 if props.get(t).is_some_and(|(p, _)| !p.wrecked) {
                     eprintln!("destruct: {t:#x} falls with {e:#x} (DestructionLink)");
                     let at = props.centre(t);
+                    self.hurt_now(t);
+                    if self.others_strike {
+                        self.brought_down_by_others.insert(t);
+                    }
                     props.wreck(&mut world.physics, t, at.map(BlastPush::none));
                     fallen.extend(props.take_fallen());
                 } else if let Some(i) = world.index.objects.iter().position(|o| o.entity == t)
@@ -1537,6 +1603,7 @@ impl Destruction {
                     fallen.push(t);
                 }
             }
+            self.others_strike = false;
         }
     }
 
@@ -1585,7 +1652,9 @@ impl Destruction {
                     "destruct: {key:?}'s falling part sends {node:08x} {share} of its most health"
                 );
                 let cause = Cause::Blast(BlastPush::none(props.centre(e).unwrap_or(Vec3::ZERO)));
+                self.others_strike = self.struck_by_others(e);
                 self.deal(world, props, install, key, (damage, 0, 1.0), worn, cause);
+                self.others_strike = false;
             }
         }
         self.fall_linked(world, props, install);
@@ -1602,14 +1671,14 @@ impl Destruction {
                 surface: None,
             });
         }
-        for (e, shows) in self.alight.drain(..) {
-            combat.state_shows(Some(e), shows);
+        for (e, shows, others) in self.alight.drain(..) {
+            combat.state_shows_of(Some(e), shows, others);
         }
         // The parts' states changed a step ago, applied: what of each
         // shows, its collision, and the effects of those a message
         // entered ([`Props::apply_states`]).
         for (e, shows) in props.apply_states(&mut world.physics) {
-            combat.state_shows(Some(e), shows);
+            combat.state_shows_of(Some(e), shows, self.struck_by_others.contains(&e));
         }
         // Their part machines' changes (from [`Props::destroy_parts`] on):
         // what each state starts (but the collapse's, which the bring-down
@@ -1618,11 +1687,10 @@ impl Destruction {
         for (k, c) in props.take_part_changes() {
             if c.state != route::COLLAPSE {
                 let shows = props.part_effects(k, c.machine, c.state);
-                if !shows.is_empty() {
-                    // On a part sent off, not on what it left (whether the
-                    // 360 ends it with that is not read).
-                    combat.state_shows((!c.sent_off).then_some(k), shows);
-                }
+                // On a part sent off, not on what it left (whether the
+                // 360 ends it with that is not read).
+                let on = (!c.sent_off).then_some(k);
+                combat.state_shows_of(on, shows, self.struck_by_others.contains(&k));
             }
             // A part sent off as an object of its own (a burning palm's
             // leaves): the change is that object's, whose effects show, but
@@ -1672,6 +1740,7 @@ impl Destruction {
         });
         self.falling.retain(|&(i, cause, burns)| {
             let key = key(i);
+            let others = self.struck_by_others.contains(&key);
             match props.get(key) {
                 Some((_, true)) => {}
                 Some((_, false)) => return true,
@@ -1719,17 +1788,18 @@ impl Destruction {
                             // Who the coming-down catches (0x823977C8).
                             if let (Some(b), Some(m)) = (props.world_box(key), props.model_box(key))
                             {
-                                combat.collapse_catches(crate::combat::CollapseBox {
+                                let caught = crate::combat::CollapseBox {
                                     world: b,
                                     model: m,
                                     shape: props.collision_of(key),
-                                });
+                                };
+                                combat.collapse_catches(caught, others);
                             }
                         }
                         // What its model's `CollapseState` starts (a gate's
                         // smoke, the collapse's bits).
                         let shows = props.state_effects(key, m2_engine::StateFx::COLLAPSE);
-                        combat.state_shows(Some(key), shows);
+                        combat.state_shows_of(Some(key), shows, others);
                     }
                 }
                 Cause::Crash { velocity, mass, .. } => {
@@ -1885,6 +1955,7 @@ mod tests {
         let (whole, sign) = (0x21, 0x22);
         let mut index = m2_engine::WorldIndex::default();
         let db = &mut index.template_db;
+        with_fire(db);
         db.durability.insert(
             TEMPLATE,
             Durability {
@@ -2026,6 +2097,260 @@ mod tests {
             sign
         ));
         assert!(d.brought_down.contains(&9));
+    }
+
+    const FIRE: &str = "test_fire";
+
+    /// What `state` of part `part` starts: a fire.
+    fn lights(part: u32, state: u32) -> m2_engine::StateFx {
+        m2_engine::StateFx {
+            part,
+            state,
+            effect: m2_assets::name_hash(FIRE),
+            at: Some(Vec3::ZERO),
+        }
+    }
+
+    /// Makes `FIRE` one that burns.
+    fn with_fire(db: &mut m2_engine::Templates) {
+        let ignitor = m2_engine::fire::Ignitor {
+            radius: 2.0,
+            least: 10.0,
+            most: 50.0,
+        };
+        let fire = m2_engine::fire::FireTemplate {
+            ignitor,
+            life: None,
+        };
+        db.names.insert(0xf1e, FIRE.into());
+        db.fires.insert(0xf1e, fire);
+    }
+
+    /// The fires lit in all, of the effects asked since: whether each is
+    /// another's strike's.
+    fn lit(world: &World, combat: &mut Combat) -> Vec<bool> {
+        let asked = std::mem::take(&mut combat.game_fx);
+        combat.start_fires(&asked, &world.index.template_db);
+        combat.fires_of_others()
+    }
+
+    /// A barrel (entity 1) a strike sets alight keeps whose strike it was
+    /// while it burns down: neither the fire its burning lights nor its
+    /// blast at the end is hers if the strike was another's. The last hurt
+    /// has the word.
+    #[test]
+    fn a_barrel_burning_down_keeps_whose_strike_lit_it() {
+        const BARREL: u32 = 0xba;
+        let key = StaticKey::Entity(1);
+        // Whose the strike is, whether she then hits it herself, and
+        // whether its blast is hers.
+        for (others, then_hers, blast_hers) in [
+            (true, false, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            let mut index = m2_engine::WorldIndex::default();
+            let db = &mut index.template_db;
+            with_fire(db);
+            let durability = m2_engine::durability::Durability {
+                health: 50.0,
+                invincible: false,
+                collapse: None,
+                burn: Some(m2_engine::durability::BurnDown {
+                    below: 49.0,
+                    damage: 10.0,
+                    every: 1.0,
+                }),
+            };
+            db.durability.insert(BARREL, durability);
+            db.leavings.spawns.insert(BARREL, vec![10]);
+            let explosion = m2_engine::durability::Explosion {
+                radius: 6.0,
+                damage: 300.0,
+                least: 0.0,
+                force: 500.0,
+                kind: 0,
+            };
+            db.explosions.insert(10, explosion);
+            let mut world = World::by_hand(index).expect("a world");
+            let mut props = Props::default();
+            let parts = m2_engine::ModelParts::by_hand(&[], &[], Vec::new());
+            props.show_parts_for_test(1, Vec3::ZERO, BARREL, parts, Default::default());
+            props.state_fx_for_test(1, vec![lights(0, m2_engine::StateFx::DAMAGE)]);
+            let (mut d, mut combat) = (Destruction::default(), Combat::default());
+            d.others_strike = others;
+            let hit = (20.0, 0, 1.0);
+            assert!(!d.wear(&mut world, &mut props, None, key, hit, Vec3::ZERO));
+            d.others_strike = false;
+            d.update(&mut world, &mut props, &mut combat, None);
+            assert_eq!(lit(&world, &mut combat), [others], "its burning's fire");
+            if then_hers {
+                let hit = (1.0, 0, 1.0);
+                assert!(!d.wear(&mut world, &mut props, None, key, hit, Vec3::ZERO));
+            }
+            for _ in 0..3 {
+                assert!(d.set_off.is_empty(), "it burns on");
+                d.burn(&mut world, &mut props, None, 1.0);
+            }
+            assert_eq!(d.set_off.len(), 1, "burnt down");
+            assert_eq!(d.set_off[0].3, blast_hers, "{others} {then_hers}");
+            assert_eq!(d.brought_down_by_others.contains(&1), !blast_hers);
+            assert!(!d.others_strike, "only while it ticks");
+            // Shown again it stands as new.
+            d.burn(&mut world, &mut props, None, 1.0);
+            assert!(!d.struck_by_others(1));
+        }
+    }
+
+    /// The hotel's slab struck down by another's shells: the fire its
+    /// fall lights, the one its later state lights, and those of the slab
+    /// it takes with it are none of hers; by her shells, all are.
+    #[test]
+    fn a_buildings_parts_changing_keep_whose_strike_it_was() {
+        const SENDS: u32 = 0x3cc4_e770;
+        for others in [true, false] {
+            let (mut world, mut props, mut d, mut combat) = hotel();
+            let fires = vec![
+                lights(SLAB[1], route::COLLAPSE),
+                lights(SLAB[1], SENDS),
+                lights(SLAB[0], route::COLLAPSE),
+            ];
+            props.state_fx_for_test(9, fires);
+            let at = Vec3::new(105.0, 10.0, 0.0);
+            d.others_strike = others;
+            for _ in 0..3 {
+                d.wear(&mut world, &mut props, None, HOTEL, (100.0, SHELL, 0.0), at);
+            }
+            d.others_strike = false;
+            let mut seen = Vec::new();
+            for _ in 0..25 {
+                d.update(&mut world, &mut props, &mut combat, None);
+                let now = lit(&world, &mut combat);
+                if seen.len() < now.len() {
+                    seen = now;
+                }
+                props.advance(0.1);
+            }
+            assert_eq!(seen, [others; 3]);
+            assert!(!d.others_strike);
+        }
+    }
+
+    /// A contract's target is another's to have brought down when their
+    /// strike wore it through, or when no blast that caught it was hers.
+    #[test]
+    fn a_target_another_brought_down_is_not_her_deed() {
+        for (worn_by_others, wrecked, hers, others) in [
+            (true, true, false, true),
+            (true, true, true, true),
+            (false, false, false, true),
+            (false, false, true, false),
+            (false, true, false, false),
+        ] {
+            let mut d = Destruction::default();
+            if worn_by_others {
+                d.brought_down_by_others.insert(7);
+            }
+            assert_eq!(d.felled_by_others(7, wrecked, hers), others);
+            assert_eq!(d.struck_by_others(7), others, "its wreck's fires");
+        }
+    }
+
+    /// One of the island's buildings another's strike brings down: whom it
+    /// comes down on and the fire its collapse lights are none of hers.
+    #[test]
+    fn a_falling_building_keeps_whose_strike_it_was() {
+        const HOUSE: u32 = 0x40;
+        for others in [true, false] {
+            let mut index = m2_engine::WorldIndex::default();
+            let db = &mut index.template_db;
+            with_fire(db);
+            let durability = m2_engine::durability::Durability {
+                health: 50.0,
+                invincible: false,
+                collapse: Some(m2_engine::durability::Collapse {
+                    kind: 0,
+                    sink_accel: 1.0,
+                    sink_most_speed: -1.0,
+                    lean: (0.0, 0.0),
+                }),
+                burn: None,
+            };
+            db.durability.insert(HOUSE, durability);
+            index.objects.push(m2_engine::world::ObjectPlacement {
+                entity: 0x900,
+                model: 1,
+                position: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                named: false,
+                fade: None,
+                template: HOUSE,
+            });
+            index.falls_with.insert(0x900, vec![2]);
+            let mut world = World::by_hand(index).expect("a world");
+            let (mut props, mut d) = (Props::default(), Destruction::default());
+            let mut combat = Combat::default();
+            let nowhere = std::env::temp_dir().join("m2-alpha-no-install");
+            let install = Install {
+                root: nowhere.clone(),
+                data: nowhere,
+            };
+            let cause = Cause::Blast(BlastPush::none(Vec3::ZERO));
+            d.others_strike = others;
+            d.bring_down(&mut world, &mut props, &install, 0, cause, false);
+            d.others_strike = false;
+            // No game files, so its model with a wreck is put up by hand.
+            props.show_breaking_for_test(key(0), Vec3::ZERO, HOUSE);
+            props.state_fx_for_test(key(0), vec![lights(0, m2_engine::StateFx::COLLAPSE)]);
+            d.falling.push((0, cause, false));
+            // And what falls with it (`DestructionLink`).
+            props.show_loose_for_test(&mut world.physics, 2, Vec3::X * 5.0);
+            d.update(&mut world, &mut props, &mut combat, None);
+            assert!(props.broke_apart(key(0)) && d.falling.is_empty());
+            assert_eq!(lit(&world, &mut combat), [others]);
+            assert_eq!(combat.collapses_of_others(), [others]);
+            assert!(props.knocked_loose(2).is_some(), "it falls too");
+            assert_eq!(d.struck_by_others(2), others);
+        }
+    }
+
+    /// What falls with a prop another's strike brought down
+    /// (`DestructionLink`) is that strike's doing too.
+    #[test]
+    fn what_falls_with_it_keeps_whose_strike_it_was() {
+        for others in [true, false] {
+            let mut index = m2_engine::WorldIndex::default();
+            index.falls_with.insert(1, vec![2]);
+            let db = &mut index.template_db;
+            let durability = m2_engine::durability::Durability {
+                health: 50.0,
+                invincible: false,
+                collapse: None,
+                burn: None,
+            };
+            db.durability.insert(0xba, durability);
+            let mut world = World::by_hand(index).expect("a world");
+            let mut props = Props::default();
+            let parts = m2_engine::ModelParts::by_hand(&[], &[], Vec::new());
+            props.show_parts_for_test(1, Vec3::ZERO, 0xba, parts, Default::default());
+            props.show_loose_for_test(&mut world.physics, 2, Vec3::X * 5.0);
+            let (mut d, mut combat) = (Destruction::default(), Combat::default());
+            d.others_strike = others;
+            let key = StaticKey::Entity(1);
+            assert!(d.wear(
+                &mut world,
+                &mut props,
+                None,
+                key,
+                (60.0, 0, 1.0),
+                Vec3::ZERO
+            ));
+            d.others_strike = false;
+            d.update(&mut world, &mut props, &mut combat, None);
+            assert!(props.knocked_loose(2).is_some(), "it falls");
+            assert_eq!(d.struck_by_others(2), others);
+            assert_eq!(d.brought_down_by_others.contains(&2), others);
+        }
     }
 
     fn show_again(world: &mut World, props: &mut Props) {

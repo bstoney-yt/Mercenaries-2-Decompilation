@@ -44,7 +44,6 @@ use m2_game::events::World as _;
 use m2_game::mission::Mission;
 use m2_math::glam::{Mat4, Vec3};
 
-use crate::flights::Seated;
 use crate::game::Game;
 use crate::mission::{Fleet, bring_out};
 use crate::npc::{HER, ORDERED, WAY_REACH};
@@ -464,9 +463,7 @@ fn get_on(
         to.seat,
         name.unwrap_or_default(),
     );
-    fleet
-        .passengers
-        .insert(guid, (target, Seated::Seat(to.seat)));
+    fleet.sits(guid, target, to.seat);
 }
 
 /// `who` (a template's name) is one of the crew of the scripts' vehicle `g`,
