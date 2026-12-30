@@ -55,6 +55,10 @@ pub struct Coop {
     playback: Playback,
     hero: Hero,
     copy_link: bool,
+    /// This game hosts, else it joined.
+    hosting: bool,
+    /// The session is still on ([`still_on`]).
+    on: bool,
     pub peer: Option<Hello>,
     pub invite: Option<Invite>,
     /// When the last snapshot went, on the session's clock.
@@ -82,6 +86,18 @@ pub fn hero_index(hero: Hero) -> u8 {
 /// The hero a wire number names (Jennifer for one this build lacks).
 pub fn hero_of(index: u8) -> Hero {
     Hero::ALL.get(index as usize).copied().unwrap_or_default()
+}
+
+/// Whether a session that was `on` still is after `e`: one that failed is
+/// over, and so is the joined one whose host has gone; a host waits on for
+/// the next to join.
+fn still_on(e: &Event, hosting: bool, on: bool) -> bool {
+    match e {
+        Event::Failed(_) => false,
+        Event::Disconnected(_) => on && hosting,
+        Event::Connected(_) => true,
+        _ => on,
+    }
 }
 
 impl Coop {
@@ -115,6 +131,8 @@ impl Coop {
             playback: Playback::new(),
             hero,
             copy_link: setup.copy_link,
+            hosting: matches!(setup.role, Role::Host),
+            on: true,
             peer: None,
             invite: None,
             last_sent: f64::NEG_INFINITY,
@@ -130,8 +148,8 @@ impl Coop {
         for e in self.session.poll() {
             self.event(e, game, backend);
         }
-        // A session, hosted or joined, keeps the PDA from stopping play.
-        game.online = true;
+        // A session keeps the PDA from stopping play, as long as it is on.
+        game.online = self.on;
         // A friend in the game lowers the health clamp's floor.
         game.combat.coop = self.peer.is_some();
         // On the session's clock, not the game's: a slow frame still
@@ -172,6 +190,7 @@ impl Coop {
     }
 
     fn event(&mut self, e: Event, game: &mut Game, backend: &mut dyn RenderBackend) {
+        self.on = still_on(&e, self.hosting, self.on);
         match e {
             Event::Invite(i) => {
                 // The link carries only the id and the relay; the full
@@ -440,5 +459,22 @@ mod tests {
             assert_eq!(hero_of(hero_index(h)), h);
         }
         assert_eq!(hero_of(9), Hero::default());
+    }
+
+    /// Who plays on alone is in no session, and the PDA stops their game
+    /// again ([`Game::pda_pauses`]); a host waits on in one.
+    #[test]
+    fn a_session_that_is_gone_is_not_on() {
+        let failed = Event::Failed("no answer".into());
+        let gone = Event::Disconnected("left".into());
+        assert!(!still_on(&failed, false, true), "a join that failed");
+        assert!(!still_on(&failed, true, true), "a host that could not");
+        assert!(!still_on(&gone, false, true), "the host left");
+        assert!(still_on(&gone, true, true), "the guest left the host");
+        let link = Event::Link {
+            rtt: std::time::Duration::ZERO,
+            relayed: false,
+        };
+        assert!(still_on(&link, false, true) && !still_on(&link, false, false));
     }
 }

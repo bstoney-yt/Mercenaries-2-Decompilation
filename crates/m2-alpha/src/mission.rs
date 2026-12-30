@@ -2921,6 +2921,13 @@ impl MissionLink {
     /// by its time gets none here, and the scripts' own clocks see to
     /// theirs ([`Mission::set_pda_paused`]).
     pub fn tick(&mut self, game: &mut Game, dt: f32) {
+        let refused = match &self.state {
+            State::Running(m) if game.support.pda => pda_refused(m.lua(), game.pda_paused),
+            _ => false,
+        };
+        if refused != std::mem::replace(&mut game.pda_refused, refused) && refused {
+            eprintln!("PDA: the scripts would not have it open now; play runs on");
+        }
         let real_dt = dt;
         let (dt, world_step) = if game.pda_paused {
             (0.0, 0.0)
@@ -7599,6 +7606,36 @@ fn allows_retry(lua: &mlua::Lua, seq: u64) -> bool {
         t.get::<mlua::Value>("bAllowRetry"),
         Ok(mlua::Value::Boolean(false))
     )
+}
+
+/// Whether the mission's scripts would not have the PDA open: the HUD's
+/// PDA, in a Lua state of its own, can't ask them.
+///
+/// Recovered data: `MrxGuiPda`'s `Open` gives up while `MrxState` is locked
+/// or the PDA is suppressed; its `SetSuppressed`, which `MrxState` calls as
+/// it fades out and in, also closes one that is open. So a lock counts only
+/// until the PDA is open (`open`). The rest that `Open` looks at (a dialog
+/// box up, someone else holding the controls) is the HUD's own to know.
+fn pda_refused(lua: &mlua::Lua, open: bool) -> bool {
+    lua.load(
+        r#"
+        local open = ...
+        local s = rawget(_G, "MrxState")
+        if not open and type(s) == "table" and type(s.IsLocked) == "function"
+            and s.IsLocked() then return true end
+        local g = rawget(_G, "MrxGui")
+        if type(g) ~= "table" or type(g.GetWidgetByNameAndOwner) ~= "function" then
+            return false
+        end
+        local w = g.GetWidgetByNameAndOwner("PDA", Player.GetLocalPlayer())
+        local d = type(w) == "table" and rawget(w, "CustomData")
+        local n = type(d) == "table" and d.nSuppressedCount
+        return type(n) == "number" and n > 0.5
+        "#,
+    )
+    .set_name("pda refused")
+    .call(open)
+    .unwrap_or(false)
 }
 
 fn waiting_fanfare(lua: &mlua::Lua) -> Option<u64> {

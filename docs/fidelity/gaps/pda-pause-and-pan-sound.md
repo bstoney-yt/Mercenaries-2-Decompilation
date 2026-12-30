@@ -12,7 +12,8 @@ closed, until a later pan ended.
 | | Original | Level | Ours |
 |---|---|---|---|
 | What stops the time | `SetPlayerPDAWidget` (0x82321D40) asks for the state `PDA`, whose enter (0x82213070) sets 0x83133EEB and whose exit (0x822130A8) clears it. The frame clock (0x82217EB0, 0x82258F98) then gives the game no time; the real clock (0x82B7C730) runs | Recovered code | `Game::pda_pauses`, from the step after the one that opens it |
-| Online | The clock runs on under the PDA while 0x82DE698D is set. `Net.IsActive` (0x823283B8) answers with that flag | Recovered code. Who sets the flag was not found | A co-op session, hosted or joined, is not paused. That ours is such a session, also while a host waits alone, is **Inferred** |
+| When it is asked for | `MrxGuiPda`'s `Open` makes that call, and gives up before it while `MrxState` is locked, the PDA is suppressed, a system dialog box is up or something else holds the controls. `SetSuppressed`, which `MrxState` calls as it fades out and in, also closes an open PDA. With her place on the map given by the scripts (`SetFakePlayerLocation`, as `MrxHq` does) the call names no widget, which asks for no pause | Recovered data; what no widget does, recovered code (0x82321D40) | The key opens our PDA. The world stands once the HUD's own `MrxGuiPda` has made the call, and not while the mission's scripts lock (only until it is open) or suppress it (`pda_refused`) |
+| Online | The clock runs on under the PDA while 0x82DE698D is set. `Net.IsActive` (0x823283B8) answers with that flag | Recovered code. Who sets the flag was not found | A co-op session, hosted or joined, is not paused while it is on. A join that failed or whose host has gone, and a host that could not start, are over, and the PDA pauses again. That ours is such a session, also while a host waits alone, is **Inferred** |
 | The scripts | `Event.TimerRelative` goes by the game's time unless asked for the real one; `GuiGameTimer` is given the game's time, `GuiUpdate` the real one ([script events](../script-events.md), [HUD](../hud.md)) | Recovered code | The same, in the contracts' scripts and in the HUD's. Posted events and the PDA's own screen run on |
 | The sounds | The enter also arms the sound pause (0x82C4CB0A). With no game time passing, the sound update (0x8235CD20) pauses every sound playing and the music (0x8282E5E8), and until it runs again starts only the scripts' cues and voice lines (kinds 2, 4 and 5, 0x8235ED50) | Recovered code | World sounds, people's chatter, voice lines and music playing wait, new world sounds and chatter wait, and a line said in the PDA is heard |
 
@@ -25,8 +26,19 @@ Ours alone:
   scripts' clocks go in steps of 0.1 s, so up to that much more or less passes.
 - **Inferred:** a line being said as the PDA opens takes that much longer until
   its callback. The 360 pauses its sound; when its callback comes was not read.
-- **Invented:** what is pressed in the PDA is dropped as it closes, and what is
-  still held then must be let go first.
+- **Inferred:** what is pressed in the PDA is lost as it closes, and what is
+  still held then is hers at once: she walks, and an automatic gun fires. The
+  360 keeps the pad's words whichever layer has the pad (0x8225D188) and starts
+  a gun on the held trigger (0x824352F8, 0x824354D0); the PDA's closing itself
+  was not traced. A trigger pulled in the PDA is no new pull for a gun that
+  fires once a pull. The support menu alone wants a new press.
+- **Approximated:** while the scripts refuse the PDA, ours is still up over the
+  running game, where the 360 shows none, or shuts it. If they stop refusing
+  with ours still up, the world stands then; the 360 needs the key again.
+- **Approximated:** the HUD's PDA can open up to half a second after its key,
+  and play runs on until it has.
+- **Invented:** with no such HUD (the old one, or its scripts not running) the
+  key alone stops the world.
 - **Not changed:** the list of landing zones (a stand-in for the game's
   transit screen) does not pause. The 360's asks for the state `PDA` too.
 - The screen's own fades (the scripts' black) run on in real time, as they did
@@ -70,6 +82,9 @@ here (the 360's movie has none):
 - In play the loop was not caught in the act: the cause was found by reading
   and by the tests. The PC's movie may keep the sound on for a reason of its
   own; the 0.25 s watch is there for that.
+- Whether the scripts' lock and suppression come and go in our play as on the
+  360 was tried only with made-up scripts. The log says "PDA: the scripts would
+  not have it open now" where they refuse.
 - Play check: open the PDA while being shot at, and in a timed contract. Pan
   with the left button, let go inside and outside the window, change to another
   window with the button down, and close the PDA in the middle of a pan.

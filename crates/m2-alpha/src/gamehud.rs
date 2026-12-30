@@ -1659,6 +1659,9 @@ struct PauseOut {
     available: bool,
     store: bool,
     fanfare: bool,
+    /// The PDA's script has it open: its movie is given to
+    /// `SetPlayerPDAWidget`.
+    pda_open: bool,
 }
 
 /// What the front end ([`GameHud::start_shell`]) asks of the game.
@@ -1749,6 +1752,8 @@ pub struct GameHud {
     /// The shop's store screen is up, as last drawn.
     store_up: bool,
     fanfare_up: bool,
+    /// As the last frame had it ([`Self::pda_open`]).
+    pda_open: bool,
     log: Option<BufWriter<File>>,
 }
 
@@ -1818,6 +1823,7 @@ impl GameHud {
             pause_available: false,
             store_up: false,
             fanfare_up: false,
+            pda_open: false,
             log,
         }
     }
@@ -1858,6 +1864,12 @@ impl GameHud {
             .iter()
             .filter(|p| p.texture == path && p.colour == colour)
             .count()
+    }
+
+    /// Whether the PDA's script has it open, which stops play
+    /// ([`Game::pda_pauses`]); none while the HUD's scripts don't run.
+    pub fn pda_open(&self) -> Option<bool> {
+        self.ready().then_some(self.pda_open)
     }
 
     /// A fanfare's panel is up (for `--fanfare-check`).
@@ -2065,6 +2077,7 @@ impl GameHud {
                 self.pause_available = pause.available;
                 self.store_up = pause.store;
                 self.fanfare_up = pause.fanfare;
+                self.pda_open = pause.pda_open;
                 // Handed over already (a frame queued before it in this
                 // drain broke): a later frame does not take it back.
                 if self.failed() {
@@ -3645,6 +3658,8 @@ impl Thread {
                 available: names.values().any(|n| n == PAUSE_LAYOUT),
                 store: self.store_up(),
                 fanfare: self.fanfare_up(),
+                pda_open: gui_runtime::screen(self.mission.lua())
+                    .is_some_and(|s| s.borrow().pda_widget.is_some()),
             }),
         }
     }
@@ -8469,6 +8484,23 @@ mod tests {
         assert!(on.is_empty(), "{on:?}");
     }
 
+    /// 0x82321D40: the PDA's script says it is open by giving its movie,
+    /// and closed by giving none; its key alone says neither.
+    #[test]
+    fn the_pda_is_open_when_its_script_says_so() {
+        let mut hud = hud_with_a_pda(true);
+        let mut open = |lua: &str| {
+            hud.mission.lua().load(lua).exec().unwrap();
+            let Output::Frame { pause, .. } = hud.frame(&open_pda(&[])) else {
+                panic!("the HUD failed");
+            };
+            pause.pda_open
+        };
+        assert!(!open(""));
+        assert!(open("_GuiInternal.SetPlayerPDAWidget(1, pda)"));
+        assert!(!open("_GuiInternal.SetPlayerPDAWidget(1, 0)"));
+    }
+
     /// The contract's time shown stands with the PDA open (`GuiGameTimer`
     /// is given none), while its own screen's time (`GuiUpdate`) runs.
     #[test]
@@ -9469,6 +9501,7 @@ mod paint_tests {
             pause_available: false,
             store_up: false,
             fanfare_up: false,
+            pda_open: false,
             log: None,
         }
     }

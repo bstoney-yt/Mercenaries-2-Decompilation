@@ -4,9 +4,9 @@
 use super::script_buttons::play_tick;
 use super::{MissionLink, State};
 use crate::game::Game;
-use crate::input::{Bindings, Input};
+use crate::input::{Action, Bindings, Input};
 use m2_game::mission::{GameData, Mission};
-use m2_math::glam::Vec3;
+use m2_math::glam::{Quat, Vec3};
 use winit::keyboard::KeyCode;
 
 const TICK: f32 = 1.0 / 60.0;
@@ -127,7 +127,7 @@ fn the_world_stands_while_the_pda_is_open() {
     play.press(KeyCode::KeyG);
     play.press(KeyCode::F1);
     assert!(!play.game.support.pda, "its key closes it");
-    assert!(!play.input.pressed(crate::input::Action::Throw));
+    assert!(!play.input.pressed(Action::Throw));
     play.run(2.0);
     assert!(play.count("contract") >= contract + 3, "it runs on");
     assert!(play.reporter() > reported + 1.9);
@@ -146,4 +146,99 @@ fn in_co_op_the_pda_stops_nothing() {
     play.run(2.0);
     assert!(play.count("contract") >= contract + 3);
     assert!(play.reporter() > reported + 1.9);
+}
+
+/// What is still held as the PDA closes is hers at once, as the 360's held
+/// words are: she walks, and an automatic gun fires. A trigger pulled in it
+/// is no new pull after, for a gun that fires once a pull.
+#[test]
+fn what_is_held_as_the_pda_closes_is_hers() {
+    for semi in [false, true] {
+        let mut play = Play::new();
+        let mut world = m2_engine::World::by_hand(Default::default()).unwrap();
+        world.physics.add_static(
+            m2_engine::physics::StaticKey::Cell(1),
+            &m2_engine::CollisionShape::cuboid(Vec3::new(900.0, 5.0, 900.0)),
+            Vec3::Y * -5.0,
+            Quat::IDENTITY,
+        );
+        play.game.scene.world = Some(world);
+        play.game.combat.rifle.semi = semi;
+        play.run(1.0);
+        play.press(KeyCode::F1);
+        play.input.button(Action::MoveForward, true);
+        play.input.button(Action::Fire, true);
+        let at = |p: &Play| p.game.scene.player.as_ref().unwrap().character.position;
+        let stood = at(&play);
+        play.run(1.0);
+        assert_eq!(at(&play), stood, "not in the PDA");
+        assert_eq!(play.game.combat.fired.total(), 0);
+        play.press(KeyCode::F1);
+        assert!(!play.game.support.pda);
+        play.run(1.0);
+        assert!(at(&play).distance(stood) > 1.0, "{} {stood}", at(&play));
+        let fired = play.game.combat.fired.total();
+        assert_eq!(fired == 0, semi, "{fired} shots");
+    }
+}
+
+/// The PDA's script may refuse to open it, and then asks for no pause:
+/// `MrxState`'s lock keeps it shut, but shuts none that is open; its
+/// suppression does both.
+#[test]
+fn a_pda_the_scripts_refuse_stops_nothing() {
+    let mut play = Play::new();
+    let lua = |play: &Play, code: &str| {
+        let State::Running(m) = &play.link.state else {
+            unreachable!()
+        };
+        m.lua().load(code).exec().unwrap();
+    };
+    let runs = |play: &mut Play| {
+        let before = play.reporter();
+        play.run(1.0);
+        play.reporter() - before > 0.9
+    };
+    lua(
+        &play,
+        r#"
+        locked = true
+        MrxState = { IsLocked = function() return locked end }
+        widget = { CustomData = { nSuppressedCount = 0 } }
+        MrxGui = { GetWidgetByNameAndOwner = function(name)
+            return name == "PDA" and widget or nil
+        end }
+        "#,
+    );
+    play.press(KeyCode::F1);
+    assert!(play.game.support.pda);
+    assert!(runs(&mut play), "locked");
+    lua(&play, "locked = false");
+    play.run(0.1);
+    assert!(!runs(&mut play), "open");
+    lua(&play, "locked = true");
+    assert!(!runs(&mut play), "a lock shuts none that is open");
+    lua(
+        &play,
+        "locked = false widget.CustomData.nSuppressedCount = 1",
+    );
+    play.run(0.1);
+    assert!(runs(&mut play), "suppressed");
+}
+
+/// Where the HUD's scripts run, the world stands once they have the PDA
+/// open (`SetPlayerPDAWidget`), not from its key.
+#[test]
+fn the_world_runs_until_the_huds_pda_is_open() {
+    let mut play = Play::new();
+    play.game.pda_open = Some(false);
+    play.press(KeyCode::F1);
+    let reported = play.reporter();
+    play.run(1.0);
+    assert!(play.reporter() > reported + 0.9);
+    play.game.pda_open = Some(true);
+    play.run(0.1);
+    let reported = play.reporter();
+    play.run(1.0);
+    assert_eq!(play.reporter(), reported);
 }

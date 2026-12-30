@@ -17281,6 +17281,7 @@ impl Running {
         {
             self.pause_news(news, config, event_loop);
         }
+        self.game.pda_open = self.hud.game.as_ref().and_then(gamehud::GameHud::pda_open);
         // The mission's callbacks the game's HUD called (the contract
         // fanfare closing), back to the mission's scripts.
         if let (Some(g), Some(m)) = (&mut self.hud.game, &mut self.mission) {
