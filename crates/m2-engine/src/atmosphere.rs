@@ -118,14 +118,19 @@ pub struct Atmosphere {
     /// Inferred from the game's haze shaders, which take `(force,
     /// 1 / limit)` for each layer; `None` where a record lacks them.
     pub haze_layers: Option<[f32; 4]>,
-    /// `Tone_R`, `Tone_G`, `Tone_B`: among the cloud settings (between
-    /// `ShadowK` and `LightBlend`), so taken as the clouds' tint.
+    /// `Tone_R`, `Tone_G`, `Tone_B`: the clouds' tint, display values.
     pub tone: Vec3,
-    /// `DarknessK`: how dark thick cloud grows: the game's cloud shader
-    /// divides its light by `1 + mass * c`, `c` taken as this times
-    /// [`CLOUD_DARKNESS_PER_K`] (inferred: the clearest bright records have
-    /// 10, the war zones 300; see that constant).
+    /// `DarknessK`, and `Thickness`: how dark thick cloud grows; the game's
+    /// cloud shader divides its light by `1 + mass * c`, `c` their product
+    /// times [`CLOUD_DARKNESS`].
     pub cloud_darkness: f32,
+    pub cloud_thickness: f32,
+    /// `PhaseK` and `PhaseScale`: the g and the scale of the phase the
+    /// clouds' light goes through.
+    pub cloud_phase: [f32; 2],
+    /// `LightBlend`: how far the clouds' tone goes to the sun's colour (0
+    /// in most records; the sun lights them with the air either way).
+    pub cloud_light_blend: f32,
     /// `BloomAmount`, `BloomMultiplier`, `BloomThreshold`,
     /// `BloomBlurRadius` (the radius is not used yet).
     pub bloom: [f32; 4],
@@ -422,16 +427,10 @@ fn towards_sun(t: f32) -> Vec3 {
 /// the searchlights' beams in full; below it they fade out (inferred).
 const BEAMS_FULL_RAMP: f32 = 0.3;
 
-/// The cloud shader's darkness per unit of `DarknessK` (`c` in
-/// [`Atmosphere::cloud_darkness`]). The proportion is inferred from the
-/// records: `DarknessK` is 10 in the clearest, brightest ones (the
-/// default, `ALHQ`, `GRstripmine`) and 100 to 300 in the war zones and
-/// `PMCinterior`'s `warzone`; taken the other way round (400 over it, as
-/// before) the default's clouds were the darkest of all, black blotches
-/// over the PmcCon001 drive against white cloud in PC footage. The scale
-/// is fitted by eye: at 0.04 the default's clouds are white (round
-/// grade01). `M2_CLOUDK=inverse` takes [`CLOUD_MASS`] over it as before.
-const CLOUD_DARKNESS_PER_K: f32 = 0.04;
+/// The scale on `Thickness` times `DarknessK` in the clouds' darkening,
+/// from the 360 code (0x821CF750, constant at 0x820F8BE4), which hands it
+/// to its cloud pixel shader.
+const CLOUD_DARKNESS: f32 = 0.001;
 
 /// [`ToneMap::average_power`] for the game's own luminance average.
 const GAME_AVERAGE: f32 = -1.0;
@@ -557,6 +556,9 @@ impl Atmosphere {
                 ])
             })(),
             cloud_darkness: float("DarknessK").unwrap_or(0.0),
+            cloud_thickness: float("Thickness").unwrap_or(0.0),
+            cloud_phase: ["PhaseK", "PhaseScale"].map(|n| float(n).unwrap_or(0.0)),
+            cloud_light_blend: float("LightBlend").unwrap_or(0.0),
             tone: Vec3::new(
                 float("Tone_R").unwrap_or(1.0),
                 float("Tone_G").unwrap_or(1.0),
@@ -722,6 +724,9 @@ impl Atmosphere {
             },
             tone: v(self.tone, to.tone),
             cloud_darkness: f(self.cloud_darkness, to.cloud_darkness),
+            cloud_thickness: f(self.cloud_thickness, to.cloud_thickness),
+            cloud_phase: std::array::from_fn(|i| f(self.cloud_phase[i], to.cloud_phase[i])),
+            cloud_light_blend: f(self.cloud_light_blend, to.cloud_light_blend),
             bloom: std::array::from_fn(|i| f(self.bloom[i], to.bloom[i])),
             light_time: std::array::from_fn(|i| f(self.light_time[i], to.light_time[i])),
             coverage: f(self.coverage, to.coverage),
@@ -803,6 +808,9 @@ impl Atmosphere {
             haze_layers: None,
             tone: Vec3::ONE,
             cloud_darkness: 0.0,
+            cloud_thickness: 0.0,
+            cloud_phase: [0.0; 2],
+            cloud_light_blend: 0.0,
             bloom: [0.0; 4],
             light_time: [0.0; 2],
             coverage: 0.0,
@@ -1080,17 +1088,10 @@ impl Atmosphere {
         lighting.bloom_threshold = self.bloom[2];
         // Clouds are lit by the game's formula; `M2_CLOUDS=old` lights
         // them as before.
-        lighting.clouds.darkness =
-            (!env_is("M2_CLOUDS", "old")).then_some(if env_is("M2_CLOUDK", "inverse") {
-                cloud_mass() / self.cloud_darkness.max(1.0)
-            } else {
-                // `M2_CLOUDK=<x>`: darkness `x` per unit of `DarknessK`.
-                std::env::var("M2_CLOUDK")
-                    .ok()
-                    .and_then(|v| v.parse::<f32>().ok())
-                    .unwrap_or(CLOUD_DARKNESS_PER_K)
-                    * self.cloud_darkness.max(0.0)
-            });
+        lighting.clouds.darkness = (!env_is("M2_CLOUDS", "old"))
+            .then_some((self.cloud_thickness * self.cloud_darkness * CLOUD_DARKNESS).max(0.0));
+        lighting.clouds.phase = self.cloud_phase;
+        lighting.clouds.light_blend = self.cloud_light_blend;
         // `M2_CLOUDS=off` leaves the sky to the haze alone.
         lighting.clouds.coverage = if env_is("M2_CLOUDS", "off") {
             0.0
@@ -1178,30 +1179,6 @@ impl Atmosphere {
                 .haze_layers
                 .filter(|_| !env_is("M2_HAZE", "old"))
                 .map(|[f1, l1, f2, l2]| [f1, recip(l1), f2, recip(l2)]),
-            // What the air keeps is tinted by the sun's colour, as the
-            // game's shaders multiply it by `E * dirLightColor` (PC round R;
-            // that `ScatteringTermMultiplier.x` is 1 there is inferred from
-            // `ScatterExtinctionMultiplier`, 1 in every record). With it the
-            // night island and sea came to footage's brightness and hue
-            // (rounds J and I). Half of it (`SUN_TINT`) lands closest on
-            // Carmona by day and on the night sea (round F). `M2_EXT_SUN=off`
-            // leaves it out, `=norm` takes it over its brightest channel,
-            // `=luma` over its luminance, and a number that far from white.
-            sun_tint: {
-                let c = self.light_color.max(Vec3::ZERO);
-                let env = std::env::var("M2_EXT_SUN").unwrap_or_default();
-                match env.as_str() {
-                    "off" => None,
-                    "norm" => Some(c / c.max_element().max(1e-3)),
-                    "luma" => Some(c / c.dot(Vec3::new(0.2126, 0.7152, 0.0722)).max(1e-3)),
-                    v => Some(Vec3::ONE.lerp(c, v.parse().unwrap_or(SUN_TINT))),
-                }
-            },
-            // Surfaces are lit by the sun's brightness alone, its hue
-            // coming in once, through the tint above: with the hue twice
-            // the road's sunlit patches came out orange (PC round G, S .53
-            // against .42). `M2_SUN_HUE=colour` lights them by its colour.
-            grey_sun: !env_is("M2_SUN_HUE", "colour"),
             ..Haze::default()
         }
     }
@@ -1614,18 +1591,6 @@ enum Lit {
     Post,
 }
 
-/// How far the air's tint goes from white to the sun's colour (PC round
-/// F: the AMX's hue ratios, the jungle's and town's saturation and the
-/// night sea all land closest at a half).
-const SUN_TINT: f32 = 0.5;
-
-/// The game's cloud mass where our clouds are opaque, over `DarknessK`
-/// in the cloud shader's darkening: fitted to the town's cream sky in
-/// footage and the night sky overhead at the mission's start (PC round O:
-/// the night's top was 129, 115 and 89 against footage's 80 at 50, 110
-/// and 250, the town's sky 177, 168 and 153 against 140 and over).
-const CLOUD_MASS: f32 = 400.0;
-
 /// How deep the air in front of the cloud deck is reckoned (metres): the
 /// game's deck is a quad of some size, so near the horizon it is not the
 /// tens of kilometres away a plane would be. Fitted: at 4 km the night
@@ -1633,17 +1598,6 @@ const CLOUD_MASS: f32 = 400.0;
 /// it, as in footage of the mission's start (PC round N; unlimited, the
 /// horizon away from the moon was near black).
 const CLOUD_REACH: f32 = 4000.0;
-
-/// [`CLOUD_MASS`], or `M2_CLOUD_MASS` to fit it by hand.
-fn cloud_mass() -> f32 {
-    static MASS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *MASS.get_or_init(|| {
-        std::env::var("M2_CLOUD_MASS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(CLOUD_MASS)
-    })
-}
 
 /// Whether environment variable `name` is set to `value`.
 fn env_is(name: &str, value: &str) -> bool {
@@ -1718,6 +1672,9 @@ mod tests {
             haze_layers: None,
             tone: Vec3::ONE,
             cloud_darkness: 0.0,
+            cloud_thickness: 0.0,
+            cloud_phase: [0.0; 2],
+            cloud_light_blend: 0.0,
             bloom: [0.0; 4],
             light_time: [light_time, 0.0],
             coverage: 0.0,
@@ -2060,25 +2017,38 @@ mod tests {
     }
 
     #[test]
-    fn clouds_darken_with_darkness_k() {
-        let mut lighting = Lighting::default();
+    fn clouds_take_the_records_own_light_fields() {
+        // 0x821CF750 hands the cloud shader Thickness x DarknessK x 0.001,
+        // PhaseK, PhaseScale and the tone blended by LightBlend.
         let clear = Atmosphere {
             cloud_darkness: 10.0,
+            cloud_thickness: 50.0,
+            hg_g: 0.3,
+            cloud_phase: [0.8, 0.4],
             ..plain(0.2, 0.0)
         };
-        clear.apply(&mut lighting);
-        let light = lighting.clouds.darkness.unwrap();
-        let warzone = Atmosphere {
+        let war = Atmosphere {
             cloud_darkness: 300.0,
+            cloud_thickness: 100.0,
+            cloud_phase: [0.6, 0.2],
+            cloud_light_blend: 1.0,
             ..plain(0.2, 0.0)
         };
-        warzone.apply(&mut lighting);
-        let dark = lighting.clouds.darkness.unwrap();
-        assert!(
-            (light - 10.0 * CLOUD_DARKNESS_PER_K).abs() < 1e-6,
-            "{light}"
-        );
-        assert!((dark - 30.0 * light).abs() < 1e-3, "{dark}");
+        let clouds = |a: &Atmosphere| {
+            let mut lighting = Lighting::default();
+            a.apply(&mut lighting);
+            lighting.clouds
+        };
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-4, "{a}, not {b}");
+        near(clouds(&clear).darkness.unwrap(), 0.5);
+        assert_eq!(clouds(&clear).phase, [0.8, 0.4], "not the haze's g");
+        near(clouds(&war).darkness.unwrap(), 30.0);
+        near(clouds(&war).light_blend, 1.0);
+        // The fields blend, and what they make follows.
+        let half = clouds(&clear.lerp(&war, 0.5));
+        near(half.darkness.unwrap(), 75.0 * 155.0 * 0.001);
+        near(half.phase[0], 0.7);
+        near(half.light_blend, 0.5);
     }
 
     // From the 360 code (`End`, 0x82319288): a script's light goes over a

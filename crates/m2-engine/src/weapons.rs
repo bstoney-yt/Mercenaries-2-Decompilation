@@ -449,12 +449,46 @@ impl Ammo {
     /// from 45 m (it was read before as a share of `Damage` lost by 50 m,
     /// inferred: 5.74 at 30 m).
     pub fn damage_at(&self, distance: f32) -> f32 {
-        let (start, stop) = self.falloff;
-        if self.dropoff == 0.0 || distance <= start {
-            return self.damage;
+        self.own_damage(false).at(distance)
+    }
+
+    /// What it does itself to what it strikes, its blast apart, `hers` or
+    /// another's.
+    pub fn own_damage(&self, hers: bool) -> OwnDamage {
+        OwnDamage {
+            damage: self.damage,
+            least: self.damage_min,
+            falloff: self.falloff,
+            dropoff: self.dropoff,
+            hero: if hers { self.hero } else { 1.0 },
         }
-        let metres = (distance - start).min(stop);
-        (self.damage - self.dropoff * metres).max(self.damage_min)
+    }
+}
+
+/// What a round in flight does itself to what it strikes. From the 360
+/// code (`Projectile_HitTest` 0x82296940): its `Damage` less its drop over
+/// the metres flown ([`Ammo::damage_at`]), then times its `HeroMultiplier`
+/// if the gun's holder is a player (the round's flag 0x80000, set by
+/// 0x82298208 from the gun's +0x1C), whatever it strikes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OwnDamage {
+    damage: f32,
+    least: f32,
+    falloff: (f32, f32),
+    dropoff: f32,
+    hero: f32,
+}
+
+impl OwnDamage {
+    /// Its damage `flown` metres on.
+    pub fn at(&self, flown: f32) -> f32 {
+        let (start, stop) = self.falloff;
+        let damage = if self.dropoff == 0.0 || flown <= start {
+            self.damage
+        } else {
+            (self.damage - self.dropoff * (flown - start).min(stop)).max(self.least)
+        };
+        damage * self.hero
     }
 }
 

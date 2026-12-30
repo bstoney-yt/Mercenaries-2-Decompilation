@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use m2_engine::durability::BurnDown;
 use m2_engine::tuning::DamageTable;
-use m2_engine::weapons::{AimWander, Ammo, Blast, Feel, Flight, Throwable, WeaponSpec};
+use m2_engine::weapons::{AimWander, Ammo, Blast, Feel, Flight, OwnDamage, Throwable, WeaponSpec};
 use m2_engine::{GpuModel, Physics, Skeleton, StateFx, StaticKey, VehicleId};
 use m2_math::glam::{Mat4, Quat, Vec3};
 
@@ -444,6 +444,8 @@ struct PilotGun {
     wait: f32,
     /// Its weapons' clips, by `Priority`.
     clips: Vec<m2_engine::weapons::AiClip>,
+    /// How far its aim has wandered ([`Combat::wander_step`]).
+    wander: AimWander,
 }
 
 /// The cosine of 0x822EC720's view half-angle as 0x822F0098 asks it
@@ -550,6 +552,8 @@ struct CrewGun {
     /// Whether its cycle had the trigger pulled when last asked.
     pulled: bool,
     clip: m2_engine::weapons::AiClip,
+    /// How far its gunner's aim has wandered ([`Combat::wander_step`]).
+    wander: AimWander,
 }
 
 /// Half the side of the world's box, metres: from the 360 code, the
@@ -2192,12 +2196,14 @@ pub struct Strike {
     /// ([`crate::destruct::Destruction::wear`]).
     pub round: f32,
     pub kind: u32,
+    /// Whether to her account: not a soldier's or a crew's.
+    pub hers: bool,
 }
 
 /// A round with no blast striking something ([`Combat::round_strikes`]):
 /// where it flew from, its way, how far it went, the person it hit if one,
-/// its own `Damage` and `DamageKey`, the vehicle that fired it, and
-/// whether a soldier's.
+/// what it does itself ([`OwnDamage`]) and its `DamageKey`, the vehicle that
+/// fired it, and whether a soldier's.
 #[derive(Clone, Copy, Debug)]
 struct DirectHit {
     from: Vec3,
@@ -2499,10 +2505,9 @@ enum Projectile {
         /// A homing missile fired on a lock on her vehicle: its number
         /// for the scripts ([`crate::homing::ScriptSide`]).
         round: Option<u32>,
-        /// Its round's own `Damage`, dealt to what it strikes when it
-        /// has no blast (a chain cannon's or deck cannon's round: no
-        /// `Explosive` reached from it, so the 360 makes no area damage).
-        direct: f32,
+        /// What it does itself to what it strikes, blast or none
+        /// ([`OwnDamage`]).
+        direct: OwnDamage,
         /// Its round's `GravityScale`: how much of the world's gravity
         /// bends its path ([`m2_engine::ordnance::step`]).
         gravity: f32,
@@ -3238,6 +3243,12 @@ pub struct Combat {
     gunner_pulled: Vec<bool>,
     /// Each such gunner's clip ([`m2_engine::weapons::AiClip`]).
     gunner_clips: Vec<m2_engine::weapons::AiClip>,
+    /// How far each such gunner's aim has wandered.
+    gunner_wander: Vec<AimWander>,
+    /// Each fighting template's `Accuracy` and `Honorable`, by name, lower
+    /// case ([`m2_engine::world::Templates::fighter_aims`]): what a
+    /// vehicle's riders aim by.
+    pub rider_aims: std::collections::HashMap<String, (f32, f32)>,
     /// What AI pilots ask their guns to fire at this frame
     /// ([`crate::gunships`]), her camera's eye and heading then (for
     /// [`Combat::pilots_fire`]'s view check), and each such gun's timers.
@@ -3756,6 +3767,8 @@ impl Default for Combat {
             gunner_cycle: Vec::new(),
             gunner_pulled: Vec::new(),
             gunner_clips: Vec::new(),
+            gunner_wander: Vec::new(),
+            rider_aims: Default::default(),
             pilot_shots: Vec::new(),
             ordered: std::collections::HashMap::new(),
             pilot_view: None,
@@ -6235,7 +6248,7 @@ impl Combat {
                     owner: None,
                     fired_by: None,
                     blast: ammo.burst(),
-                    direct: ammo.damage,
+                    direct: ammo.own_damage(true),
                     homing: None,
                     key: ammo.key,
                     army: false,
@@ -6288,6 +6301,7 @@ impl Combat {
                 key,
                 round: damage,
                 kind: round_kind(ammo.key),
+                hers: true,
             });
         }
         if let Some((d, Some(j))) = hit
@@ -6591,7 +6605,7 @@ impl Combat {
             owner: None,
             fired_by,
             blast: l.ammo.burst(),
-            direct: l.ammo.damage,
+            direct: l.ammo.own_damage(false),
             homing,
             key: l.ammo.key,
             army: true,
@@ -6890,6 +6904,7 @@ impl Combat {
                     key: Some(key),
                     round,
                     kind: round_kind(gun.and_then(|g| g.damage_key)),
+                    hers: false,
                 });
             }
         }
@@ -6951,6 +6966,15 @@ impl Combat {
             }
         }
         self.heavy_rounds().next()
+    }
+
+    /// One tick of the crews' guns, for `--gunner-wander-check`: where the
+    /// shells, rockets and lobbed rounds they fire leave from, and their
+    /// velocity. None is left to fly on.
+    pub(crate) fn crew_rounds(&mut self, f: &mut Field<'_>, dt: f32) -> Vec<(Vec3, Vec3)> {
+        self.projectiles.clear();
+        self.crews_fire(f, dt);
+        self.heavy_rounds().collect()
     }
 
     /// The shells, rockets and lobbed rounds in flight: where, and their
@@ -8001,7 +8025,10 @@ impl Combat {
             owner: None,
             fired_by: None,
             blast: self.launcher.blast(),
-            direct: self.launcher.ammo.map_or(0.0, |a| a.damage),
+            direct: self
+                .launcher
+                .ammo
+                .map_or(OwnDamage::default(), |a| a.own_damage(true)),
             homing,
             key: self.launcher.ammo.and_then(|a| a.key),
             army: false,
@@ -8413,7 +8440,7 @@ impl Combat {
                     owner: Some(id),
                     fired_by: None,
                     blast: ammo.burst(),
-                    direct: ammo.damage,
+                    direct: ammo.own_damage(hers),
                     homing,
                     key: ammo.key,
                     army: self.crew_firing,
@@ -8533,6 +8560,7 @@ impl Combat {
             self.gunner_cycle.clear();
             self.gunner_pulled.clear();
             self.gunner_clips.clear();
+            self.gunner_wander.clear();
             return;
         };
         let seats = armed_seats(&f.vehicles[i]);
@@ -8541,6 +8569,8 @@ impl Combat {
         self.gunner_cycle.resize(riders, Default::default());
         self.gunner_pulled.resize(riders, false);
         self.gunner_clips.resize(riders, Default::default());
+        self.gunner_wander.resize(riders, Default::default());
+        let aims = f.people.gunner_aims();
         let Some(body) = f.vehicles[i]
             .id
             .and_then(|id| f.physics.vehicle_transform(id))
@@ -8557,7 +8587,7 @@ impl Combat {
             .collect();
         // Her gunners ride with her: in her view as her vehicle is.
         let seen = crate::npc::in_view(self.pilot_view, centre);
-        for k in 0..riders {
+        for (k, &aims) in aims.iter().enumerate().take(riders) {
             self.gunner_wait[k] -= dt;
             self.gunner_cycle[k].tick(dt);
             self.gunner_clips[k].tick(dt);
@@ -8578,6 +8608,7 @@ impl Combat {
             let (near, far) = hint.map_or((0.0, GUNNER_RANGE), |h| (h.min_range, h.range));
             let gap = m.weapon.gap();
             let size = m2_engine::weapons::AiClip::size(m);
+            let aim_ai = m.weapon.aim_ai;
             let Some(at) = foes
                 .iter()
                 .copied()
@@ -8586,6 +8617,9 @@ impl Combat {
             else {
                 continue;
             };
+            let mut wander = self.gunner_wander[k];
+            self.wander_step(&mut wander, aims, None, dt);
+            self.gunner_wander[k] = wander;
             // Her seat's turret, turned toward him at its pace.
             let laid = match v.spec.aimer_of_seat(seats[seat]) {
                 Some(a) => {
@@ -8630,12 +8664,65 @@ impl Combat {
             if !pulls {
                 continue;
             }
+            let wandered = wander.aim(centre, at);
+            let at = m2_engine::gunner_aim::mounted_aim(centre, at, wandered, aim_ai);
             if self.fire_mount(f, i, seat, 0, Some(at)).is_some() {
                 self.gunner_clips[k].shot(size);
                 self.gunner_wait[k] = gap;
                 self.gunner_rounds += 1;
             }
         }
+    }
+
+    /// The `Accuracy` and `Honorable` of the rider in vehicle `v`'s seat
+    /// `seat`: his own template's `Ai`, as his mind has them (0x822D7D50).
+    /// A seat no crew list names has the port's stand-in, a plain VZ
+    /// soldier's (invented).
+    fn rider_aim(&self, v: &ParkedVehicle, seat: u32) -> (f32, f32) {
+        let d = m2_engine::ai::AiProfile::default();
+        crate::ride::Ride::of(v)
+            .rider(seat)
+            .and_then(|who| self.rider_aims.get(&who.to_ascii_lowercase()))
+            .copied()
+            .unwrap_or((d.accuracy, d.honorable))
+    }
+
+    /// How much she faces away from one aiming at her from `from`, the
+    /// cosine: from the 360 code (0x822BFAC0) by where her camera looks.
+    /// `None` with her in a vehicle, which is no person (inferred: that it
+    /// is then the vehicle he aims at).
+    fn her_back(&self, f: &Field<'_>, from: Vec3) -> Option<f32> {
+        if f.player.driving.is_some() {
+            return None;
+        }
+        let facing = f.player.facing;
+        let looks = self
+            .pilot_view
+            .map_or(Vec3::new(facing.sin(), 0.0, facing.cos()), |(_, ahead)| {
+                ahead
+            });
+        let line = self.target(f.player, true)? - from;
+        Some(looks.normalize_or_zero().dot(line.normalize_or_zero()))
+    }
+
+    /// One think of a vehicle gunner's wandering aim, as a soldier's
+    /// ([`AimWander`]). From the 360 code: a turret's, car's, boat's and
+    /// tank's gunner runs the soldiers' fire control (0x822C95D8), which
+    /// moves the weapon's aim point by his own `accuracy` and `honorable`
+    /// (0x822CB030, 0x822BFD90). `away`: how much she faces away; `None`
+    /// for any target but her on foot, for which `Honorable` counts nothing
+    /// (0x822BFAC0).
+    fn wander_step(
+        &mut self,
+        wander: &mut AimWander,
+        (accuracy, honorable): (f32, f32),
+        away: Option<f32>,
+        dt: f32,
+    ) {
+        let (s, k) = AimWander::miss(accuracy, honorable, away.unwrap_or(-1.0));
+        wander.step(s, k, dt, || {
+            m2_engine::weapons::normal_pick(|| self.random())
+        });
     }
 
     /// The vehicles whose crews have settled on her: one entry (the
@@ -8857,6 +8944,7 @@ impl Combat {
                     }
                 }
                 let Some(at) = gun.at else { continue };
+                let gun_on_her = gun.slot.who == Some(crate::npc::HER);
                 // Where a round will find it, and how much it falls on the way.
                 gun.watch.see(at, dt);
                 let seen = gun.watch.velocity;
@@ -8879,6 +8967,12 @@ impl Combat {
                         });
                 }
                 let (wait, empty) = (gun.wait, gun.clip.gunner_empty(size));
+                // His own aim wanders off it; the gun is laid on `at`.
+                let mut wander = gun.wander;
+                let aims = self.rider_aim(&f.vehicles[i], mount);
+                let her = gun_on_her.then(|| self.her_back(f, centre)).flatten();
+                self.wander_step(&mut wander, aims, her, dt);
+                self.crews.entry((i, seat)).or_default().wander = wander;
                 let v = &mut f.vehicles[i];
                 let laid = match aimer {
                     Some(a) => {
@@ -8947,6 +9041,8 @@ impl Combat {
                     eprintln!("homing: a crew's gun locked on her vehicle fires");
                 }
                 self.crew_firing = true;
+                let wandered = wander.aim(centre, at);
+                let at = m2_engine::gunner_aim::mounted_aim(centre, at, wandered, aim_ai);
                 let fired = self.fire_mount(f, i, seat, 0, Some(at)).is_some();
                 self.crew_firing = false;
                 if fired {
@@ -9054,6 +9150,21 @@ impl Combat {
             if fire && !loaded {
                 self.pilot_dry += 1;
             }
+            // Their aim wanders off her. From the 360 code: a helicopter's
+            // pilot's twice in a think while he holds the trigger (0x822AE598
+            // wanders the point and has 0x822CB030 wander that again), a
+            // turret of his being laid on the first.
+            let mut wander = self.pilot_guns[&(i, s.seat)].wander;
+            let (aims, aim_ai) = (self.rider_aim(v, seat), m.weapon.aim_ai);
+            let turret = v.spec.aimer_of_seat(seat).is_some();
+            let away = self.her_back(f, from);
+            let heli = s.lead.is_none();
+            self.wander_step(&mut wander, aims, away, dt);
+            let first = wander;
+            if heli && trigger != m2_engine::weapons::Trigger::Off {
+                self.wander_step(&mut wander, aims, away, dt);
+            }
+            self.pilot_guns.entry((i, s.seat)).or_default().wander = wander;
             if !fire || !loaded {
                 continue;
             }
@@ -9064,6 +9175,10 @@ impl Combat {
                     from, s.at, l.velocity, l.watched, true, s.at, l.speed, l.gravity,
                 )
             });
+            let point = if heli { first.aim(from, at) } else { at };
+            let laid = if heli && turret { point } else { at };
+            let wandered = wander.aim(from, point);
+            let at = m2_engine::gunner_aim::mounted_aim(from, laid, wandered, aim_ai);
             if let Some(gap) = self.fire_mount(f, i, s.seat, s.priority, Some(at)) {
                 let g = self.pilot_guns.entry((i, s.seat)).or_default();
                 g.wait = gap;
@@ -9167,9 +9282,10 @@ impl Combat {
             // other cannon shells; 1 on the Blast Cannon's).
             let shell = gun.and_then(|g| self.shells.get(&g.weapon));
             let model = shell.and_then(|a| a.model);
-            let (blast, key, direct, gravity) = shell.map_or((None, None, 0.0, 0.0), |a| {
-                (a.burst(), a.key, a.damage, a.gravity)
-            });
+            let (blast, key, direct, gravity) = shell
+                .map_or((None, None, OwnDamage::default(), 0.0), |a| {
+                    (a.burst(), a.key, a.own_damage(true), a.gravity)
+                });
             // A main gun that is a TOW (the M2A3's) flies on its wire.
             let homing = tow_of(v, self.seat)
                 .and_then(|(_, h)| h)
@@ -9943,7 +10059,7 @@ impl Combat {
             owner: None,
             fired_by: None,
             blast: ammo.burst(),
-            direct: ammo.damage,
+            direct: ammo.own_damage(false),
             homing: None,
             key: ammo.key,
             army: false,
@@ -10012,6 +10128,7 @@ impl Combat {
                     key: struck,
                     round: damage,
                     kind: round_kind(key),
+                    hers: !army,
                 });
             }
         }
@@ -10073,7 +10190,7 @@ impl Combat {
             }
             return;
         }
-        self.rocket_strikes_world(f.physics, (from, dir, d), damage, key);
+        self.rocket_strikes_world(f.physics, (from, dir, d), (damage, army), key);
     }
 
     /// A rocket with a blast that struck the world `d` metres along `dir`
@@ -10090,7 +10207,7 @@ impl Combat {
         &mut self,
         physics: &Physics,
         (from, dir, d): (Vec3, Vec3, f32),
-        damage: f32,
+        (damage, army): (f32, bool),
         key: Option<u32>,
     ) {
         let struck = physics
@@ -10105,6 +10222,7 @@ impl Combat {
             key: struck,
             round: damage,
             kind: key.unwrap_or(0),
+            hers: !army,
         });
     }
 
@@ -10410,6 +10528,7 @@ impl Combat {
                 // that): one of the cell.
                 round: MELEE_ROUND,
                 kind: m2_assets::name_hash("MeleeBash"),
+                hers: true,
             });
         }
     }
@@ -10465,6 +10584,7 @@ impl Combat {
             key,
             round: self.rifle.damage,
             kind: round_kind(self.rifle.ammo.and_then(|a| a.key)),
+            hers: true,
         }
     }
 
@@ -10851,6 +10971,7 @@ impl Combat {
                     key,
                     round: damage,
                     kind: round_kind(shot.ammo.and_then(|a| a.key)),
+                    hers: true,
                 });
             }
             Some(i) => {
@@ -11098,25 +11219,26 @@ impl Combat {
                     if *army {
                         armies.push(burst);
                     }
-                    if blast.is_some() && *direct > 0.0 {
+                    let damage = direct.at(*flown + d);
+                    if blast.is_some() && damage > 0.0 {
                         rocket_hits.push(DirectHit {
                             from: *at,
                             dir: step.normalize_or_zero(),
                             d,
                             who,
-                            damage: *direct,
+                            damage,
                             key: *key,
                             owner: *owner,
                             army: *army,
                         });
                     }
-                    if blast.is_none() && *direct > 0.0 {
+                    if blast.is_none() && damage > 0.0 {
                         strikes.push(DirectHit {
                             from: *at,
                             dir: step.normalize_or_zero(),
                             d,
                             who,
-                            damage: *direct,
+                            damage,
                             key: *key,
                             owner: *owner,
                             army: *army,
@@ -12930,7 +13052,7 @@ pub(crate) mod tests {
         c.rocket_strikes_world(
             &physics,
             (Vec3::new(0.0, 2.0, 1.9), Vec3::X, 9.5),
-            100.0,
+            (100.0, false),
             Some(rocket),
         );
         assert_eq!(c.struck.len(), 1);
@@ -12940,10 +13062,55 @@ pub(crate) mod tests {
         c.rocket_strikes_world(
             &physics,
             (Vec3::new(0.0, 2.0, 30.0), Vec3::X, 9.5),
-            100.0,
+            (100.0, false),
             None,
         );
         assert_eq!(c.struck.len(), 1);
+    }
+
+    // The playtest bot tells its own rounds that strike short from those of
+    // the soldiers about her by this.
+    #[test]
+    fn a_strike_on_the_world_says_whether_it_is_hers() {
+        use m2_engine::physics::CollisionShape;
+        let wall = CollisionShape::cuboid(Vec3::new(5.0, 5.0, 0.5));
+        let mut physics = m2_engine::Physics::new();
+        physics.add_static(StaticKey::Object(1), &wall, Vec3::Z * 10.5, Quat::IDENTITY);
+        physics.step(1.0 / 60.0);
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut Player::new(60.0, 0.0, 0.0, None),
+            people: &mut People::default(),
+            vehicles: &mut Vec::new(),
+            arsenal: &Arsenal::default(),
+            explosives: &mut [],
+        };
+        let mut combat = Combat::default();
+        let round = super::ArmyRound {
+            from: Vec3::ZERO,
+            spawn: None,
+            shooter: 1,
+            gun: None,
+            at_her: false,
+        };
+        let line = (Vec3::ZERO, Vec3::Z);
+        combat.army_round_lands(&mut field, round, line, Some((10.0, None)), None);
+        for army in [true, false] {
+            let hit = super::DirectHit {
+                from: Vec3::ZERO,
+                dir: Vec3::Z,
+                d: 10.0,
+                who: None,
+                damage: 20.0,
+                key: None,
+                owner: None,
+                army,
+            };
+            combat.round_strikes(&mut field, hit);
+            combat.rocket_strikes(&mut field, hit);
+        }
+        let hers: Vec<_> = combat.struck.iter().map(|s| s.hers).collect();
+        assert_eq!(hers, [false, false, false, true, true]);
     }
 
     // 0x8228B5F0: a person's bump hurts her only when the prop moves at
@@ -16105,6 +16272,208 @@ pub(crate) mod tests {
             loose: Vec::new(),
             debris_thrown: false,
             gone: false,
+        }
+    }
+
+    /// A round's record as the 360's `ProjectilePhysics` gives it:
+    /// `Damage`, `DamageDropoff`, its start, its stop, `DamageMinimum` and
+    /// `HeroMultiplier`. It bursts, for no damage.
+    fn shell_of([damage, dropoff, start, stop, least, hero]: [f32; 6]) -> Ammo {
+        let mut ammo = gun(1, 1, true).ammo;
+        ammo.damage = damage;
+        ammo.dropoff = dropoff;
+        ammo.falloff = (start, stop);
+        ammo.damage_min = least;
+        ammo.hero = hero;
+        ammo.key = Some(m2_assets::name_hash("RocketLarge"));
+        ammo.blast = ammo.blast.map(|b| Blast { damage: 0.0, ..b });
+        ammo
+    }
+
+    /// `Tank Shell (Default)` (0x80005696), 0x80009b30 and the RPG's
+    /// rocket (0x80004373), from the 360's data.
+    const TANK_SHELL: [f32; 6] = [100.0, 1.0, 25.0, 300.0, 50.0, 1.5];
+    const SHELL_9B30: [f32; 6] = [85.0, 1.0, 25.0, 300.0, 50.0, 2.0];
+    const RPG_ROCKET: [f32; 6] = [100.0, 0.0, 0.0, 300.0, 10.0, 1.5];
+
+    /// Who fires a round, each through the game's own way to fire it.
+    #[derive(Clone, Copy, Debug)]
+    enum Firer {
+        HerCannon,
+        HerMount,
+        HerLauncher,
+        CrewsMount,
+        Soldier,
+        /// A round fired by no one ([`Combat::fire_round`]).
+        NoOne,
+        /// Her rifle: a bullet, no shell or rocket.
+        HerRifle,
+    }
+
+    /// What a wall `off` metres on takes itself of `ammo` fired by `by`,
+    /// before the damage table's cell.
+    fn a_wall_takes(by: Firer, ammo: Ammo, off: f32) -> f32 {
+        use m2_engine::tuning::{GunTuning, VehicleTuning};
+        let mut physics = ground();
+        let wall = m2_engine::physics::CollisionShape::cuboid(Vec3::new(5.0, 5.0, 0.5));
+        let key = StaticKey::Entity(9);
+        physics.add_static(key, &wall, Vec3::new(0.0, 50.0, off + 0.5), Quat::IDENTITY);
+        let mut tank = crate::scene::tests::parked(None, None);
+        tank.spec = crate::npc::tests::tank(VehicleTuning {
+            gun: Some(GunTuning {
+                weapon: 5,
+                rate_of_fire: 45.0,
+                rounds: 9,
+                velocity: 72.0,
+                max_velocity: 72.0,
+                gravity_scale: 0.0,
+                flash: None,
+                sound_bank: None,
+            }),
+            ..VehicleTuning::default()
+        });
+        let mut heli = gunship(0.0);
+        heli.spec.armed[1].weapon.ammo = ammo;
+        let mut vehicles = vec![tank, heli];
+        for (v, x) in vehicles.iter_mut().zip([60.0, 90.0]) {
+            v.id = Some(physics.add_vehicle(&v.spec, Vec3::new(x, 0.1, 0.0), 0.0));
+        }
+        physics.step(1.0 / 60.0);
+        let mut player = Player::new(-60.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        let post = Brain::Post { facing: 0.0 };
+        let at = Vec3::new(-90.0, 0.0, 0.0);
+        people
+            .npcs
+            .push(Npc::new(0, &rig(), at, 0.0, post, Some(1)));
+        people.npcs[0].launcher = Some(m2_engine::weapons::NpcLauncher {
+            ammo,
+            ..crate::npc::tests::soldier_launcher()
+        });
+        let mut combat = Combat {
+            launcher: Rifle {
+                ammo: Some(ammo),
+                ..Rifle::launcher(Weapon::Rpg)
+            },
+            launcher_rounds: Some(Rounds { clip: 1, stored: 0 }),
+            ..Combat::default()
+        };
+        combat.shells.insert(5, ammo);
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &Arsenal::default(),
+            explosives: &mut [],
+        };
+        let f = &mut field;
+        let ahead = Some(Vec3::new(90.0, 2.0, 100.0));
+        match by {
+            Firer::HerCannon => combat.vehicle_fire(f, 0, false),
+            Firer::HerMount => drop(combat.fire_mount(f, 1, 0, 1, None)),
+            Firer::HerLauncher => combat.launch(f),
+            Firer::CrewsMount => drop(combat.fire_mount(f, 1, 0, 1, ahead)),
+            Firer::Soldier => combat.npc_launch(f, 0, ahead, None),
+            Firer::NoOne => combat.fire_round(Vec3::ZERO, Vec3::Z, &ammo),
+            Firer::HerRifle => combat.projectiles.push(Projectile::Bullet {
+                at: Vec3::ZERO,
+                velocity: Vec3::Z,
+                flown: 0.0,
+                shot: Shot {
+                    ammo: Some(ammo),
+                    damage: 0.0,
+                    firing: 0,
+                    round: Round::Bullet,
+                },
+            }),
+        }
+        // The round as it was launched, but flying at the wall.
+        assert_eq!(combat.projectiles.len(), 1, "{by:?}");
+        let (Projectile::Rocket { at, velocity, .. } | Projectile::Bullet { at, velocity, .. }) =
+            &mut combat.projectiles[0]
+        else {
+            panic!("{by:?} fires no rocket, shell or bullet");
+        };
+        (*at, *velocity) = (Vec3::Y * 50.0, Vec3::Z * 144.0);
+        for _ in 0..120 {
+            combat.fly(f, 1.0 / 60.0);
+        }
+        let hit = combat.struck.iter().find(|s| s.key == Some(key));
+        hit.expect("the wall is struck").round
+    }
+
+    // 0x82296940: a shell's own damage falls by its `DamageDropoff` a metre
+    // past `DamageDropoffStart`, never under `DamageMinimum`, whoever fires
+    // it, and with a blast or without.
+    #[test]
+    fn a_shells_own_damage_falls_with_the_metres_it_flew() {
+        let shell = shell_of(TANK_SHELL);
+        let inert = Ammo {
+            blast: None,
+            ..shell
+        };
+        for (off, damage) in [(10.0, 100.0), (45.0, 80.0), (90.0, 50.0)] {
+            for (by, ammo) in [
+                (Firer::NoOne, shell),
+                (Firer::NoOne, inert),
+                (Firer::CrewsMount, shell),
+                (Firer::Soldier, shell),
+            ] {
+                let took = a_wall_takes(by, ammo, off);
+                assert!((took - damage).abs() < 0.1, "{by:?} at {off} m: {took}");
+            }
+        }
+    }
+
+    // 0x82296940: her shells and rockets do their `HeroMultiplier` times
+    // that, from every gun she holds; no one else's do.
+    #[test]
+    fn her_shells_and_rockets_do_their_hero_multiple() {
+        let shell = shell_of(TANK_SHELL);
+        for by in [Firer::HerCannon, Firer::HerMount, Firer::HerLauncher] {
+            let took = a_wall_takes(by, shell, 10.0);
+            assert!((took - 150.0).abs() < 0.1, "{by:?}: {took}");
+        }
+        for by in [Firer::CrewsMount, Firer::Soldier, Firer::NoOne] {
+            let took = a_wall_takes(by, shell, 10.0);
+            assert!((took - 100.0).abs() < 0.1, "{by:?}: {took}");
+        }
+        // The multiple is of what is left after the drop.
+        let took = a_wall_takes(Firer::HerCannon, shell, 90.0);
+        assert!((took - 75.0).abs() < 0.1, "{took}");
+        // The shell of 85 does 100 from 60 m on and 170 from close.
+        let other = shell_of(SHELL_9B30);
+        let took = [10.0, 90.0].map(|off| a_wall_takes(Firer::HerCannon, other, off));
+        assert!((took[0] - 170.0).abs() < 0.1 && (took[1] - 100.0).abs() < 0.1);
+        // The RPG's rocket has the multiple and no drop.
+        for off in [10.0, 90.0] {
+            let took = a_wall_takes(Firer::HerLauncher, shell_of(RPG_ROCKET), off);
+            assert!((took - 150.0).abs() < 0.1, "{off} m: {took}");
+        }
+    }
+
+    // What neither rule covers does what it did before them: a rocket whose
+    // record has no drop, fired by a soldier or with a `HeroMultiplier` of
+    // 1, and her carbine's bullet (0x8000af92) on a wall, which is no shell
+    // or rocket.
+    #[test]
+    fn rounds_neither_rule_covers_do_the_damage_they_did() {
+        let rocket = shell_of(RPG_ROCKET);
+        let plain = Ammo {
+            hero: 1.0,
+            ..rocket
+        };
+        for off in [10.0, 90.0] {
+            assert_eq!(a_wall_takes(Firer::Soldier, rocket, off), 100.0);
+            for by in [Firer::HerLauncher, Firer::HerCannon, Firer::HerMount] {
+                assert_eq!(a_wall_takes(by, plain, off), 100.0, "{by:?}");
+            }
+        }
+        let bullet = shell_of([6.0, 0.1, 15.0, 50.0, 3.0, 3.0]);
+        for (off, damage) in [(10.0, 6.0), (30.0, 4.5), (90.0, 3.0)] {
+            let took = a_wall_takes(Firer::HerRifle, bullet, off);
+            assert!((took - damage).abs() < 0.01, "{off} m: {took}");
         }
     }
 
@@ -19625,6 +19994,195 @@ pub(crate) mod tests {
         // 24 or 25 looks held, by rounding: under 5 s, never past it.
         assert!((24..=25).contains(&held), "{held} {unseen}");
         assert!(unseen < CREW_LOST && unseen > CREW_LOST - CREW_LOOK - 1e-3);
+    }
+
+    /// Whose gun [`mounted_spread`] has fire.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mounts {
+        Crew,
+        HerGunner,
+        /// A pursuer's gunner, who leads her.
+        Pursuer,
+        Pilot,
+    }
+
+    /// The widest angle between any two of 20 s of rounds
+    /// ([`mounted_rounds`]).
+    fn mounted_spread(whose: Mounts, aims: (f32, f32), aim_ai: f32, yaw: f32) -> f32 {
+        let (ways, _) = mounted_rounds(whose, aims, aim_ai, yaw, 1200);
+        assert!(ways.len() > 3, "{} rounds", ways.len());
+        (ways.iter())
+            .flat_map(|a| ways.iter().map(|b| a.angle_between(*b)))
+            .fold(0.0, f32::max)
+    }
+
+    /// The ways of the rounds that `whose` gun, which strays by nothing
+    /// itself, sends in `frames` from 60 m at one who stands still, and
+    /// where a pilot's or pursuer's wander is then. Its rider has `aims` for
+    /// `Accuracy` and `Honorable`; she looks along `yaw`, the gun's way at 0.
+    fn mounted_rounds(
+        whose: Mounts,
+        aims: (f32, f32),
+        aim_ai: f32,
+        yaw: f32,
+        frames: usize,
+    ) -> (Vec<Vec3>, AimWander) {
+        let dt = 1.0 / 60.0;
+        let mut physics = ground();
+        let mut v = gunship(0.0);
+        if whose != Mounts::Pilot {
+            v.spec.kind = "car".into();
+        }
+        v.spec.tuning.gun = None;
+        v.spec.armed.remove(0);
+        v.spec.armed[0].priority = 0;
+        v.spec.armed[0].weapon.aim_ai = aim_ai;
+        v.crew = vec![("seat_driver".into(), "VZ Soldier".into())];
+        if whose == Mounts::HerGunner {
+            v.spec.armed[0].seat = m2_assets::name_hash("seat_gunner");
+            v.crew.clear();
+        }
+        v.id = Some(physics.add_vehicle(&v.spec, Vec3::new(0.0, 0.1, 0.0), 0.0));
+        physics.step(dt);
+        let mut vehicles = vec![v];
+        let mut player = Player::new(0.0, 60.0, 0.0, None);
+        let mut people = People::default();
+        for _ in 0..3 {
+            player.update(&physics, Default::default(), dt);
+        }
+        if whose == Mounts::HerGunner {
+            player.driving = Some(0);
+            let foe = Vec3::new(0.0, 0.0, 60.0);
+            let post = Brain::Post { facing: 0.0 };
+            let mut foe = Npc::new(0, &rig(), foe, 0.0, post, None);
+            foe.faction = Some("Vza");
+            people.npcs.push(foe);
+            people.seat_gunner(7, aims);
+        }
+        let mut c = Combat {
+            pilot_view: Some((
+                player.character.position,
+                Vec3::new(yaw.sin(), 0.0, yaw.cos()),
+            )),
+            rider_aims: [("vz soldier".to_string(), aims)].into_iter().collect(),
+            ..Combat::default()
+        };
+        let arsenal = Arsenal::default();
+        let mut ways: Vec<Vec3> = Vec::new();
+        for _ in 0..frames {
+            let mut f = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            match whose {
+                Mounts::Crew => c.crews_fire(&mut f, dt),
+                Mounts::HerGunner => c.gunners_fire(&mut f, dt),
+                Mounts::Pursuer | Mounts::Pilot => {
+                    c.pilot_shots = vec![crate::gunships::Shot {
+                        vehicle: 0,
+                        at: c.target(f.player, true).expect("she stands"),
+                        dist: 60.0,
+                        run: false,
+                        seat: 0,
+                        priority: 0,
+                        lead: (whose == Mounts::Pursuer).then_some(crate::gunships::Lead {
+                            velocity: Vec3::ZERO,
+                            watched: Vec3::ZERO,
+                            speed: 60.0,
+                            gravity: 0.0,
+                        }),
+                    }];
+                    c.pilots_fire(&mut f, dt);
+                }
+            }
+            ways.extend(c.projectiles().map(|p| p.2));
+            c.projectiles.clear();
+        }
+        let wander = c.pilot_guns.get(&(0, 0)).map(|g| g.wander);
+        (ways, wander.unwrap_or_default())
+    }
+
+    // 0x822AE598: a helicopter's pilot has his aim wandered twice in a think
+    // while he holds the trigger, a pursuer's gunner once.
+    #[test]
+    fn a_pilots_aim_wanders_twice_a_think_as_he_fires() {
+        let after = |whose, frames| {
+            let wide = 15f32.to_radians();
+            let (_, w) = mounted_rounds(whose, (0.4, 0.8), wide, 0.0, frames);
+            w.aim(Vec3::ZERO, Vec3::Z * 60.0) - Vec3::Z * 60.0
+        };
+        let (pilot, gunner) = (after(Mounts::Pilot, 4), after(Mounts::Pursuer, 8));
+        assert!(pilot.length() > 1e-3, "{pilot}");
+        assert!(pilot.distance(gunner) < 1e-5, "{pilot} {gunner}");
+    }
+
+    // 0x822C95D8: a gunner in a vehicle runs the soldiers' fire control, so
+    // his aim wanders by his own `Accuracy` and `Honorable`; one with
+    // neither fault has a goal of nothing to wander to.
+    #[test]
+    fn a_vehicle_gunners_aim_wanders_by_his_own_accuracy() {
+        let wide = 15f32.to_radians();
+        for whose in [
+            Mounts::Crew,
+            Mounts::HerGunner,
+            Mounts::Pursuer,
+            Mounts::Pilot,
+        ] {
+            let n = whose as u8;
+            let sure = mounted_spread(whose, (1.0, 0.0), wide, std::f32::consts::PI);
+            assert!(sure < 1e-3, "{n}: {sure}");
+            let poor = mounted_spread(whose, (0.0, 0.0), wide, std::f32::consts::PI);
+            assert!(poor > 5e-3, "{n}: {poor}");
+        }
+    }
+
+    // 0x822BFAC0: `Honorable` widens it on her back, by her camera; the
+    // round stays within its weapon's `MaxAimAngleAi` of the barrel
+    // (0x82283A10), and one of 0 goes along it.
+    #[test]
+    fn a_vehicle_gunner_misses_her_back_wider_within_his_guns_angle() {
+        let wide = 15f32.to_radians();
+        for whose in [Mounts::Crew, Mounts::Pursuer, Mounts::Pilot] {
+            let n = whose as u8;
+            let face = mounted_spread(whose, (0.9, 0.8), wide, std::f32::consts::PI);
+            let back = mounted_spread(whose, (0.9, 0.8), wide, 0.0);
+            assert!(back > face * 2.0, "{n}: {face} {back}");
+            let held = mounted_spread(whose, (0.9, 0.8), 0.02, 0.0);
+            assert!(held > 5e-3 && held < 0.045, "{n}: {held} of {back}");
+        }
+    }
+
+    // In a vehicle it is that they aim at, no person: `Honorable` counts
+    // nothing then.
+    #[test]
+    fn her_back_counts_only_on_foot() {
+        let mut physics = ground();
+        let mut player = Player::new(0.0, 60.0, 0.0, None);
+        for _ in 0..3 {
+            player.update(&physics, Default::default(), 1.0 / 60.0);
+        }
+        let c = Combat {
+            pilot_view: Some((Vec3::ZERO, Vec3::Z)),
+            ..Combat::default()
+        };
+        let (mut people, mut vehicles) = (People::default(), Vec::new());
+        let arsenal = Arsenal::default();
+        let f = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &arsenal,
+            explosives: &mut [],
+        };
+        assert!(c.her_back(&f, Vec3::Y).expect("on foot") > 0.99);
+        assert!(c.her_back(&f, Vec3::Z * 120.0).expect("on foot") < -0.99);
+        f.player.driving = Some(0);
+        assert_eq!(c.her_back(&f, Vec3::Y), None);
     }
 
     #[test]

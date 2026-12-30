@@ -42,6 +42,7 @@ use crate::tuning::{
 use crate::vehicle::VehicleSpec;
 use rapier3d::prelude as r;
 
+mod cargo_bed;
 mod ground_snapshot;
 pub use ground_snapshot::GroundSnapshot;
 mod winch_cable;
@@ -1905,6 +1906,30 @@ impl CollisionShape {
             source: None,
             leaves: None,
         }
+    }
+
+    /// Solid convex pieces, each the hull of its points (as a vehicle's
+    /// `PHY2` hull set is); `None` if none has a hull.
+    pub fn solids(pieces: &[Vec<Vec3>]) -> Option<Self> {
+        let hulls: Vec<_> = (pieces.iter())
+            .filter_map(|p| {
+                let points: Vec<_> = p.iter().map(|&v| vector(v)).collect();
+                r::SharedShape::convex_hull(&points)
+            })
+            .map(|hull| (r::Pose::IDENTITY, hull))
+            .collect();
+        if hulls.is_empty() {
+            return None;
+        }
+        let triangles = (hulls.iter())
+            .filter_map(|(_, h)| h.as_convex_polyhedron())
+            .map(|h| h.to_trimesh().1.len())
+            .sum();
+        Some(Self {
+            shape: r::SharedShape::compound(hulls),
+            triangles,
+            ..Self::cuboid(Vec3::ONE)
+        })
     }
 
     /// A triangle mesh; `None` if it has no valid triangle.
@@ -6225,6 +6250,7 @@ impl Physics {
         self.part("physics: turrets, boats, helis, ragdolls", mark);
         let mark = std::time::Instant::now();
         self.sweep_fast_movers(dt);
+        let riding = self.goods_riding();
         self.part("physics: fast movers swept", mark);
         let mark = std::time::Instant::now();
         // Only AI pilots' helicopters and their cables (the player's flies
@@ -6253,6 +6279,7 @@ impl Physics {
             },
             &(),
         );
+        self.hold_goods_out_of_beds(&riding);
         self.weigh_fakes_again(lightened);
         self.space_cables();
         self.part("physics: rapier step", mark);
@@ -6437,9 +6464,10 @@ impl Physics {
     /// goods are pushed as Rapier solved it. Friction is left alone: a bed
     /// has none while its car is upright ([`car_hull_friction`]).
     ///
-    /// The pushes are those of `solver_manifolds`: a bed is a mesh, whose
-    /// contacts Rapier merges before it solves them, and `manifolds` then
-    /// holds none.
+    /// The pushes are those of `solver_manifolds`, which holds them for either
+    /// kind of bed. Against solid pieces it is the plain `manifolds`; against
+    /// a sheet of triangles (a model without a hull set) Rapier merges the
+    /// contacts before it solves them, and `manifolds` holds none.
     fn lighten_goods(&mut self) {
         if self.cargo_bodies.is_empty() || self.car_mass_change == 1.0 {
             return;
@@ -6750,7 +6778,7 @@ impl Physics {
         let w = &mut self.world;
         self.sweeps.retain(|&h, _| w.bodies.get(h).is_some());
         for (h, b) in w.bodies.iter_mut() {
-            if !b.is_dynamic() {
+            if !b.is_dynamic() || self.cargo_bodies.contains(&h) {
                 continue;
             }
             let sweep = match self.sweeps.get_mut(&h) {
@@ -7362,15 +7390,22 @@ impl Physics {
         {
             b.set_linvel(vector(Vec3::ZERO), false);
             b.set_angvel(vector(Vec3::ZERO), false);
-            // Without continuous collision: goods ride at the bed's speed,
-            // and Rapier's CCD, which sweeps each body's world motion, let
-            // a crate the bed's walls press on pass through them (nightly
-            // PirCon002 and its game check: the T300's rum crates went out
-            // through the tailgate, 24 of 25 in 2.5 s pulling away, and up
-            // to 20 of 25 in 30 s cruising at 11 m/s over bumps while
-            // steering; without CCD, 25 of 25 stay in both, offline with
-            // the T300's own bed and crates). Invented: the 360's bodies
-            // are Havok's, whose quality types the port doesn't model.
+            // Made without continuous collision, and from the next step given
+            // its truck's setting while it is on one ([`Physics::goods_riding`]).
+            // It must not have it on by itself: Rapier sweeps two bodies'
+            // world motions against each other when just one of them has it
+            // on, and that (inferred) let a crate the bed's walls press on
+            // through them (nightly PirCon002 and its game check: the T300's rum
+            // crates went out through the tailgate, 24 of 25 in 2.5 s pulling
+            // away, and up to 20 of 25 in 30 s cruising at 11 m/s over bumps
+            // while steering). With both on or both off they are never swept
+            // against each other, and `hold_goods_out_of_beds` keeps goods
+            // off the walls. Checked on an invented truck only, where goods
+            // swept against an unswept truck do get out
+            // (`a_load_stays_behind_its_tailgate_pulling_away_and_cruising`);
+            // that nightly run was not repeated with the T300's own bed.
+            // Invented: the 360's bodies are Havok's, whose quality types
+            // the port doesn't model.
             b.enable_ccd(false);
             b.sleep();
             // Rapier wakes a body whose colliders were just added at the
@@ -7491,7 +7526,9 @@ impl Physics {
 
     /// Puts vehicle `id`'s own collision, `shape` (its `PHY2`, model
     /// space), on it for the goods riding it to lie on ([`BED`]): a
-    /// pickup's bed floor and sides, which its hull's box doesn't have.
+    /// pickup's bed floor and sides, solid where its model has solid ones
+    /// ([`crate::vehicle::load_bed`]). No good crosses them
+    /// ([`hold_goods_out_of_beds`](Self::hold_goods_out_of_beds)).
     /// Nothing but goods meets it, and it adds nothing to the mass. Once a
     /// vehicle; false if it isn't placed.
     ///
@@ -7524,18 +7561,28 @@ impl Physics {
             } else {
                 bed.friction
             };
-            let collider = r::ColliderBuilder::new(shape.shape.clone())
-                .density(0.0)
-                .friction(friction)
-                .friction_combine_rule(r::CoefficientCombineRule::Min)
-                .restitution(bed.restitution)
-                .collision_groups(r::InteractionGroups::new(
-                    BED,
-                    CARGO,
-                    r::InteractionTestMode::And,
-                ));
+            // Solid pieces each as a collider of their own, as the chassis's
+            // are: Rapier sizes a body by its colliders' bounding spheres, so
+            // one round them all would change how an empty truck is swept.
+            let pieces = match shape.shape.as_compound() {
+                Some(all) => all.shapes().to_vec(),
+                None => vec![(r::Pose::IDENTITY, shape.shape.clone())],
+            };
             let chassis = v.controller.chassis;
-            insert_collider(&mut self.world, collider, Some(chassis));
+            for (at, piece) in pieces {
+                let collider = r::ColliderBuilder::new(piece)
+                    .position(at)
+                    .density(0.0)
+                    .friction(friction)
+                    .friction_combine_rule(r::CoefficientCombineRule::Min)
+                    .restitution(bed.restitution)
+                    .collision_groups(r::InteractionGroups::new(
+                        BED,
+                        CARGO,
+                        r::InteractionTestMode::And,
+                    ));
+                insert_collider(&mut self.world, collider, Some(chassis));
+            }
             // The bed is the 360 truck's own collision from the start, so
             // adding it here wakes nothing: Rapier wakes a body at the step
             // after a collider is added to it, and an asleep truck goes back
@@ -16639,18 +16686,18 @@ mod tests {
     }
 
     // The same at full speed, from three run-ups, as how many go is not
-    // steady (at 40 m none did when this was written): none is left asleep
-    // where it was loaded, and in some run some leave. The port's current
-    // behaviour, not a rule of the 360's, and no throw: most of those that
-    // leave pass through the bed's thin front wall (GAPS P10).
+    // steady: none is left asleep where it was loaded, some leave, and all of
+    // those over the bed's thin walls, not through them (GAPS P10 had most
+    // through: [`cargo_bed`]). No throw; a solid bed's figures are there.
     #[test]
     fn a_crash_at_full_speed_takes_some_goods_off_the_bed() {
-        let hits = loaded_truck_crashes(&[(100.0, 38.0), (100.0, 39.0), (100.0, 40.0)]);
+        let hits = loaded_truck_crashes(&[(100.0, 39.0), (100.0, 42.0), (100.0, 48.0)]);
         for hit in &hits {
             let at = hit.met_at.expect("it never touched the wall");
             assert!(at > 20.0, "not at full speed: {hit:?}");
             assert!(hit.jolt > 15.0, "not a hard crash: {hit:?}");
             assert!(hit.back > 30.0, "left behind: {hit:?}");
+            assert_eq!(hit.through, 0, "through the bed: {hit:?}");
         }
         assert!(hits.iter().any(|h| h.aboard < 6), "all stayed: {hits:?}");
     }

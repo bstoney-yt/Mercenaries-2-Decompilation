@@ -203,7 +203,7 @@ is on `main` unless it is called a draft.
 | 30 | Satellite bomb and people | explosions ported (coverage.md 244) | 12-24: Carmona ends up above the cage that should hold him | GAPS.md 1153-1192 (P11); `crates/m2-alpha/src/game.rs` 7617; cause unknown, not fixed. Being knocked down and thrown is one candidate, the cage knocked loose another |
 | 31 | Truck cargo, place | vehicle drive ported (coverage.md 236) | 12-17: cargo sits wrong, weapons appear under the vehicle (issue 1642) | GAPS.md 1084; `crates/m2-engine/src/physics.rs` 6599; commit `7fc845d2`, not reproduced with game data |
 | 32 | Loaded truck, handling | as above | 12-17: suspension and handling feel wrong (issue 1643) | coverage.md 236 against the issue; not traced or measured, so no line of code; no fix |
-| 33 | Truck cargo, crash | as above | 12-17: cargo stays in the bed after a hard crash (issue 1644) | GAPS.md 1132-1150 (P10): on a test truck none left in 12 of 24 crashes at 15 m/s and over; cause not established, no fix |
+| 33 | Truck cargo, crash | as above | 12-17: cargo stays in the bed after a hard crash (issue 1644) | [Note](fidelity/gaps/truck-cargo-crash.md): the bed is now the truck's own solid pieces and a crash shakes some goods out over it, more the faster it is (`crates/m2-engine/src/physics/cargo_bed.rs`); still too few against the 360 measured in Xenia from 25 m/s (jugs from 10 m/s); not play checked |
 | 34 | Head-on crash | as above | 12-16: an oncoming jeep is thrown above the palms (issue 1543) | coverage.md 236 against the issue; not reproduced on later code, so no line of code; draft 1673 |
 | 35 | Camera under the floor | ported (coverage.md 240) | 12-16: a black view from below the villa floor, for about 0.3 s (issue 1550) | `crates/m2-engine/src/camera_clear.rs` 179: the 360's own easing, kept by the owner's decision of 12-18. A known issue rather than a shown difference. The tank camera's rig and turning speed did differ from the 360 running and are changed, not play checked; at the villa's edge the port before the change differed from the 360 too (view fully up: pulled in to 4.64 m against 10.53), the changed one has not been run there ([note](fidelity/gaps/tank-camera-rig.md)) |
 | 36 | Leaves over the camera | ported (coverage.md 240) | 12-16: huge leaves cover the view (issue 1554) | `crates/m2-engine/src/camera_clear.rs` 71: leaves within a metre are not drawn; trees draw one set of leaves, not two, and swap their flat stand-ins each in its own time; the 360 has no fade near the camera; needs a replay ([note](fidelity/gaps/leaves-at-the-camera.md)) |
@@ -293,7 +293,7 @@ For the later task. Nothing here was changed.
 | FEATURES.md 45 | Camera distances invented | The distances have been read; what is left is row 8 |
 | FEATURES.md 75, 146-158 | Vehicle drive, movement on foot and the Flash renderer are the largest gaps | Their main parts are ported since (GAPS.md 102, coverage.md 236, 239, 252) |
 | README.md 61 | The combat mover is being ported | Rated ported (coverage.md 245) |
-| README.md 51 | Windows only | Linux builds have been play tested; the draft on this is 1719 |
+| README.md 51 | Windows only | Linux builds have been play tested; corrected since, by 1719 |
 | coverage.md 3, 24, 280 | 2,742 covered; 13 systems partial | 12,137 covered; 3 partial by its own table |
 | coverage.md 155, 298-300 | The count includes Ghidra names from 2026-12-05 | The 2,742 of 2026-12-01 already did (lines 24-25) |
 | GAPS.md 1602 | The ground correction is an unmerged draft (1686) | It merged through 1711 |
