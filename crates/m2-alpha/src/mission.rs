@@ -62,7 +62,7 @@ use crate::scene::NOT_DRIVABLE;
 use crate::support::{self, FALLBACK_AFTER, Kind};
 
 mod script_buttons;
-pub use script_buttons::play_tick;
+pub use script_buttons::{play_tick, selection};
 
 /// The scripts run ten times a second.
 const STEP: f32 = 0.1;

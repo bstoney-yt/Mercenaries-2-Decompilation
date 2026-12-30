@@ -1,5 +1,6 @@
-//! The player's button presses the scripts wait for in play
-//! (`Event.Button`): the left bumper, a Piranha's jet boost.
+//! The player's button presses the scripts wait for (`Event.Button`): in
+//! play the left bumper, a Piranha's jet boost; in a talk or a briefing
+//! too the selection button, which skips it.
 
 use super::{MissionLink, State};
 use crate::config::CameraConfig;
@@ -20,6 +21,33 @@ pub fn play_tick(
         m.script_buttons(game, input);
     }
     game.tick(input, config, mouse_look, dt);
+}
+
+/// The selection button (Enter, a pad's A) is told to the mission's
+/// scripts, if it was `pressed` since the last frame.
+///
+/// From the scripts (`MrxBriefing`, `_CreateSkipEvent`): each talk or
+/// scene of it that can be skipped waits 0.5 s, then for a press of
+/// `selection` (`cancel` where the pad confirms with the circle), and then
+/// runs the function that also ends the scene when it is heard out. A co-op
+/// client makes no such event. The button is pad code 6 (0x82357328).
+///
+/// Not in the free camera or with the PDA open, and the caller leaves out
+/// the pause menu: Enter and A are theirs there. That is our choice
+/// (invented); whether the 360 tells its scripts of a press then has not
+/// been read.
+pub fn selection(mission: Option<&mut MissionLink>, game: &Game, pressed: bool) {
+    if pressed
+        && game.on_foot
+        && !game.support.pda
+        && let Some(link) = mission
+        && let State::Running(m) = &mut link.state
+    {
+        if game.cinematic {
+            eprintln!("mission: selection pressed in a scene, told to the scripts (a skip)");
+        }
+        m.press_button("selection");
+    }
 }
 
 impl MissionLink {
@@ -55,9 +83,8 @@ mod tests {
     use m2_math::glam::Vec3;
     use winit::keyboard::KeyCode;
 
-    /// Scripts that clear the GPS on each press of `lbutton`, which the
-    /// game counts.
-    fn counting_presses() -> MissionLink {
+    /// A mission whose only script is `script`.
+    fn running(script: &str) -> MissionLink {
         // No archive there: the link's own load is replaced below.
         let nowhere = std::path::PathBuf::from("no-install");
         let mut link = MissionLink::start(
@@ -68,7 +95,15 @@ mod tests {
             Vec::new(),
         );
         let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
-        m.run(
+        m.run(script, "test").unwrap();
+        link.state = State::Running(Box::new(m));
+        link
+    }
+
+    /// Scripts that clear the GPS on each press of `lbutton`, which the
+    /// game counts.
+    fn counting_presses() -> MissionLink {
+        running(
             r#"
             function Wait()
                 Event.Create(Event.Button,
@@ -80,11 +115,76 @@ mod tests {
             end
             Wait()
             "#,
-            "presses",
         )
-        .unwrap();
-        link.state = State::Running(Box::new(m));
-        link
+    }
+
+    /// A made-up talk of 3 s that can be skipped as `MrxBriefing`'s are:
+    /// half a second in, the selection button runs the talk's own end.
+    const TALK: &str = r#"
+        ended, menu = 0, false
+        function Finish()
+            ended = ended + 1
+            for _, e in pairs({ heard, wait, button }) do Event.Delete(e) end
+            heard, wait, button = nil, nil, nil
+            menu = true
+        end
+        heard = Event.Create(Event.TimerRelative, { 3.0 }, Finish)
+        wait = Event.Create(Event.TimerRelative, { 0.5 }, function()
+            button = Event.CreatePersistent(Event.Button,
+                { Player.GetLocalPlayer(), "selection", "press", true }, Finish)
+        end)
+        function State()
+            return ended .. " " .. tostring(menu) .. " " .. tostring(heard)
+                .. " " .. tostring(wait) .. " " .. tostring(button)
+        end
+    "#;
+
+    fn talk_state(link: &MissionLink) -> String {
+        let State::Running(m) = &link.state else {
+            panic!("the mission runs");
+        };
+        m.lua().load("return State()").eval().unwrap()
+    }
+
+    /// The selection button skips a talk, from half a second in, and leaves
+    /// it as one heard to the end; it never ends twice.
+    #[test]
+    fn a_talk_is_skipped_and_ends_as_one_heard_out() {
+        const OVER: &str = "1 true nil nil nil";
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let camera = crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+        let mut game = Game::new(scene, camera);
+        // The state 1.5 s and 5 s in, the button pressed at `press` s.
+        let mut talk = |press: Option<f32>, on_foot, pda| {
+            (game.on_foot, game.cinematic, game.support.pda) = (on_foot, true, pda);
+            let mut link = running(TALK);
+            let mut early = String::new();
+            for tick in 0..50 {
+                let pressed = press.is_some_and(|s| (s * 10.0).round() as i32 == tick);
+                selection(Some(&mut link), &game, pressed);
+                link.tick(&mut game, 0.1);
+                if tick == 14 {
+                    early = talk_state(&link);
+                }
+            }
+            (early, talk_state(&link))
+        };
+        let (early, heard_out) = talk(None, true, false);
+        assert!(early.starts_with("0 false"), "it goes on: {early}");
+        assert_eq!(heard_out, OVER);
+        let (early, end) = talk(Some(1.0), true, false);
+        assert_eq!(early, OVER, "skipped");
+        assert_eq!(end, heard_out, "as if heard out");
+        for (press, on_foot, pda, why) in [
+            (0.2, true, false, "in its first half second"),
+            (1.0, false, false, "in the free camera"),
+            (1.0, true, true, "with the PDA open"),
+        ] {
+            let (early, end) = talk(Some(press), on_foot, pda);
+            assert!(early.starts_with("0 false"), "no skip {why}: {early}");
+            assert_eq!(end, heard_out, "{why}");
+        }
     }
 
     /// The left bumper reaches the scripts, once a press, and not in the

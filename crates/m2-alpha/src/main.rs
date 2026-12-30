@@ -17353,6 +17353,8 @@ impl Running {
         }
         let buttons = std::mem::take(&mut self.buttons);
         let selected = buttons.iter().any(|b| b == "selection");
+        let told = selected && !self.hud.menu;
+        mission::selection(self.mission.as_mut(), &self.game, told);
         if self.hud.game.is_some() {
             let mut state = gamehud::HudState::of(&mut self.game);
             state.buttons = buttons;
