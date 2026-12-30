@@ -12365,6 +12365,53 @@ impl Physics {
             .is_none()
     }
 
+    /// What a mind's sight line from `from` to `to` meets first, if
+    /// anything: how far along, and what static it is when one. From the 360
+    /// code: 0x822E8DF8 asks for a ray by
+    /// [`MIND_SIGHT_MASK`](collision_layers::MIND_SIGHT_MASK), which goes
+    /// through a chain-link fence and a loose prop's shapes and stops at
+    /// walls, leaves and the ground.
+    ///
+    /// Statics are kept split by what a path search sees ([`PathSolid`]),
+    /// which differs from that mask in two layers shapes take: the solid
+    /// ones that stand in an AI's way and not in its sight (layer 2) and
+    /// the bridges' AI shapes (30) stop this line, and would not the 360's
+    /// (`docs/fidelity/gaps/soldiers-sight-lines.md`).
+    pub fn mind_sight_hit(&self, from: Vec3, to: Vec3) -> Option<(f32, Option<StaticKey>)> {
+        let d = to - from;
+        let len = d.length();
+        if len < 1e-4 {
+            return None;
+        }
+        let ray = r::Ray::new(vector(from), vector(d / len));
+        // As [`sweep_obstacle`](Self::sweep_obstacle): a model seen in part
+        // is met by that part, and the rest of the world cast again
+        // without it.
+        let mut past = Vec::new();
+        let mut best: Option<(r::ColliderHandle, f32)> = None;
+        while let Some((handle, toi)) = self.skipping_past(None, true, &past, |filter| {
+            self.world
+                .query_pipeline_with_filter(filter)
+                .cast_ray(&ray, len, true)
+        }) {
+            if best.is_some_and(|b| b.1 <= toi) {
+                break;
+            }
+            let Some(PathSolid::Part(part)) = self.path_solid.get(&handle) else {
+                best = Some((handle, toi));
+                break;
+            };
+            past.push(handle);
+            if let Some(at) = self.world.colliders.get(handle).map(|c| c.position())
+                && let Some(t) = part.cast_ray(at, &ray, len, true)
+                && best.is_none_or(|b| t < b.1)
+            {
+                best = Some((handle, t));
+            }
+        }
+        best.map(|(handle, t)| (t, self.keys.get(&handle).copied()))
+    }
+
     /// Whether the line from `from` to `to` meets nothing solid, passing
     /// through vehicle `skip`'s bodies (its chassis, turret and gun).
     pub fn line_clear(&self, from: Vec3, to: Vec3, skip: Option<VehicleId>) -> bool {
@@ -21818,6 +21865,60 @@ mod tests {
             "and a soldier's"
         );
         assert!(p.cast_ray_keyed(a, b - a, 10.0).is_none(), "but not a shot");
+    }
+
+    // A mind's sight ray (0x822E8DF8, mask 0xA008651A) goes through a chain
+    // fence and a loose prop's solid shape (layers 6 and 18) and stops at a
+    // wall, at leaves (19), and at the part of a model that is in its mask,
+    // whichever stands first. A gunner's line is as it was: it meets the
+    // fence.
+    #[test]
+    fn a_minds_sight_passes_a_chain_fence_and_not_what_is_behind_it() {
+        let (a, b) = (Vec3::new(0.0, 1.0, -5.0), Vec3::new(0.0, 1.0, 5.0));
+        let wall = CollisionShape::cuboid(Vec3::new(5.0, 2.0, 0.25));
+        let mut fence = wall.clone();
+        fence.path = PathSolid::Nothing;
+        let mut p = Physics::new();
+        p.add_static(StaticKey::Object(1), &fence, Vec3::ZERO, Quat::IDENTITY);
+        p.step(0.01);
+        assert!(p.mind_sight_hit(a, b).is_none(), "through the fence");
+        assert!(!p.sight_clear(a, b, None), "a gunner's line meets it");
+
+        // A wall behind the fence.
+        let behind = StaticKey::Object(2);
+        p.add_static(behind, &wall, Vec3::Z * 3.0, Quat::IDENTITY);
+        p.step(0.01);
+        let (t, key) = p.mind_sight_hit(a, b).expect("the wall behind it");
+        assert_eq!(key, Some(behind));
+        assert!((t - 7.75).abs() < 0.01, "{t}");
+        p.remove_static(behind);
+
+        // A fence with a solid post at its far end: seen past beside the
+        // post, not through it.
+        let mut part = wall.clone();
+        part.path = PathSolid::Part(r::SharedShape::cuboid(1.0, 2.0, 0.25));
+        p.add_static(StaticKey::Object(1), &part, Vec3::ZERO, Quat::IDENTITY);
+        p.step(0.01);
+        assert!(p.mind_sight_hit(a, b).is_some(), "the post");
+        let aside = Vec3::X * 3.0;
+        assert!(p.mind_sight_hit(a + aside, b + aside).is_none());
+
+        // A loose prop, then leaves.
+        let mut p = Physics::new();
+        let model = two_box_model();
+        let key = StaticKey::Entity(1);
+        p.add_static_as(key, &model, Vec3::ZERO, Quat::IDENTITY, Preset::LooseProp);
+        p.step(DT);
+        assert!(p.mind_sight_hit(a, b).is_none(), "a loose prop");
+        p.add_static_as(key, &model, Vec3::ZERO, Quat::IDENTITY, Preset::Prop);
+        p.step(DT);
+        assert!(p.mind_sight_hit(a, b).is_some(), "a fixed one");
+        let mut p = Physics::new();
+        let mut bush = CollisionShape::cuboid(Vec3::splat(0.05));
+        bush.leaves = Some(r::SharedShape::cuboid(1.0, 1.0, 1.0));
+        p.add_static(key, &bush, Vec3::new(0.5, 1.0, 0.0), Quat::IDENTITY);
+        p.step(DT);
+        assert!(p.mind_sight_hit(a, b).is_some(), "leaves");
     }
 
     // A broken fence's planks stay its entity's bodies on the 360: a path
