@@ -13038,43 +13038,40 @@ fn pickup_of(
 pub(crate) enum Offer {
     /// As she walks over it, unworded.
     Walk,
-    /// With the use key, worded "Take Ammo": its ammunition only.
+    /// A gun, with the use key, worded "Take Ammo": its ammunition only.
     TakeAmmo,
     /// With the use key, worded "Equip <its name>": the weapon taken up
     /// in place of one of hers.
     Equip,
 }
 
-/// How she takes pickup `what`, as the real game's footage shows it
-/// (playtest 3; inferred, no `Pickup` field found to say it): what has a
-/// health record (`Health Pickup`, and `Ammo Pickup (Small)`, which heals
-/// 3) is walked over (3:32, health 62 to 100); a weapon she doesn't carry
-/// is "Equip Assault Rifle" (3:14, 14:20, 15:24); one she carries, and an
-/// ammunition box without health (`Ammo Pickup (Bullet)`, the rockets),
-/// "Take Ammo" (9:00, 9:42, 15:38, 16:36).
+/// How she takes pickup `what`: a gun lying there with the use key, worded
+/// "Equip <its name>", or "Take Ammo" where she carries one that fires its
+/// ammunition; anything else as she walks over it, unworded.
 ///
-/// The 360 code differs: there every pickup without a `Weapon` record
-/// (`Type` 2) is taken walking over it, ammunition boxes too, and only a
-/// weapon lying there is a context action (8228F5E8, 8228F450, 82432F68).
-/// That looks like a platform difference; the PC footage's use key is kept
-/// until PC evidence says otherwise (Brendan, 2026-10-27).
+/// From the 360 code: walking over (`Pickup_WalkOver` 0x8228F5E8) takes no
+/// pickup with an equipment record (`Type` 2); any other goes that way,
+/// under the conditions of `usable_pickup` (`game.rs`). The use picker
+/// (0x82432F68, 0x8228F450) offers those with an equipment record alone.
+/// Brendan chose this on 2026-12-29 in place of the PC footage's use key for
+/// ammunition boxes (his choice of 2026-10-27).
+///
+/// Not the 360 code's: a thrown weapon lying there as itself (a soldier's
+/// `Grenade (AI)`: 6 grenades and an equipment record; 360 data) is walked
+/// over too, by the same decision (a prompt only for guns). The 360 code
+/// would ask for the key.
 pub(crate) fn offer(templates: &Templates, combat: &combat::Combat, what: &Leaves) -> Offer {
-    // Money is walked over, whatever she carries (inferred: its record
-    // names nothing to choose, and no prompt for it was seen).
-    if what.is_money() {
-        return Offer::Walk;
-    }
-    if what.weapon.is_some() {
+    let info = templates.leavings.pickups.get(&what.template);
+    // One of no known template is a gun she left.
+    let equipment = info.is_none_or(|p| p.kind == m2_engine::pickup::EQUIPMENT);
+    if what.weapon.is_some() && equipment {
         let is = |t: Option<u32>| t.is_some() && (t == what.gun || t == Some(what.template));
         // From the 360 code (0x8228FC30): a weapon lying there is offered
         // only while no weapon she carries uses any of its ammunition
         // records; else it gives her that ammunition. Its own record
         // is none: every weapon's names the one `Equipment` (8000436c, PC
         // data), so all of them looked carried (#1534).
-        let records: Vec<u32> = templates
-            .leavings
-            .pickups
-            .get(&what.template)
+        let records: Vec<u32> = info
             .map(|p| p.walked.iter().map(|g| g.0).collect())
             .unwrap_or_default();
         let uses = |r: &combat::Rifle| {
@@ -13093,16 +13090,7 @@ pub(crate) fn offer(templates: &Templates, combat: &combat::Combat, what: &Leave
             Offer::Equip
         };
     }
-    let heals = templates
-        .leavings
-        .pickups
-        .get(&what.template)
-        .is_some_and(|p| p.heals > 0);
-    if heals || what.health > 0.0 {
-        Offer::Walk
-    } else {
-        Offer::TakeAmmo
-    }
+    Offer::Walk
 }
 
 /// Whether a `Pickup` record's ammunition `ammo` is for weapon template
@@ -18201,7 +18189,7 @@ mod tests {
     }
 
     #[test]
-    fn health_and_small_boxes_are_walked_over_and_the_rest_worded() {
+    fn only_guns_are_worded_and_the_rest_walked_over() {
         use m2_engine::pickup::{AMMUNITION, HEALTH, Leavings, PickupInfo};
         let info = |kind, heals, gives: Vec<(u32, u32)>| PickupInfo {
             kind,
@@ -18236,7 +18224,10 @@ mod tests {
         };
         assert_eq!(offer(&db, &combat, &lying(health, None)), Offer::Walk);
         assert_eq!(offer(&db, &combat, &lying(small, None)), Offer::Walk);
-        assert_eq!(offer(&db, &combat, &lying(bullet, None)), Offer::TakeAmmo);
+        assert_eq!(offer(&db, &combat, &lying(bullet, None)), Offer::Walk);
+        // A box with a gun's model is still a box: its record says so.
+        let boxed = lying(bullet, Some(Weapon::Rifle));
+        assert_eq!(offer(&db, &combat, &boxed), Offer::Walk);
         // A soldier's `Assault Rifle`: "Equip" over her carbine, "Take
         // Ammo" once she carries one.
         let ak = lying(0x8000_436f, Some(Weapon::Rifle));
@@ -18258,6 +18249,11 @@ mod tests {
         let mgl = lying(launcher, Some(Weapon::GrenadeLauncher));
         assert_eq!(offer(&db, &combat, &mgl), Offer::Equip);
         assert_eq!(offer(&db, &combat, &ak), Offer::TakeAmmo);
+        // A soldier's own grenade, with its equipment record, is no gun:
+        // Brendan's decision (2026-12-29), not the 360 code's.
+        let grenade = 0x8000_8a0b;
+        (db.leavings.pickups).insert(grenade, gun(0x8000_2332));
+        assert_eq!(offer(&db, &combat, &lying(grenade, None)), Offer::Walk);
     }
 
     #[test]
