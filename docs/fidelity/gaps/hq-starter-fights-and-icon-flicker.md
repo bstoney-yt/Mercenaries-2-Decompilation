@@ -22,8 +22,8 @@ unarmed, found her in play and left her so.
 
 **The voice.** A soldier on alert whose own tables have no line gets our stand-in
 shout, and that is always from the Venezuelan soldiers' sets
-(`sound::VZ_SOLDIERS`). That this was the line heard is inferred; the log does
-not name the speaker.
+(`sound::VZ_SOLDIERS`). That this was the line heard is inferred: that log did
+not name who gave such a shout. It does now.
 
 **The icon.** After the talk the scripts seat her again (`Vehicle.Enter`). Our
 handling took her for a passenger of a vehicle, and `ride_along` puts those at
@@ -37,7 +37,9 @@ her in as a soldier. That fits the fight not coming back.
 
 By the code a lost wager is not needed for the fight: any first talk after the
 interior came in, with her model loaded, would do. Why it was not reported from
-one before is **not known**, nor is why her hits did no damage.
+one before is **not known**, nor is why her hits did no damage: the port drops a
+hit on the player while down, held invincible by the scripts, or shielded by a
+seat, and the log said nothing of it. It does now.
 
 ## The original and the port
 
@@ -47,7 +49,7 @@ one before is **not known**, nor is why her hits did no damage.
 | Fiona's own side | Her template's army was not read | **Unknown** | Taken as none, from her template's name (inferred) |
 | The starter in a talk | The briefing script turns physics off for both, plays idle and talk clips and the speaker's own lines, and restores them after. The wager's scene starts the same way. It gives no order to fight | Recovered data (`MrxBriefing`) | She stands at her spot; the scripts' clips and lines as before |
 | Her gun in a talk | The script disarms the starter unless they are the HQ's boss, which Fiona is. Whether her pistol shows was not seen | Recovered data; the look **unknown** | None in her hands (inferred, as it already was where she came in by `stand_scripted`) |
-| Where she sits | One who sits takes the place of the seat's hardpoint each frame (`LinkPlace_Children` 0x8225D6E8, [hibernation.md](../hibernation.md)) | Recovered code | At her seat only, no longer also at the building's origin |
+| Where she sits | Seating one (0x822A03F8, which `Vehicle.Enter` 0x82347558 reaches) links them to the seat's owner with the node its seat record names (0x8229B580, store 0x83656008). The pass over linked objects (`Hib_UpdateFrame` 0x8225AE18, through 0x8225DC50) then puts them at that node as the owner's model is posed, or at the owner's own place if it has no such node (0x8225D6E8). Read in the code for this note; [chatter-manager.md](../chatter-manager.md) has only that linked objects move with their parent | Recovered code; that the node is the seat's hardpoint is inferred | At her seat only, no longer also at the building's origin |
 | The icon | It follows its object (`Marker_Update` 0x82382578, [hud-markers.md](../hud-markers.md)), so it is as steady as she is | Recovered code | The same; the icon's own code is unchanged |
 
 The original was not run for this, and nothing was measured on it.
@@ -55,9 +57,12 @@ The original was not run for this, and nothing was measured on it.
 ## Who else it touches
 
 - The three recruits, who sit in props the same way: both corrections.
-- Anyone else of no army the scripts bring into play on foot (a hostage let out
-  of a vehicle, a passenger set down): they no longer fight the player, and as a
-  layer's story characters they do not run from danger either.
+- Anyone else of no army the scripts bring into play on foot (a hostage or a
+  follower let out of a vehicle, a passenger set down): they no longer fight the
+  player. The rest stays as the port had it while they were soldiers: they do not
+  run from danger, are no civilian unless their labels say so, sense what is
+  about them, and falls hurt them (`Npc::steady`). What the original has these
+  people do in danger was not read, so that they stand firm is **inferred**.
 - An army's soldier the scripts set down fights at once only if the army is
   hostile. Before, `refresh_sides` put that right later.
 - An emplaced gun's gunner, of an army, is handled as before.
@@ -66,6 +71,8 @@ The original was not run for this, and nothing was measured on it.
 
 - `the_hqs_starter_stands_unarmed_for_a_talk_and_then_stays_at_her_seat` and
   `a_person_the_scripts_bring_in_fights_her_only_as_their_side_does`.
+- `a_person_of_no_army_the_scripts_bring_in_stands_firm_but_falls_hurt`,
+  `a_stand_in_shout_names_who_gives_it`, `hits_that_do_her_nothing_say_why`.
 - `--starter-talk-check` does the first with the game's own templates.
 
 The log says `people: the scripts' <who> (<guid>) comes into play at <place>,
@@ -73,6 +80,11 @@ side <army>, fights her` (or `doesn't fight her`), and `people: <guid> sits down
 again on prop <guid>`. If someone friendly fights again, the first names how
 they came in; if the icon flickers and `people: <guid> rides <building>` is
 there, she is a passenger again.
+
+For what is still open: `chatter: <who> (<guid>), side <army> gives a stand-in
+shout of voice set <set>` names who a wrong voice came from, and `combat: a hit of
+<damage> from <place> does her nothing: <why>` says why hits do no damage (the
+first, then each time their number doubles).
 
 ## Play check
 

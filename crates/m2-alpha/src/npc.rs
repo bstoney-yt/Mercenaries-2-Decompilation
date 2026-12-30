@@ -2043,6 +2043,12 @@ pub struct Npc {
     /// A story character (placed by a layer, not fighting: `Carmona`):
     /// the scripts', they stay where they are put and never run.
     pub held: bool,
+    /// Of no army, brought into play on foot by the scripts and not
+    /// fighting ([`People::bring_scripted`]): they don't run and are no
+    /// civilian unless their labels say so, as while the port had them as
+    /// soldiers. Falls hurt them and they sense, unlike the
+    /// [`held`](Self::held). Inferred: the original's was not read.
+    pub steady: bool,
     /// The gun their template hands them (`None`: they are
     /// empty-handed): what is drawn, and how fast and hard it fires.
     pub gun: Option<HandGun>,
@@ -2838,6 +2844,7 @@ impl Npc {
             spawn,
             layer: None,
             held: false,
+            steady: false,
             faction: None,
             slot: m2_engine::ai_target::Slot::default(),
             heat: m2_engine::ai_target::Heat::default(),
@@ -3345,7 +3352,9 @@ impl Npc {
         // A character of the scripts' own with no label told is worn down
         // and knocked down as before (inferred), but not charged for.
         let told = self.is_civilian();
-        if !told && (self.civ_label.is_some() || self.soldier || self.faction.is_some()) {
+        if !told
+            && (self.civ_label.is_some() || self.soldier || self.steady || self.faction.is_some())
+        {
             return;
         }
         let limp = self.down.is_some() || self.ragdoll.is_some();
@@ -3395,7 +3404,7 @@ impl Npc {
     /// soldier and not the scripts' own placed character (inferred).
     fn is_civilian(&self) -> bool {
         self.civ_label
-            .unwrap_or(!self.soldier && self.faction.is_none() && !self.held)
+            .unwrap_or(!self.soldier && self.faction.is_none() && !self.held && !self.steady)
     }
 
     /// What of their hurts is hers so far, before a hit that may be
@@ -4157,7 +4166,7 @@ impl Npc {
     /// Someone already running, and not towards it, keeps going the way
     /// they are.
     pub fn panic(&mut self, danger: Vec3) {
-        if !self.alive || self.soldier || self.held || self.faction.is_some() {
+        if !self.alive || self.soldier || self.held || self.steady || self.faction.is_some() {
             return;
         }
         let at = self.character.position;
@@ -4184,7 +4193,7 @@ impl Npc {
 
     /// A civilian who can panic ([`Self::panic`]'s test).
     fn can_panic(&self) -> bool {
-        self.alive && !self.soldier && !self.held && self.faction.is_none()
+        self.alive && !self.soldier && !self.held && !self.steady && self.faction.is_none()
     }
 
     /// Their long flee starts (`Flee`'s enter, 0x823013D0, and
@@ -8471,8 +8480,7 @@ impl People {
         n.faction = faction_of(template);
         n.soldier =
             self.mission_soldiers.contains(&guid) || n.faction.is_some_and(|f| self.fights_for(f));
-        // The scripts' to place, as a layer's of no army is.
-        n.held = !n.soldier && n.faction.is_none();
+        n.steady = !n.soldier && n.faction.is_none();
         (n.gun, n.launcher) = self.weapons_of(kind, template);
         eprintln!(
             "people: the scripts' {template} ({guid:#x}) comes into play at {at:.1}, side {}, {}",
@@ -11333,6 +11341,19 @@ impl People {
             }
         }
         out
+    }
+
+    /// Who `npcs[i]` is, for the log of the stand-in shouts.
+    pub fn speaker(&self, i: usize) -> String {
+        let Some(n) = self.npcs.get(i) else {
+            return "nobody".into();
+        };
+        format!(
+            "{} ({:x}), side {}",
+            self.kinds.get(n.kind).map_or("?", |k| k.role.as_str()),
+            n.spawn.unwrap_or(0),
+            n.faction.unwrap_or("none")
+        )
     }
 
     /// Every soldier killed so far, about or not.
@@ -16334,7 +16355,7 @@ pub(crate) mod tests {
             people.add_kind(kind(who, true));
         }
         people.mission_soldiers.insert(4);
-        for (guid, who, fights, held) in [
+        for (guid, who, fights, steady) in [
             (1, "Carmona", false, true),
             (2, "VZ Soldier", true, false),
             (3, "Allied Soldier", false, false),
@@ -16342,8 +16363,47 @@ pub(crate) mod tests {
         ] {
             assert!(people.bring_scripted(guid, who, Some(1), Vec3::ZERO));
             let n = people.npcs.last().unwrap();
-            assert_eq!((n.soldier, n.held), (fights, held), "{guid} {who}");
+            assert_eq!((n.soldier, n.steady), (fights, steady), "{guid} {who}");
+            assert!(!n.held, "{guid} {who}");
         }
+    }
+
+    // One of no army brought in so neither runs nor counts as a civilian,
+    // as before, but a drop hurts them and they sense: they are not held.
+    #[test]
+    fn a_person_of_no_army_the_scripts_bring_in_stands_firm_but_falls_hurt() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.add_kind(kind("Carmona", true));
+        assert!(people.bring_scripted(1, "Carmona", Some(1), Vec3::Y * 12.0));
+        let n = &mut people.npcs[0];
+        n.panic(Vec3::X);
+        assert!(!n.flees() && !n.can_panic() && !n.is_civilian());
+        n.civilian_casualty(n.civ_meter + 1.0, Vec3::X, How::Shot);
+        assert!(n.fake_dead.is_none(), "not knocked down as a civilian");
+        n.civ_label = Some(true);
+        assert!(n.is_civilian(), "their labels say so");
+        n.civ_label = None;
+        let hp = n.hp;
+        for _ in 0..240 {
+            people.update(&mut physics, &[], Vec3::ZERO, None, 1.0 / 60.0);
+        }
+        let n = &people.npcs[0];
+        assert!(n.hp < hp, "{} of {hp}", n.hp);
+    }
+
+    // The stand-in shout names its speaker and set in the log: a soldier
+    // of no army with a Venezuelan voice is told from a real one.
+    #[test]
+    fn a_stand_in_shout_names_who_gives_it() {
+        let mut people = People::default();
+        people.add_kind(kind("Carmona", true));
+        people.mission_soldiers.insert(9);
+        assert!(people.bring_scripted(9, "Carmona", Some(1), Vec3::ZERO));
+        people.npcs[0].alert = true;
+        let shouts = people.take_shouts();
+        assert!(matches!(shouts[..], [(0, Shout::Alert, _)]));
+        assert_eq!(people.speaker(0), "Carmona (9), side none");
     }
 
     #[test]

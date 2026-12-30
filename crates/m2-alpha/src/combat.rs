@@ -3331,6 +3331,8 @@ pub struct Combat {
     /// Hurts since [`take_hurts`](Self::take_hurts): damage and where
     /// from, for the HUD.
     hurts: Vec<(f32, Option<Vec3>)>,
+    /// How many hits did her nothing, by why ([`Self::spared_line`]).
+    spared: crate::HashMap<&'static str, u32>,
     /// The emplaced gun she mans, if any ([`crate::placed`]): fire fires
     /// it, and nothing she carries.
     pub manned: Option<Manned>,
@@ -3800,6 +3802,7 @@ impl Default for Combat {
             impact_kinds: std::collections::BTreeMap::new(),
             tally: Tally::default(),
             hurts: Vec::new(),
+            spared: crate::HashMap::default(),
             hurt_by_her: Default::default(),
             blame: Blame::Hers,
             others_strike: false,
@@ -7849,6 +7852,22 @@ impl Combat {
         self.hurt_player_as(f, damage, Some(from), true)
     }
 
+    /// The log's line for a hit that did her nothing, because of `why`:
+    /// the first, then each time their number has doubled.
+    fn spared_line(
+        &mut self,
+        why: &'static str,
+        damage: f32,
+        from: Option<Vec3>,
+    ) -> Option<String> {
+        let n = self.spared.entry(why).or_insert(0);
+        *n += 1;
+        let from = from.map_or("nowhere".to_owned(), |p| format!("{p:.1}"));
+        n.is_power_of_two().then(|| {
+            format!("combat: a hit of {damage:.1} from {from} does her nothing: {why} ({n} so far)")
+        })
+    }
+
     fn hurt_player_as(
         &mut self,
         f: &mut Field<'_>,
@@ -7856,12 +7875,21 @@ impl Combat {
         from: Option<Vec3>,
         crushed: bool,
     ) -> f32 {
-        if self.down > 0.0 || self.untouchable() {
-            return 0.0;
-        }
         // Riding, only a crusher or a `bIsPlayerVulnerable` seat lets a hit
         // through (0x822889F8).
-        if !crushed && self.seat_shields_her(f) {
+        let spared = if self.down > 0.0 {
+            Some("she is down")
+        } else if self.untouchable() {
+            Some("the scripts hold her invincible")
+        } else if !crushed && self.seat_shields_her(f) {
+            Some("her seat shields her")
+        } else {
+            None
+        };
+        if let Some(why) = spared {
+            if let Some(line) = self.spared_line(why, damage, from) {
+                eprintln!("{line}");
+            }
             return 0.0;
         }
         let damage = self.survival_damage(damage, from.is_some(), crushed);
@@ -14705,6 +14733,25 @@ pub(crate) mod tests {
         combat.hijack_vehicle = None;
         combat.hurt_vehicle(&mut physics, &mut v, 0, 5.0);
         assert!(v.wrecked);
+    }
+
+    // Hits that do her nothing are told with why, the first and then as
+    // their number doubles (play of 2026-12-29: 207 pistol hits, no damage,
+    // and nothing in the log to say why).
+    #[test]
+    fn hits_that_do_her_nothing_say_why() {
+        let mut combat = Combat::default();
+        let from = Some(Vec3::new(1.0, 2.0, 3.0));
+        let told: Vec<u32> = (1..=207)
+            .filter(|_| combat.spared_line("she is down", 5.0, from).is_some())
+            .collect();
+        assert_eq!(told, [1, 2, 4, 8, 16, 32, 64, 128]);
+        let line = combat.spared_line("the scripts hold her invincible", 5.0, from);
+        assert_eq!(
+            line.unwrap(),
+            "combat: a hit of 5.0 from [1.0, 2.0, 3.0] does her nothing: \
+             the scripts hold her invincible (1 so far)"
+        );
     }
 
     // The vehicle sinking under her is a hit too: none while either

@@ -12036,7 +12036,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         // where they are. As a passenger besides, they were put at the
         // building's origin each step ([`ride_along`]) and at the desk
         // again each frame, and the icon over them flickered. From the 360
-        // code: whoever sits takes their seat's hardpoint's place each frame
+        // code: seating links them to the seat's owner by the seat's node
+        // (0x8229B580), and there the linked objects' pass puts them
         // (`LinkPlace_Children` 0x8225D6E8).
         Command::EnterVehicle { guid, vehicle, .. }
             if starter_of(mission, &game.scene.props, *guid) == Some(*vehicle) =>
