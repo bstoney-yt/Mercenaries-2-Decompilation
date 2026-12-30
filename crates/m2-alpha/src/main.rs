@@ -143,6 +143,7 @@ mod prompt_row;
 mod props;
 mod puppet;
 mod pursuers;
+mod raised_vehicle_check;
 mod raw;
 mod reinforce;
 mod requests;
@@ -817,6 +818,9 @@ struct Options {
     /// `--cargo-check`: Xenia's El Grande drive with its crates aboard
     /// ([`cargo_check`]): each crate's shift, phase by phase.
     cargo_check: bool,
+    /// `--raised-vehicle-check`: AllCon003's tank authored over the ground
+    /// comes into play ([`raised_vehicle_check`]).
+    raised_vehicle_check: bool,
     /// `--cargo-settle-check`: the contract's loaded truck left parked
     /// ([`cargo_settle_check`]).
     cargo_settle_check: bool,
@@ -1381,6 +1385,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--cargo-check" => {
                 o.cargo_check = true;
+                o.mission = true;
+            }
+            "--raised-vehicle-check" => {
+                o.raised_vehicle_check = true;
                 o.mission = true;
             }
             "--cargo-settle-check" => {
@@ -6885,6 +6893,7 @@ fn mission_for_screenshot(
     let mut props_ready = 0.0;
     let mut cargo_wait =
         (options.cargo_check || options.cargo_settle_check).then(CargoWait::default);
+    let mut raised = (options.raised_vehicle_check).then(raised_vehicle_check::Check::default);
     let mut parked_sleep = options.parked_car_sleeps_check.then(ParkedSleep::default);
     let mut shop_check = options.shop_check.clone().map(shopcheck::ShopCheck::new);
     let mut cheat_check = options.cheat_check.then(cheats::Check::default);
@@ -7695,6 +7704,16 @@ fn mission_for_screenshot(
             } else {
                 cargo_check(game, tick);
             }
+            break;
+        }
+        // With --raised-vehicle-check, she is put by the contract's tank.
+        if let Some(c) = &mut raised
+            && c.tick(
+                game,
+                link.place_named(raised_vehicle_check::TANK_NAME),
+                tick,
+            )
+        {
             break;
         }
         // With --parked-car-sleeps-check, the layers' parked cars and tanks
