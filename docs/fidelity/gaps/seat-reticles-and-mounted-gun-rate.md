@@ -74,8 +74,8 @@ counts come from the player's files by the same fields:
 |---|---|---|
 | Original | A mounted gun waits 60 / `RateOfFire` a shot and carries what a frame came late into the next wait, so it keeps its rate at any frame rate | Recovered code: `Gun_ShotLoop` 0x82283A10, `Gun_Update` 0x8227F958 |
 | Original | It starts with a full clip and no spare | Recovered code: `WeaponProjectileBase_Activate` 0x823F8D90 |
-| Ours, before | The same rate and rounds read from the record, but each wait began anew at the frame of the shot. By calculation: at 30 fps 180 grenades a minute for 200 and 360 machine gun rounds for 450; at 60 fps 201 and 402 | `Combat::manned_fire`, `Combat::mounted_fire` |
-| Ours, now | The late time is carried, for the guns she mans and for the mounted weapons of a vehicle's seat | `Combat::manned_step`, `Combat::mounted_fire` |
+| Ours, before | The same rate and rounds read from the record, but each wait began anew at the frame of the shot. By calculation: at 30 fps 180 grenades a minute for 200 and 360 machine gun rounds for 450; at 60 fps 200 and 400 | `Combat::manned_fire`, `Combat::mounted_fire` |
+| Ours, now | The late time is carried, for the guns she mans and for both mounted weapons of a vehicle's seat, on the fire or the aim button. It is each weapon's own, as in the original (its state's +0x2C): a change of weapon, seat or gun with the button held starts anew | `Combat::manned_step`, `Combat::mounted_fire` |
 
 **Not established: "far slower".** The loss found is a tenth for the grenade
 launcher at 30 fps and none at 60, less than the report says. Either the frame
@@ -103,11 +103,14 @@ Port engineering: a vehicle seat's weapon still fires at most once a frame.
 ## Tests
 
 - `combat.rs`: `a_mounted_gun_keeps_its_records_rate_at_any_frame_rate`,
+  `a_seats_second_weapon_keeps_its_rate_and_saves_up_no_round`,
+  `an_emplaced_gun_taken_with_fire_held_saves_up_no_round`,
   `a_gun_jeeps_driver_fires_nothing_and_its_gunner_fires`
 - `game.rs`: `a_vehicle_without_a_gun_has_no_crosshair`
 - `gamehud.rs`: `a_seat_without_a_weapon_shows_no_reticle_and_no_rounds`,
   `a_soldier_under_the_crosshair_is_told_from_a_vehicles_seat`,
-  `the_reticles_lines_move_with_its_dot_when_the_gun_is_empty`
+  `the_reticles_lines_move_with_its_dot_when_the_gun_is_empty`,
+  `no_red_reticle_is_logged_for_a_seat_without_a_weapon`
 - `--mounted-gun-check` now also fires each of the wager's guns till it is empty
   at 30 frames a second, with the player's own records
   (`the_check_fires_each_gun_empty_at_its_rate`). Not yet run on the real files.

@@ -4808,7 +4808,9 @@ impl Thread {
         //   1.8 radians; nil without a weapon;
         // - the target's health and most, or -1 and -1.
         let values = reticle_values(s);
-        let standing = values[0].filter(|_| s.seated());
+        // (Only where there is a reticle to colour.)
+        let reticle_up = s.seated() && !s.seat_unarmed && s.reticle.is_some();
+        let standing = values[0].filter(|_| reticle_up);
         if standing != self.told.seat_standing {
             self.told.seat_standing = standing;
             if let (Some(-90.0), Some((_, hp, most))) = (standing, s.target) {
@@ -9616,6 +9618,35 @@ mod paint_tests {
         // Standing still, nothing is told again.
         hud.feed(&empty([0.1, 0.2])).unwrap();
         assert_eq!(read(&hud).2, 3);
+    }
+
+    /// The log says the reticle turned red from a seat only where there is
+    /// one: not in a seat with no weapon.
+    #[test]
+    fn no_red_reticle_is_logged_for_a_seat_without_a_weapon() {
+        let mut hud = super::tests::bare_hud();
+        hud.mission
+            .run(
+                "MrxGuiInterface = {_GetWidgetsForPlayers = function() return {} end} \
+                 MrxGuiBase = {ProcessEventImmediate = function() end}",
+                "listen",
+            )
+            .unwrap();
+        let mut standing = |seat_unarmed, reticle| {
+            let s = HudState {
+                dt: 0.1,
+                in_vehicle: true,
+                seat_unarmed,
+                reticle,
+                target: Some((-1, 75, 75)),
+                ..HudState::default()
+            };
+            hud.feed(&s).unwrap();
+            hud.told.seat_standing
+        };
+        assert_eq!(standing(true, Some([0.0; 2])), None, "no weapon");
+        assert_eq!(standing(false, Some([0.0; 2])), Some(-90.0));
+        assert_eq!(standing(false, None), None, "no reticle");
     }
 
     /// Playtest item 31: a seat with no weapon (a gun jeep's driver's) is
