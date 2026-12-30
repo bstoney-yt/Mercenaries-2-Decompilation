@@ -1193,18 +1193,35 @@ fn at_perch(seen: bool, distrusted: bool, spot: Vec3, here: Vec3) -> bool {
 /// no longer trusted (invented).
 const SHORT_GIVE_UP: u32 = 5;
 
-/// How many of `struck` (this step's rounds and blows on the world) landed
-/// short of `target` on her side of it, as seen from `eye`: nearer her
+/// How many of her own of `struck` (this step's rounds and blows on the
+/// world, the soldiers' among them) landed short of `target` on her side
+/// of it, as seen from `eye`: nearer her
 /// than half the way, and more than [`SHOT_SHORT`] from it. Invented: a
 /// strike that near her and that far from it is one of hers that met
-/// something in between.
-fn short_strikes(struck: &[crate::combat::Strike], eye: Vec3, target: Vec3) -> u32 {
+/// something in between. Farther on only what met an object of the island's
+/// within [`SHOT_LINE`] of the line to it counts, for a target that is a
+/// prop or a vehicle (`put_up`): its own near side is no such object.
+fn short_strikes(struck: &[crate::combat::Strike], eye: Vec3, target: Vec3, put_up: bool) -> u32 {
     let way = eye.distance(target);
+    let dir = (target - eye).normalize_or_zero();
     struck
         .iter()
-        .filter(|s| s.at.distance(eye) < way * 0.5 && s.at.distance(target) > SHOT_SHORT)
+        .filter(|s| {
+            let off = s.at - eye;
+            let along = off.dot(dir);
+            let island = matches!(s.key, Some(StaticKey::Object(_) | StaticKey::Member(..)));
+            s.hers
+                && s.at.distance(target) > SHOT_SHORT
+                && (off.length() < way * 0.5
+                    || (put_up && island && along < way && off.distance(dir * along) < SHOT_LINE))
+        })
         .count() as u32
 }
+
+/// How near the line to her target a strike past half way is taken for one
+/// of her rounds at it (metres; invented). PmcCon034's palm tree took them
+/// 0.1 to 1.2 m off it, by where her eye and her aim may have been.
+const SHOT_LINE: f32 = 2.0;
 
 /// A round of hers that would strike something this much short of the
 /// target (metres) has no clear shot at it (invented: more than a
@@ -1414,8 +1431,9 @@ pub struct Autoplay {
     /// A target whose shots from her eye's line struck short anyway: her
     /// sight is not taken over her aim for it again ([`short_strikes`]).
     distrust: Option<u32>,
-    /// Her rounds that struck short of the trusted target so far.
-    short_hits: u32,
+    /// The target her rounds last struck short of, and how many have (kept
+    /// while she shoots at another in between).
+    short_hits: (u32, u32),
     /// Whether her rifle, last aimed, had no clear shot (and nowhere on
     /// her level to see the target from).
     blocked_logged: bool,
@@ -5173,22 +5191,47 @@ impl Autoplay {
         // stood on, batch 0xd3c77, the statue 98 m off and 35 m below):
         // that sight is not trusted again for this target, and she looks
         // for another spot.
-        if self.trust_sight == Some(target) {
-            self.short_hits += short_strikes(&game.combat.struck, p.eye(), at);
-            if self.short_hits >= SHORT_GIVE_UP {
-                eprintln!(
-                    "autoplay {:.1} s: {} of her rounds struck short of {target:#x} from \
-                     [{:.1}, {:.1}, {:.1}]: her sight no longer trusted there",
-                    self.clock, self.short_hits, here.x, here.y, here.z
-                );
-                self.trust_sight = None;
-                self.distrust = Some(target);
-                self.perch_tried.push(here);
-                self.short_hits = 0;
-                self.steady = 0.0;
+        // So too past half way there, and however the shot was judged
+        // (PmcCon034, the 12-28 nightly: 187 rounds into a palm tree 58 m
+        // off, the statue 110 m). The count outlasts a look at another
+        // target: the bonus statues, passed over and due again, drew her
+        // off that one every few seconds for 500 s, and her time with it
+        // ([`rifle_try`](Self::rifle_try)) began anew each time.
+        let put_up = a_vehicle || game.scene.props.get(target).is_some();
+        let struck_short = short_strikes(&game.combat.struck, p.eye(), at, put_up);
+        if struck_short > 0 {
+            if self.short_hits.0 != target {
+                self.short_hits = (target, 0);
             }
-        } else {
-            self.short_hits = 0;
+            self.short_hits.1 += struck_short;
+        }
+        if struck_short > 0 && self.short_hits.1 >= SHORT_GIVE_UP {
+            let trusted = self.trust_sight == Some(target);
+            eprintln!(
+                "autoplay {:.1} s: {} of her rounds struck short of {target:#x} from \
+                 [{:.1}, {:.1}, {:.1}]: {}",
+                self.clock,
+                self.short_hits.1,
+                here.x,
+                here.y,
+                here.z,
+                if trusted {
+                    "her sight no longer trusted there"
+                } else {
+                    "another for now"
+                }
+            );
+            self.short_hits.1 = 0;
+            self.distrust = Some(target);
+            self.steady = 0.0;
+            if !trusted {
+                // Her aim was clear and they strike short all the same: the
+                // others first.
+                self.passed.push((target, self.clock + KEEP_PASS));
+                return Intent::default();
+            }
+            self.trust_sight = None;
+            self.perch_tried.push(here);
         }
         // Aimed at it this long and no round of hers fired at all: passed
         // over (#856's check: 20 s on PmcCon034's bonus statue, her rifle
@@ -12796,6 +12839,7 @@ mod tests {
             key: None,
             round: 10.0,
             kind: 0,
+            hers: true,
         };
         let eye = Vec3::new(2616.6, 23.8, -981.4);
         let statue = Vec3::new(2687.0, -12.9, -1039.8);
@@ -12806,9 +12850,161 @@ mod tests {
             &[strike(roof), strike(near_it), strike(far_off)],
             eye,
             statue,
+            true,
         );
         assert_eq!(got, 1);
-        assert_eq!(short_strikes(&[], eye, statue), 0);
+        assert_eq!(short_strikes(&[], eye, statue, true), 0);
+    }
+
+    /// PmcCon034 on bf71552c: her rounds at a statue met a palm tree a
+    /// little past half way, and none counted as short.
+    #[test]
+    fn rounds_into_a_palm_past_half_way_strike_short() {
+        let eye = Vec3::new(2611.5, 23.7, -988.0);
+        let statue = Vec3::new(2658.0, -12.9, -1080.8);
+        let short_by = |hers, at: Vec3, key, put_up| {
+            let strike = crate::combat::Strike {
+                at,
+                damage: 90.0,
+                key: Some(key),
+                round: 90.0,
+                kind: 0,
+                hers,
+            };
+            short_strikes(&[strike], eye, statue, put_up)
+        };
+        let short = |at, key, put_up| short_by(true, at, key, put_up);
+        let palm = eye.lerp(statue, 0.52);
+        let tree = StaticKey::Object(1);
+        assert_eq!(short(palm, tree, true), 1);
+        // As far off her line as the run's may have been.
+        let aside = (statue - eye).cross(Vec3::Y).normalize();
+        assert_eq!(short(palm + aside * 1.2, tree, true), 1);
+        // A soldier's, there or right by her.
+        assert_eq!(short_by(false, palm, tree, true), 0);
+        assert_eq!(short_by(false, eye + Vec3::X * 5.0, tree, true), 0);
+        assert_eq!(short(eye + Vec3::X * 5.0, tree, true), 1);
+        // Off her line, by the statue, on the ground or another target, or
+        // of a target that may be the island's object itself.
+        assert_eq!(short(palm + aside * 3.0, tree, true), 0);
+        assert_eq!(short(eye.lerp(statue, 0.99), tree, true), 0);
+        assert_eq!(short(palm, StaticKey::Cell(1), true), 0);
+        assert_eq!(short(palm, StaticKey::Entity(1), true), 0);
+        assert_eq!(short(palm, tree, false), 0);
+    }
+
+    /// PmcCon034 on bf71552c: a palm tree took every round at the nearest
+    /// statue, and bonus statues hidden from her roof came due again every
+    /// few seconds and drew her off it before [`RIFLE_TRY`] was up: the
+    /// statues beyond, in plain sight, were never shot at.
+    #[test]
+    fn a_target_behind_a_palm_does_not_keep_her_from_those_beyond() {
+        use m2_engine::CollisionShape;
+        const BEHIND: u32 = 1;
+        const BEYOND: u32 = 2;
+        const BONUS: [u32; 4] = [3, 4, 5, 6];
+        let hash = m2_assets::name_hash;
+        let mut index = m2_engine::WorldIndex::default();
+        let db = &mut index.template_db;
+        db.damage = Some(m2_engine::tuning::DamageTable::from_cells(
+            vec![hash("Target")],
+            vec![hash("Bullet")],
+            vec![1.0],
+        ));
+        db.modifiers.insert(1, hash("Target"));
+        let durability = m2_engine::durability::Durability {
+            health: 10.0,
+            invincible: false,
+            collapse: None,
+            burn: None,
+        };
+        db.durability.insert(1, durability);
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        let mut put = |key, half: Vec3, at: Vec3| {
+            let shape = CollisionShape::cuboid(half);
+            (world.physics).add_static(StaticKey::Cell(key), &shape, at, Quat::IDENTITY);
+        };
+        // Her roof, 20 m up, and what hides the bonus statues from it.
+        put(1, Vec3::new(4.0, 10.0, 4.0), Vec3::Y * 10.0);
+        put(2, Vec3::new(1.0, 30.0, 30.0), Vec3::new(-30.0, 0.0, 0.0));
+        world.physics.step(1.0 / 60.0);
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(
+            scene,
+            crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z),
+        );
+        game.scene.world = Some(world);
+        let mut marks = Vec::new();
+        let mut stand = |target: u32, at: Vec3| {
+            let half = Vec3::new(0.4, 1.0, 0.4);
+            (game.scene.props).show_box_for_test(target, at, 1, (-half, half));
+            marks.push(Mark {
+                target,
+                kind: "destroy".into(),
+                name: format!("statue {target}"),
+                at,
+                alive: true,
+                mission: None,
+                secondary: false,
+            });
+        };
+        stand(BEHIND, Vec3::new(0.0, 1.0, 100.0));
+        stand(BEYOND, Vec3::new(40.0, 1.0, 110.0));
+        for (i, b) in BONUS.into_iter().enumerate() {
+            stand(b, Vec3::new(-60.0, 1.0, i as f32));
+        }
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.character.position.y = 20.0;
+        p.landed = true;
+        game.scene.player = Some(p);
+        game.on_foot = true;
+        // Her rifle alone, as the contract has it.
+        game.combat.launcher_rounds = None;
+        let objectives = ["Destroy targets (0/6)".to_owned()];
+        let mut auto = Autoplay {
+            keep: vec![Keep {
+                centre: [0.0, 0.0],
+                ..square(3.5)
+            }],
+            ..Autoplay::default()
+        };
+        let (mut last, mut palm) = (f32::MIN, 0);
+        // The bonus statues come one by one, as the scripts' trucks do.
+        for i in 0..(200 * 30) {
+            let now = i as f32 / 30.0;
+            let up = 2 + ((now / 4.0) as usize).min(BONUS.len());
+            let intent = auto.step(&mut game, &marks[..up], &objectives, &[], 1.0 / 30.0);
+            let p = game.scene.player.as_mut().unwrap();
+            p.yaw += intent.look.x;
+            p.pitch += intent.look.y;
+            let eye = p.eye();
+            game.combat.struck.clear();
+            // An aimed round about every 1.5 s, as with her rifle there.
+            if !intent.trigger.fire || now - last < 1.5 {
+                continue;
+            }
+            last = now;
+            match auto.goal {
+                Some(Goal::Blast { target: BEYOND, .. }) => {
+                    assert!(palm >= SHORT_GIVE_UP, "the nearest first");
+                    return;
+                }
+                Some(Goal::Blast { target: BEHIND, at }) => {
+                    palm += 1;
+                    game.combat.struck.push(crate::combat::Strike {
+                        at: eye.lerp(at, 0.52),
+                        damage: 90.0,
+                        key: Some(StaticKey::Object(1)),
+                        round: 90.0,
+                        kind: hash("Bullet"),
+                        hers: true,
+                    });
+                }
+                _ => {}
+            }
+        }
+        panic!("never shot at the one beyond; {palm} rounds into the palm");
     }
 
     /// #814's 11-27 check: the boulder she wedged on (object 42914, its
