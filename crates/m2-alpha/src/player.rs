@@ -3233,7 +3233,24 @@ impl Player {
         true
     }
 
+    /// Whether a grenade (or a smoke) is being grabbed, held or thrown: the
+    /// jump button then does nothing, and is not kept for later.
+    ///
+    /// From samples (the 360's own human state table): `GrabGrenade`,
+    /// `HoldGrenade`, `ThrowGrenadeIdle` and `ThrowGrenadeRun`, `Upright`
+    /// and `Crouched`, have no transition for `JumpMoving` or
+    /// `JumpStationary`, the two messages the button posts (0x82434EC0 to
+    /// 0x82434EF8); the idle, the reloads and the landings have both.
+    /// Inferred from that: no jump. It was not seen in the original.
+    fn grenade_keeps_her_down(&self) -> bool {
+        self.grabbing.is_some() || self.throwing.is_some()
+    }
+
     fn takes_off(&mut self, pressed: bool, bashing: bool) -> bool {
+        if self.grenade_keeps_her_down() {
+            self.jump_queued = false;
+            return false;
+        }
         if pressed && matches!(self.leap, Leap::Land(..)) {
             self.jump_queued = true;
         }
@@ -5512,6 +5529,23 @@ pub(crate) mod tests {
         assert!(in_the_air(false, 0.0));
         assert!(!in_the_air(true, step * 0.5));
         assert!(in_the_air(true, step));
+    }
+
+    /// With a grenade grabbed, held or thrown the jump button does nothing,
+    /// then or after; a press kept from a landing goes too.
+    #[test]
+    fn no_jump_with_a_grenade_in_hand() {
+        for (grabbing, throwing) in [(Some(0.1), None), (None, Some(0.1))] {
+            let mut p = Player::new(0.0, 0.0, 0.0, None);
+            p.character.grounded = true;
+            p.jump_queued = true;
+            (p.grabbing, p.throwing) = (grabbing, throwing);
+            assert_eq!(p.jump_step(true, false, 1.0, 0.02), (None, false));
+            assert_eq!(p.leap, Leap::No);
+            (p.grabbing, p.throwing) = (None, None);
+            assert!(!p.takes_off(false, false), "the press is not kept");
+            assert!(p.takes_off(true, false), "a new one jumps");
+        }
     }
 
     #[test]
