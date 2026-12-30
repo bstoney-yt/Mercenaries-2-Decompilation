@@ -85,6 +85,10 @@ pub fn run(install: &Install) -> bool {
     let to = Vec3::new(DEST[0], 0.0, DEST[1]);
     route.update(&graph, HER.into(), to);
     let lines = route.trail.lines([HER[0], HER[2]]).len();
+    // And what is left of them a frame on: the road's first point is at her
+    // feet, so behind her.
+    route.trail.pass([HER[0], HER[2]]);
+    let left = route.trail.lines([HER[0], HER[2]]).len();
 
     // Until the map draws `want` lines, at most `SOON`.
     let wait = |hud: &mut GameHud, state: &HudState, want: usize| {
@@ -98,7 +102,7 @@ pub fn run(install: &Install) -> bool {
         }
         None
     };
-    let mut ok = lines > 0;
+    let mut ok = left > 0;
     let mut say = |what: &str, passed: bool, seen: String| {
         ok &= passed;
         let word = if passed { "PASS" } else { "FAIL" };
@@ -110,11 +114,11 @@ pub fn run(install: &Install) -> bool {
     play(&mut hud, &state, 1.0);
     state.gps_dest = None;
     state.support.pda = true;
-    let t = wait(&mut hud, &state, lines);
+    let t = wait(&mut hud, &state, left);
     say(
         "route on the opened map",
         t.is_some(),
-        format!("{lines} lines after {t:?} s"),
+        format!("{left} lines after {t:?} s"),
     );
 
     // Cleared and set again by the map's own commands.
@@ -150,11 +154,11 @@ pub fn run(install: &Install) -> bool {
     );
 
     state.support.pda = true;
-    let t = wait(&mut hud, &state, lines);
+    let t = wait(&mut hud, &state, left);
     say(
         "route on the map opened again",
         t.is_some(),
-        format!("{lines} lines after {t:?} s"),
+        format!("{left} lines after {t:?} s"),
     );
     let back = hud.pda_marks().beacon;
     say(

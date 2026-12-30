@@ -7,11 +7,26 @@
 //! -> 0x82388870) to the PDA widget's own movie, `topbar` (the widget at
 //! +900, a Flash one): `ClearGPS` (0x820D2688), then an `AddGPSLine`
 //! (0x820DAD18) per line, which `topbar` passes on to its map on
-//! `_level1`; then it waits [`RESEND`] and does it again. The minimap
-//! draws the same trail (0x82388DC0). **Inferred** from that: the step
+//! `_level1`; then it waits [`RESEND`] and does it again. **That wait is
+//! all that starts another go**: nothing looks at whether she has left the
+//! route (the step's state, slot +0x388, is set by the step, by a new
+//! destination, 0x82438FD8, and by the clearing, 0x82439190, alone). So a
+//! new route comes up to 15 s after she turns off the old one, and only if
+//! it is no longer than what is left of that ([`GpsRoute::lay`]).
+//!
+//! The minimap draws the same trail (0x82388DC0) from her to its next
+//! point and on, at every moment, and lets go of the points she has passed
+//! ([`m2_engine::gps_route::Trail::pass`]). At the last one she has
+//! arrived: the minimap's next update (0x82387F30) clears the destination
+//! (0x82439190, what `Player.ClearGPS` calls). Its dashes run along it
+//! once round the texture a second ([`Gps::flow`]).
+//!
+//! The port lets the points go here, each HUD frame, whether the minimap
+//! shows or not; the 360 as it draws them. **Inferred:** the step
 //! runs whether the PDA is open or not (not traced). The scripts'
 //! `SetPlayerPDAWidget` (0x82321D40), called as the PDA opens, calls the
-//! sending (0x82260278) too, so an opened map does not wait for the step.
+//! sending (0x82260278, which lays the trail first) too, so an opened map
+//! does not wait for the step.
 //!
 //! **Inferred:** the sending on opening goes once the port's map movie has
 //! loaded, which takes it some frames.
@@ -58,6 +73,10 @@ pub struct Gps {
     pda: Option<(u32, u32)>,
     /// Seconds to the step's next go.
     wait: f32,
+    /// She has reached the trail's end.
+    arrived: bool,
+    /// How far the minimap's dashes have run, of the texture's length.
+    flow: f32,
 }
 
 impl Gps {
@@ -72,6 +91,21 @@ impl Gps {
         self.cleared = dest.is_none();
         self.send = false;
         self.wait = 0.0;
+        self.arrived = false;
+    }
+
+    /// Whether she has arrived since the last time: the destination is to
+    /// be cleared (0x82387F30).
+    pub fn take_arrived(&mut self) -> bool {
+        std::mem::take(&mut self.arrived)
+    }
+
+    /// How far the minimap's dashes have run along the route, away from
+    /// her, of the texture's length (0..=1): from the 360 code (the
+    /// widget's +0xFF4, 0x82388420), the frame's time added up, less its
+    /// whole part once it is over 1. **Inferred:** that time is in seconds.
+    pub fn flow(&self) -> f32 {
+        self.flow
     }
 
     /// One frame: the calls the PDA's movie gets. What it did goes in
@@ -84,6 +118,11 @@ impl Gps {
             calls.push(Call::Clear);
         }
         self.wait -= f.dt;
+        self.flow += f.dt;
+        if self.flow > 1.0 {
+            self.flow = self.flow.fract();
+        }
+        let opened = self.pda != f.pda && f.pda.is_some();
         if self.pda != f.pda {
             self.pda = f.pda;
             self.send |= f.pda.is_some();
@@ -91,6 +130,9 @@ impl Gps {
         let (Some([x, z]), Some(her)) = (self.dest, f.her) else {
             return calls;
         };
+        if opened {
+            self.route.lay([her[0], her[2]]);
+        }
         if let Some(graph) = f.graph
             && self.wait < 0.0
         {
@@ -116,16 +158,18 @@ impl Gps {
             log.push(format!("gps: {} lines to the map", lines.len()));
             calls.extend(lines.into_iter().map(|(first, l)| Call::Line(first, l)));
         }
+        if self.route.trail.pass([her[0], her[2]]) {
+            log.push(format!("gps: arrived at [{:.0}, {:.0}]", her[0], her[2]));
+            self.arrived = true;
+        }
         calls
     }
 
-    /// The trail the minimap draws, from her end, in the world (x, z);
-    /// empty with no destination.
-    pub fn trail(&self, her: [f32; 2]) -> Vec<[f32; 2]> {
-        if self.dest.is_none() {
-            return Vec::new();
-        }
-        self.route.trail.path(her)
+    /// The points still ahead of her on the route, the next one first, in
+    /// the world (x, z): the minimap draws from her to them. Empty with no
+    /// destination.
+    pub fn ahead(&self) -> &[[f32; 2]] {
+        &self.route.trail.points
     }
 }
 
@@ -198,6 +242,7 @@ pub(crate) mod tests {
         gps.set(Some(DEST));
         let calls = gps.step(&frame(&g, Some((7, 1)), true), &mut log);
         assert_eq!((lines(&calls), &calls[0]), (12, &Call::Clear));
+        // The road's first point, at her feet, is behind her from then on.
         for closed in [10, 1500, 1537] {
             for _ in 0..closed {
                 assert!(gps.step(&frame(&g, None, false), &mut log).is_empty());
@@ -209,7 +254,7 @@ pub(crate) mod tests {
                     .is_empty()
             );
             let calls = gps.step(&frame(&g, Some((7, closed)), true), &mut log);
-            assert_eq!(lines(&calls), 12, "closed for {closed} frames");
+            assert_eq!(lines(&calls), 11, "closed for {closed} frames");
             // Once, till the step's next go.
             assert!(
                 gps.step(&frame(&g, Some((7, closed)), true), &mut log)
@@ -225,11 +270,11 @@ pub(crate) mod tests {
         let g = corner();
         let mut gps = Gps::default();
         let mut log = Vec::new();
-        assert!(gps.trail([5.0, 3.0]).is_empty());
+        assert!(gps.ahead().is_empty());
         gps.set(Some(DEST));
         gps.step(&frame(&g, None, false), &mut log);
-        let trail = gps.trail([5.0, 3.0]);
-        assert_eq!(trail.first(), Some(&[0.0, 0.0]));
+        let trail = gps.ahead();
+        assert_eq!(trail.first(), Some(&[50.0, 0.0]));
         assert_eq!(trail.last(), Some(&[300.0, 300.0]));
         assert!(trail.contains(&[300.0, 0.0]), "round the corner: {trail:?}");
         let on = Frame {
@@ -241,7 +286,78 @@ pub(crate) mod tests {
         }
         // Past the road's middle the next junction is the nearer, and the
         // route starts there (0x8225F248).
-        assert_eq!(gps.trail([205.0, 0.0]).first(), Some(&[300.0, 0.0]));
+        assert_eq!(gps.ahead().first(), Some(&[300.0, 0.0]));
+    }
+
+    /// Off the route the original has no eye on her: the next route comes
+    /// with the step's next go, 15 s after its last, not sooner and not
+    /// later. Till then the old one runs from her to its next point.
+    #[test]
+    fn a_new_route_comes_with_the_steps_next_go() {
+        let g = corner();
+        let mut gps = Gps::default();
+        let mut log = Vec::new();
+        gps.set(Some(DEST));
+        let at = |her: [f32; 3]| Frame {
+            // A clock of our own, in steps a float holds exactly.
+            dt: 0.125,
+            her: Some(her),
+            ..frame(&g, None, false)
+        };
+        gps.step(&at(HER), &mut log);
+        // Off by the south, to where the corner is her nearest junction.
+        let off = at([240.0, 0.0, -200.0]);
+        let mut frames = 0;
+        while gps.ahead().first() != Some(&[300.0, 0.0]) {
+            assert_eq!(gps.ahead().first(), Some(&[50.0, 0.0]), "after {frames}");
+            gps.step(&off, &mut log);
+            frames += 1;
+            assert!(frames < 1000, "no new route");
+        }
+        // Past 15 s, not at it (0x82439930 goes on below 0).
+        assert_eq!(frames as f32 * 0.125, RESEND + 0.125);
+    }
+
+    /// On along the road the points behind her go, with no new search, and
+    /// at the end she has arrived, once.
+    #[test]
+    fn the_route_shortens_as_she_goes_and_ends_on_arrival() {
+        let g = corner();
+        let mut gps = Gps::default();
+        let mut log = Vec::new();
+        gps.set(Some(DEST));
+        let mut go = |gps: &mut Gps, x: f32, z: f32| {
+            let f = Frame {
+                her: Some([x, 0.0, z]),
+                ..frame(&g, None, false)
+            };
+            gps.step(&f, &mut log);
+            (gps.ahead().first().copied(), gps.take_arrived())
+        };
+        assert_eq!(go(&mut gps, 5.0, 3.0), (Some([50.0, 0.0]), false));
+        assert_eq!(go(&mut gps, 110.0, 3.0), (Some([150.0, 0.0]), false));
+        assert_eq!(go(&mut gps, 300.0, 210.0), (Some([300.0, 250.0]), false));
+        assert_eq!(go(&mut gps, 300.0, 280.0), (None, true));
+        assert_eq!(go(&mut gps, 300.0, 281.0), (None, false));
+    }
+
+    /// The dashes go once round the texture a second.
+    #[test]
+    fn the_dashes_run_by_the_clock() {
+        let mut gps = Gps::default();
+        let g = corner();
+        let quarter = Frame {
+            dt: 0.25,
+            ..frame(&g, None, false)
+        };
+        let mut log = Vec::new();
+        let seen: Vec<f32> = (0..6)
+            .map(|_| {
+                gps.step(&quarter, &mut log);
+                gps.flow()
+            })
+            .collect();
+        assert_eq!(seen, [0.25, 0.5, 0.75, 1.0, 0.25, 0.5]);
     }
 
     /// Cleared, the line goes from the map and the trail from the minimap,
@@ -270,6 +386,6 @@ pub(crate) mod tests {
                     .is_empty()
             );
         }
-        assert!(gps.trail([5.0, 3.0]).is_empty());
+        assert!(gps.ahead().is_empty());
     }
 }
