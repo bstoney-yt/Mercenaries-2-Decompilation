@@ -5024,6 +5024,26 @@ impl Npc {
         ahead.dot(flat) >= (self.ai.vision_fov * 0.5).to_radians().cos()
     }
 
+    /// What keeps him from looking about at all just now, in words for the
+    /// log: the states [`update`](Self::update) returns in before his look.
+    fn cannot_look(&self) -> Option<String> {
+        if let Some(d) = self.down {
+            return Some(format!("he is down ({d:?})"));
+        }
+        if self.swim.is_some() || self.climbing > 0.0 {
+            return Some("he swims or climbs out".into());
+        }
+        if self.stagger.is_some() {
+            return Some("he staggers from a hit".into());
+        }
+        match self.using {
+            Some((job, phase)) if !matches!(phase, UsePhase::Walk(_)) => {
+                Some(format!("he is seated using object {}", job.object))
+            }
+            _ => None,
+        }
+    }
+
     /// Why he, a calm person of an army hostile to her, has not noticed her
     /// at `threat` ([`crate::combat`]'s aim point), in words for the log
     /// ([`UnnoticedLog`]). By what [`update`](Self::update) looks by.
@@ -5033,6 +5053,9 @@ impl Npc {
         }
         if self.ai.flags.pacifist {
             return "he is a pacifist".into();
+        }
+        if let Some(why) = self.cannot_look() {
+            return format!("{why} and does not look about");
         }
         let eye = self.character.position + Vec3::Y * EYE;
         let to = threat + Vec3::Y * (SEEN_FROM - crate::combat::TARGET_HEIGHT) - eye;
@@ -19238,6 +19261,48 @@ pub(crate) mod tests {
         assert!(quiet(&n, true, 40.0), "too far to matter");
         n.alert = true;
         assert!(quiet(&n, true, 9.0), "he is on to her");
+    }
+
+    // One who is down, staggers, swims or sits using something does not look
+    // at all (`update` returns first), however plainly she stands before
+    // him: the log says that, not that he should notice.
+    #[test]
+    fn the_log_names_what_keeps_a_soldier_from_looking() {
+        let physics = ground();
+        let her = Vec3::new(0.0, crate::combat::TARGET_HEIGHT, 9.0);
+        let job = UseJob {
+            object: 3,
+            seat: 0,
+            entrance: Vec3::ZERO,
+            reach: 0.6,
+            seat_at: Vec3::ZERO,
+            seat_yaw: 0.0,
+            duration: 60.0,
+            enter: None,
+            idle: 0,
+            exit: None,
+        };
+        let why = |set: &dyn Fn(&mut Npc)| {
+            let post = Brain::Post { facing: 0.0 };
+            let mut n = Npc::new(0, &rig(), Vec3::ZERO, 0.0, post, Some(1));
+            n.character.position = Vec3::ZERO;
+            (n.landed, n.soldier) = (true, true);
+            set(&mut n);
+            n.why_unnoticed(&physics, her)
+        };
+        assert!(why(&|_| ()).contains("he should notice"));
+        // Only on his way to the seat, he still looks.
+        let walks = why(&|n| n.using = Some((job, UsePhase::Walk(0.0))));
+        assert!(walks.contains("he should notice"), "{walks}");
+        for (what, said) in [
+            (why(&|n| n.down = Some(Down::Subdued)), "down"),
+            (why(&|n| n.using = Some((job, UsePhase::Sit))), "seated"),
+            (why(&|n| n.stagger = Some(0)), "staggers"),
+            (why(&|n| n.climbing = 1.0), "climbs"),
+        ] {
+            assert!(what.contains(said), "{what}");
+            assert!(what.contains("does not look about"), "{what}");
+        }
     }
 
     // 0x822F3F70: a person is seen at their stance height (1.6 m), so a
