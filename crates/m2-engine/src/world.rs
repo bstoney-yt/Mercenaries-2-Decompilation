@@ -5709,19 +5709,29 @@ impl WorldIndex {
     /// A passer-by who comes out on road `road` (an index into
     /// [`WorldIndex::roads`]) `along` metres from its start, on its outer
     /// walkway on side `side` (1 or -1), as spawn entity `entity`: a
-    /// spawner of the people list of the zone that rules there (whichever
-    /// layers are in), walking to and fro along a stretch of the walkway,
-    /// standing while that zone's layer is in. None where the road has no
-    /// walkway or no zone there sends people. From the 360 code: the
-    /// placer puts people on a lane of the road's walkway kind (0x8226A438)
+    /// spawner of the people list of the zone of `zones` that rules there,
+    /// walking to and fro along a stretch of the walkway, standing while
+    /// that zone's layer is in. `zones` are those whose layer is in: the
+    /// 360 looks through one list for people and vehicles alike, which a
+    /// zone joins as its object is made (0x823FF9B0) and leaves as it goes
+    /// (0x823FFA18); inferred: a layer's objects are there only while it is
+    /// in. None where the road has no walkway or no zone there sends
+    /// people. From the 360 code: the placer puts people on a lane of the road's walkway kind (0x8226A438)
     /// and takes their template from the list of the zone at the spot
     /// (0x8226C618 through 0x82233A30 and 0x82249B90).
-    pub fn walker_at(&self, road: usize, along: f32, side: f32, entity: u32) -> Option<SpawnPoint> {
+    pub fn walker_at(
+        &self,
+        zones: &[&crate::population::DensityZone],
+        road: usize,
+        along: f32,
+        side: f32,
+        entity: u32,
+    ) -> Option<SpawnPoint> {
         let road = self.roads.get(road)?;
         let &out = road.walk_offsets().last()?;
         let length = path_length(&road.points);
         let (mid, _) = point_along(&road.points, along.clamp(0.0, length));
-        let zone = crate::population::zone_at(&self.zones, mid.x, mid.z)
+        let zone = crate::population::zone_at(zones.iter().copied(), mid.x, mid.z)
             .filter(|z| z.people > 0 && z.people_list != 0)?;
         let templates = &self.template_db;
         let list: Vec<(String, u32, f32)> = templates

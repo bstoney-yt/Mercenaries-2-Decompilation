@@ -404,9 +404,10 @@ struct Asleep {
 }
 
 /// How near spawn `entity` comes into play, flat metres: a passer-by
-/// within the far timer's ring (70 m, `SpawnTimer_Far` 0x8226A968; the
-/// port's walkers stand at fixed points, so it comes in when within the
-/// ring's outer edge: inferred), anyone else within 1.2 x their
+/// as far as one is kept (100 m, 0x82263318): the 360 makes each at once
+/// on the spot its placer chose (0x8226C618), and that may lie past the
+/// ring's 70 m (on her own road the ring is stretched, 0x8223F3F8). Anyone
+/// else within 1.2 x their
 /// `HibernationControl` `distance` (144 m for nearly everyone), as any
 /// object wakes ([`m2_engine::population::hibernation_awake`]). The 360
 /// has no limit on how many are about: `Template_Spawn` (0x82409B38) makes
@@ -414,7 +415,7 @@ struct Asleep {
 /// (`HibGrid_InsertObject`'s answer, 0x83134220).
 fn come_within(entity: u32, distance: f32) -> f32 {
     if is_walker(entity) {
-        m2_engine::population::FAR_RING.1
+        m2_engine::population::PERSON_TAKE
     } else {
         distance * m2_engine::population::HIBERNATION_WAKE
     }
@@ -10784,6 +10785,7 @@ impl People {
             let placed: Vec<SpawnPoint> = self.placed.iter().map(|(s, _)| s.clone()).collect();
             self.populate(physics, &placed, focus);
             let (active, killed) = (&self.active, &self.killed);
+            let layers = self.state_layers.as_ref();
             self.placed.retain_mut(|(s, waited)| {
                 if active.contains(&s.entity) {
                     *waited = -1.0;
@@ -10792,7 +10794,24 @@ impl People {
                     false
                 } else {
                     *waited += dt;
-                    *waited < PLACED_WAIT
+                    let waits = *waited < PLACED_WAIT;
+                    if !waits {
+                        eprintln!(
+                            "passers-by: {:?} never came in at ({:.0}, {:.0}), layer {:08x?} {}",
+                            s.name,
+                            s.position.x,
+                            s.position.z,
+                            s.layer,
+                            if s.layer
+                                .is_none_or(|l| layers.is_none_or(|set| set.contains(&l)))
+                            {
+                                "loaded: out of view, their model still loading, or no room"
+                            } else {
+                                "not loaded"
+                            }
+                        );
+                    }
+                    waits
                 }
             });
         }
@@ -15570,7 +15589,7 @@ pub(crate) mod tests {
         assert!(people.npcs.iter().all(|n| !n.soldier));
     }
 
-    // Passers-by come within the far ring (70 m), stay within 50 m or in
+    // Passers-by come in where they are kept (100 m), stay within 50 m or in
     // view, and go unseen past 50 m, two a pass (0x82263318, 0x82263590).
     #[test]
     fn passers_by_go_unseen_past_50_m_two_a_pass() {
@@ -15584,8 +15603,8 @@ pub(crate) mod tests {
         let spawns = [walker(0, 5.0), walker(1, 10.0), walker(2, 15.0)];
         let dt = 1.0 / 60.0;
         people.walker_cap = 3;
-        // 85 m and more off: beyond the ring, nobody comes.
-        people.update(&mut physics, &spawns, Vec3::new(-80.0, 0.0, 0.0), None, dt);
+        // 105 m and more off: none would be kept, nobody comes.
+        people.update(&mut physics, &spawns, Vec3::new(-100.0, 0.0, 0.0), None, dt);
         assert!(people.npcs.is_empty());
         people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
         assert_eq!(people.npcs.len(), 3);
