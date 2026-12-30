@@ -94,9 +94,10 @@ Traced; event names confirmed by hashing:
   already out.
 - Two more events, `weaponcreatemag` (0x822629D6) and `weapondestroymag`
   (0x08E6C18E) (names confirmed by hashing the install's clip events,
-  [animation-events.md](animation-events.md)), move the
-  weapon from the right-hand attach point (0xF450ED0D) to the left
-  (0xFA761573) and back.
+  [animation-events.md](animation-events.md)), move the gun's magazine, an
+  object of its own (+0x4C, its link `Magazine`), to the left hand's attach
+  point (0xFA761573) and back to the gun, unseen. The weapon itself stays in
+  the right hand. Ported: [reload-magazine.md](gaps/reload-magazine.md).
 
 ## Thrown items: into the hand
 
@@ -309,7 +310,7 @@ The `Pickup` schema (0x823F0388): `Type` (`PickupTypeEnum`), `Radius`
 | 0x822819D0 | `Inventory_OnRideEvent` | Seats and weapons |
 | 0x823252E0 | `Human_SetWeaponsEnabled` | Enable/DisableWeapons |
 | 0x82284FA0 | `Weapon_CanReload` | Reload allowed |
-| 0x8227E8E0 | `Weapon_OnAnimEvent` | Magazine, hand swap |
+| 0x8227E8E0 | `Weapon_OnAnimEvent` | Magazine out, in hand, in |
 | 0x8227F1C8 | `Thrown_SpawnInHand` | Grenade or C4 into the hand |
 | 0x823F9CC0 | `Thrown_InitWeapon` | Its runtime record |
 | 0x823F9C18 | `Thrown_StartSound` | Its sound |
@@ -363,7 +364,6 @@ The `Pickup` schema (0x823F0388): `Type` (`PickupTypeEnum`), `Radius`
 
 ## Still open
 
-- The two hand-swap event names and which items attach to the left hand.
 - Table 0x83657F28 (unlimited thrown items).
 - Event 0xC5D6BCB4 (`launchflare`, a clip event).
 - Cash pickups: taken in 0x8228F5E8 (already cited) through `AddCashQty`;
