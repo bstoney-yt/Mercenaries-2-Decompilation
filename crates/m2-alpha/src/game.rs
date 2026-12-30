@@ -1443,11 +1443,19 @@ impl Game {
         )
     }
 
+    /// Counts the save icon's time down: with the world's tick, and by
+    /// itself while the world waits (the pause menu, photo mode). From the
+    /// 360 code: its save steps, which end the saving notice, run in the
+    /// Pause state as in play (0x8239D398, called from 0x8220E440).
+    pub fn count_save_icon(&mut self, dt: f32) {
+        self.save_icon = (self.save_icon - dt).max(0.0);
+    }
+
     /// One fixed tick with `intent` for the player (ignored while flying).
     pub fn step(&mut self, intent: Intent, dt: f32) {
         self.forget_reused();
         self.scene.count_tick();
-        self.save_icon = (self.save_icon - dt).max(0.0);
+        self.count_save_icon(dt);
         if let Some(p) = self.scene.player.as_mut() {
             p.keep_lens(self.lens.0, self.lens.1);
         }

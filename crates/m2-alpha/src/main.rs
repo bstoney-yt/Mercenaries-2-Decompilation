@@ -114,6 +114,7 @@ mod keytable;
 mod knockdown_check;
 mod ladders;
 mod loading;
+mod local_time;
 mod low_roof_check;
 mod marker_models;
 mod mem_log;
@@ -3096,9 +3097,41 @@ fn pause_save_path(n: u32) -> std::path::PathBuf {
 /// The saves there are, as the menus' save screens list them: each as its
 /// hero's, `hero`'s if it doesn't say whose it is (saves from before).
 fn pause_saves(hero: Hero) -> Vec<pause::SaveEntry> {
+    saves_listed(hero, pause_save_path, local_time::system)
+}
+
+/// The pause menu's Save in slot `n`: `write` writes it to its `path`, and
+/// the menu's list has it at once (the HUD's next frame hands the menu
+/// `settings`).
+fn save_slot(
+    n: u32,
+    settings: &mut pause::Settings,
+    hero: Hero,
+    path: impl Fn(u32) -> PathBuf,
+    zone: local_time::Zone,
+    write: impl FnOnce(&std::path::Path),
+) {
+    write(&path(n));
+    settings.saves = saves_listed(hero, path, zone);
+}
+
+/// Writes the game to `path` ([`write_save`]) and, once written, puts the
+/// save icon up.
+fn save_with_icon(game: &mut Game, link: Option<&mission::MissionLink>, path: &std::path::Path) {
+    if write_save(game, link, path) {
+        game.save_icon = game::SAVE_ICON_SECONDS;
+    }
+}
+
+/// The saves at `path` of each slot, their times in `zone`.
+fn saves_listed(
+    hero: Hero,
+    path: impl Fn(u32) -> PathBuf,
+    zone: local_time::Zone,
+) -> Vec<pause::SaveEntry> {
     (0..=PAUSE_SLOTS)
         .filter_map(|n| {
-            let path = pause_save_path(n);
+            let path = path(n);
             let when = save::SaveGame::modified(&path)?;
             let s = save::SaveGame::read(&path).ok()?;
             // The record's own stamp (from the 360 code: `addSaveGame`'s
@@ -3113,7 +3146,7 @@ fn pause_saves(hero: Hero) -> Vec<pause::SaveEntry> {
             let pmc = s.pmc.unwrap_or_default();
             Some(pause::SaveEntry {
                 number: n,
-                timestamp: pause::timestamp(secs),
+                timestamp: pause::timestamp(secs, zone),
                 character: match s.hero.unwrap_or(hero) {
                     Hero::Mattias => 1,
                     Hero::Chris => 2,
@@ -7685,9 +7718,7 @@ fn mission_for_screenshot(
         }
         // The saves the scripts ask for are written, as in play.
         for slot in link.take_saves() {
-            if write_save(game, Some(&link), &save::SaveGame::slot_path(&slot)) {
-                game.save_icon = game::SAVE_ICON_SECONDS;
-            }
+            save_with_icon(game, Some(&link), &save::SaveGame::slot_path(&slot));
         }
         // `--save-check-move`: she is sent away, hurt and re-armed first;
         // the save waits for it.
@@ -17894,9 +17925,15 @@ impl Running {
             self.keep_settings(&s, news.video, "pause", config);
         }
         if let Some(n) = news.save {
-            let path = pause_save_path(n);
             eprintln!("pause: the game saved in slot {n}");
-            self.save_to(&path);
+            save_slot(
+                n,
+                &mut self.hud.pause_settings,
+                self.game.scene.hero,
+                pause_save_path,
+                local_time::system,
+                |path| save_with_icon(&mut self.game, self.mission.as_ref(), path),
+            );
         }
         if let Some(n) = news.load {
             eprintln!("pause: loading slot {n}");
@@ -18097,9 +18134,7 @@ impl Running {
     /// Writes the game to `path`, with her cash, fuel and support stock as
     /// the scripts hold them.
     fn save_to(&mut self, path: &std::path::Path) {
-        if write_save(&self.game, self.mission.as_ref(), path) {
-            self.game.save_icon = game::SAVE_ICON_SECONDS;
-        }
+        save_with_icon(&mut self.game, self.mission.as_ref(), path);
     }
 
     /// Loads the newest save: the player's own, or the scripts' autosave.
@@ -18353,8 +18388,7 @@ impl Running {
         }
         if self.hud.menu {
             // Paused: the world waits.
-            let (ear, facing) = self.game.listener();
-            self.audio.update(ear, facing);
+            waiting_tick(&mut self.game, &mut self.audio);
             return;
         }
         // Photo mode ([`photo`]; invented, off unless the settings'
@@ -18387,8 +18421,7 @@ impl Running {
             );
             p.step(&mut self.input, c, TICK.as_secs_f32());
             self.game.scene.hide_player = p.hide_player;
-            let (ear, facing) = self.game.listener();
-            self.audio.update(ear, facing);
+            waiting_tick(&mut self.game, &mut self.audio);
             return;
         }
         if self.input.take_pressed(Action::ToggleMouse) {
@@ -18511,6 +18544,14 @@ impl Running {
             TICK.as_secs_f32(),
         );
     }
+}
+
+/// A tick in which the world waits, under the pause menu or in photo mode:
+/// the sound goes on, and so does the save icon's time.
+fn waiting_tick(game: &mut Game, audio: &mut sound::GameAudio) {
+    game.count_save_icon(TICK.as_secs_f32());
+    let (ear, facing) = game.listener();
+    audio.update(ear, facing);
 }
 
 /// Hands the sound what the scripts asked for since the last tick: voice
@@ -19051,6 +19092,60 @@ impl ApplicationHandler for App {
 
 #[cfg(test)]
 mod tests {
+    /// In the pause menu the world waits, and the saving notice still ends
+    /// after its time (playtest item 81: it hung until Resume).
+    #[test]
+    fn the_saving_notice_ends_while_the_world_waits() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let camera =
+            crate::camera::FlyCamera::looking_at(m2_math::glam::Vec3::ZERO, m2_math::glam::Vec3::Z);
+        let mut game = super::Game::new(scene, camera);
+        let mut audio = crate::sound::GameAudio::silent(None);
+        game.save_icon = crate::game::SAVE_ICON_SECONDS;
+        let ticks = (crate::game::SAVE_ICON_SECONDS / super::TICK.as_secs_f32()) as u32;
+        for _ in 0..ticks - 2 {
+            super::waiting_tick(&mut game, &mut audio);
+        }
+        assert!(game.save_icon > 0.0);
+        for _ in 0..4 {
+            super::waiting_tick(&mut game, &mut audio);
+        }
+        assert_eq!(game.save_icon, 0.0);
+    }
+
+    /// Saved from the menu in an empty slot, the slot is in the menu's list
+    /// at once and its movie is told, with the time on the player's clock
+    /// (items 81 and 82: 21:52:13 on the 29th read 02:52:13 on the 30th).
+    #[test]
+    fn a_save_from_the_menu_fills_its_slot_at_once() {
+        use crate::save::SaveGame;
+        let dir = std::env::temp_dir().join(format!("m2-alpha-listed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = crate::pause::Settings::default();
+        let mut menu = crate::pause::Native::default();
+        menu.calls(&settings);
+        let record = m2_game::save_record::SaveRecord::default().to_bytes();
+        let save = SaveGame::from_record(&record).unwrap();
+        super::save_slot(
+            2,
+            &mut settings,
+            super::Hero::Jennifer,
+            |n| dir.join(format!("m2-alpha-save{n}.sav")),
+            crate::local_time::eastern_2026,
+            |path| std::fs::write(path, save.to_record(1_798_599_133).unwrap()).unwrap(),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let saves = &settings.saves;
+        assert_eq!(saves.len(), 1);
+        assert_eq!(
+            (saves[0].number, saves[0].timestamp.as_str(), saves[0].auto),
+            (2, "21:52:13 | 12/29/2026", false)
+        );
+        let told: Vec<_> = menu.calls(&settings).into_iter().map(|c| c.0).collect();
+        assert_eq!(told, ["clearSaveGames", "addSaveGame"]);
+    }
+
     // The dock's trailers are judged by how far back along their own
     // length they rest against Xenia sub1's (0.50 m for the Fuel Trailer),
     // whichever way they face.

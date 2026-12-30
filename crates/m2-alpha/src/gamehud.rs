@@ -4249,7 +4249,26 @@ impl Thread {
                 }
             }
         }
+        self.hear_commands(commands, log);
+    }
+
+    /// Hands the movies' `fscommand`s (each with its widget) to who hears
+    /// them: the engine's side of the pause menu for a button of its own
+    /// box, then the scripts, then the engine for what they don't hear.
+    fn hear_commands(&mut self, commands: Vec<(u32, (String, String))>, log: &mut Vec<String>) {
+        let lua = self.mission.lua();
+        let Some(screen) = gui_runtime::screen(lua) else {
+            return;
+        };
         for (id, (command, arg)) in commands {
+            if self.pause_movie.is_some_and(|(pause, _)| pause == id)
+                && self.pause_native.own_button(&command)
+            {
+                log.push(format!(
+                    "pause: the engine's own box takes {command}({arg})"
+                ));
+                continue;
+            }
             let gps = gps_command(&command, &arg).filter(|_| self.mode != Mode::Shell);
             let character = self.native.character();
             let heard = match character {
@@ -8170,6 +8189,53 @@ mod tests {
             movies,
             Mode::Hud,
         )
+    }
+
+    /// The pause menu's scripts hear `messageButton` themselves, for their
+    /// Medevac box: the autosave's notice is closed on its button all the
+    /// same, and any other box's button is still the scripts'.
+    #[test]
+    fn the_autosaves_notice_closes_though_the_scripts_hear_its_button() {
+        let mut hud = bare_hud();
+        let lua = hud.mission.lua().clone();
+        // Their handler does nothing with no Medevac asked about; here it
+        // counts what it hears.
+        let menu: u32 = lua
+            .load(
+                r#"
+                local G = _GuiInternal
+                local menu = G.CreateFlashWidget()
+                heard = 0
+                G.SetFlashCallback(menu, "messageButton", function()
+                    heard = heard + 1
+                end, {})
+                return menu
+                "#,
+            )
+            .eval()
+            .unwrap();
+        let heard = || lua.globals().get::<u32>("heard").unwrap();
+        hud.pause_movie = Some((menu, 0));
+        let settings = crate::pause::Settings::default();
+        hud.pause_native.calls(&settings);
+        let mut log = Vec::new();
+        let mut say = |hud: &mut Thread, command: &str| -> Vec<&'static str> {
+            hud.hear_commands(vec![(menu, (command.into(), "1".into()))], &mut log);
+            hud.pause_answers(&mut log);
+            let calls = hud.pause_native.calls(&settings);
+            calls.into_iter().map(|c| c.0).collect()
+        };
+        assert!(say(&mut hud, "messageButton").is_empty());
+        assert_eq!(heard(), 1);
+        assert_eq!(
+            say(&mut hud, "messageCantOverwriteAutosave"),
+            ["onlineMessage"]
+        );
+        assert_eq!(say(&mut hud, "messageButton"), ["onlineMessageClose"]);
+        assert_eq!(heard(), 1);
+        // Closed: the next box's button is the scripts' again.
+        assert!(say(&mut hud, "messageButton").is_empty());
+        assert_eq!(heard(), 2);
     }
 
     /// The log's account of the minimap's disc names a second minimap and a
