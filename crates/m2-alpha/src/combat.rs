@@ -2641,8 +2641,15 @@ impl Trigger {
     /// semi-automatic one fires again too is inferred. The thrown
     /// weapon's goes by the pressed mask: a press in the air is lost.
     ///
-    /// Her aim, reload, weapon switch and bash are not in those blocks and
-    /// are left as they are.
+    /// What is under way as such an action begins is
+    /// [`Combat::cut_in_hand`]'s.
+    ///
+    /// Left as they are here, unlike there: the weapon switch, which the
+    /// same flag holds off (it skips the swap at 0x824356DC and the
+    /// putting away at 0x82435CCC), and the reload an empty gun starts by
+    /// itself (inside the gun's block). The reload button is handled
+    /// before those blocks (0x82434F94), without a look at the flag; aim
+    /// and bash were not traced.
     fn in_action(self, may_fire: bool) -> Self {
         if may_fire {
             return self;
@@ -5764,6 +5771,9 @@ impl Combat {
                 "event: createexplosiveprop, {:?} in her hand",
                 self.held_item
             );
+        }
+        if !may_fire {
+            self.cut_in_hand(f.player);
         }
         if !on_foot
             || (self.throw_in.is_none()
@@ -10797,6 +10807,41 @@ impl Combat {
         }
     }
 
+    /// A jump, a fall or a landing begins with a throw or her detonator
+    /// under way: the explosive in her hand is gone, unthrown, whatever
+    /// the button does after, and the charges are not set off. One that
+    /// had appeared in her hand is spent; before that it costs nothing.
+    ///
+    /// From the 360 code: entering an action that allows no weapons
+    /// (+0x1E, [`Trigger::in_action`]), `WeaponUser_OnState` (0x82280FF8)
+    /// calls `Weapon_PutAway` (0x82282B48). For a thrown weapon that
+    /// clears its ready bits (+0x2C, 0x80 and 0x40), without which letting
+    /// go throws nothing (0x822832F8), and queues the item in her hand for
+    /// removal (0x822567D0). Its count went down as it appeared
+    /// (0x8227F1C8) and is not given back. The weapon in use (+0x20) is
+    /// cleared too, which a clip's later `fireweapon` or `releasegrenade`
+    /// would have fired (0x82280930), the detonator's as well. A smoke is
+    /// given back all the same ([`Self::end_cut_throw`], invented).
+    fn cut_in_hand(&mut self, player: &mut Player) {
+        if self.grab_pending || self.throw_in.is_some() || self.detonate_pending {
+            eprintln!(
+                "combat: off her feet, cut: {}{}",
+                self.throw_state(),
+                if self.detonate_pending {
+                    ", the detonator"
+                } else {
+                    ""
+                }
+            );
+        }
+        self.grab_pending = false;
+        self.throw_in = None;
+        self.detonate_pending = false;
+        player.grabbing = None;
+        player.throwing = None;
+        player.detonating = None;
+    }
+
     /// Ends what is left of a throw cut short: her clips stopped under it
     /// (into the water or a vehicle, knocked down, a new body), or ended
     /// without letting go. Nothing of it is left to hold her pose or to go
@@ -10805,10 +10850,10 @@ impl Combat {
     /// Invented: a smoke cut short is hers to throw again, so the call the
     /// scripts wait on can still be marked. On the 360 it is an object in
     /// her inventory (0x82290898) whose count is taken as it appears in her
-    /// hand (0x8227F1C8). Leaving the grab or the throw for a
-    /// state that is neither lets a player's item go (0x82280FF8,
-    /// 0x8227E758), and a state that allows no weapons removes it
-    /// (0x82282B48): not ported.
+    /// hand (0x8227F1C8), so one that had appeared would be spent.
+    /// Leaving the grab or the throw for a state that is neither lets the
+    /// item go only from someone whose health is gone (0x82280FF8,
+    /// 0x8227E758): not ported.
     fn end_cut_throw(&mut self, player: &mut Player, on_foot: bool) {
         if !on_foot || player.grabbing.is_none() {
             self.grab_pending = false;
@@ -19188,6 +19233,200 @@ pub(crate) mod tests {
         assert!(left.aim && left.reload && left.melee);
         let whole = all.in_action(true);
         assert!(whole.fire && whole.throw && whole.detonate);
+    }
+
+    /// Her off her feet, by a jump or by a fall of 6 m, `trigger` held all
+    /// the while: until she may not fire.
+    fn leaves_the_ground(combat: &mut Combat, player: &mut Player, falls: bool, trigger: Trigger) {
+        if falls {
+            player.character.position.y += 6.0;
+            player.character.grounded = false;
+        }
+        let jump = crate::player::Intent {
+            jump: !falls,
+            ..Default::default()
+        };
+        for _ in 0..60 {
+            step_both(combat, player, jump, trigger);
+            if !player.lets_fire() {
+                return;
+            }
+        }
+        panic!("still on her feet");
+    }
+
+    /// Then `trigger` until she may fire again, and a second more.
+    fn lands(combat: &mut Combat, player: &mut Player, trigger: Trigger) {
+        let mut off = 0;
+        while !player.lets_fire() {
+            step_both(combat, player, Default::default(), trigger);
+            off += 1;
+            assert!(off < 300, "never down");
+        }
+        for _ in 0..60 {
+            step_both(combat, player, Default::default(), trigger);
+        }
+    }
+
+    /// A grenade taken in hand on the ground, then a jump or a fall, the
+    /// button let go in the air or held on to the ground: nothing is
+    /// thrown, the grenade is spent, and a new press throws the next.
+    #[test]
+    fn a_grenade_in_hand_is_lost_unthrown_in_a_jump_or_a_fall() {
+        let press = Trigger {
+            throw: true,
+            throw_held: true,
+            ..Trigger::default()
+        };
+        let held = Trigger {
+            throw: false,
+            ..press
+        };
+        for falls in [false, true] {
+            for let_go_in_the_air in [true, false] {
+                let (mut combat, mut player) = armed(Weapon::Rifle);
+                crate::player::tests::give_grab(&mut player);
+                combat.set_thrown(a_grenade(), None, None);
+                combat.grenades = 2;
+                let what = format!("falls {falls}, let go in the air {let_go_in_the_air}");
+                step_both(&mut combat, &mut player, Default::default(), press);
+                for _ in 0..45 {
+                    step_both(&mut combat, &mut player, Default::default(), held);
+                }
+                assert!(combat.grab_pending && player.grabbing.is_some(), "{what}");
+                // Its clip put it in her hand and took it from her count.
+                assert!(combat.held_item().is_some(), "{what}");
+                assert_eq!(combat.grenades, 1, "{what}");
+                leaves_the_ground(&mut combat, &mut player, falls, held);
+                assert_eq!(combat.throw_state(), "none", "{what}");
+                assert_eq!(player.grabbing, None, "{what}");
+                assert_eq!(combat.held_item(), None, "{what}");
+                if !let_go_in_the_air {
+                    lands(&mut combat, &mut player, held);
+                }
+                lands(&mut combat, &mut player, Trigger::default());
+                assert_eq!(combat.fired.grenades, 0, "{what}");
+                assert_eq!(combat.grenades, 1, "{what}: that one is spent");
+                step_both(&mut combat, &mut player, Default::default(), press);
+                lands(&mut combat, &mut player, Trigger::default());
+                assert_eq!(combat.fired.grenades, 1, "{what}: a new press throws");
+                assert_eq!(combat.grenades, 0, "{what}");
+            }
+        }
+    }
+
+    /// Off her feet before the grenade appeared in her hand: none is
+    /// spent. A smoke cut short so stays hers to throw.
+    #[test]
+    fn a_grab_cut_by_a_jump_before_its_grenade_appears_costs_none() {
+        for smoke in [false, true] {
+            let (mut combat, mut player) = armed(Weapon::Rifle);
+            crate::player::tests::give_grab(&mut player);
+            combat.grenades = 1;
+            combat.grab_pending = true;
+            combat.ammo_due = !smoke;
+            combat.throwing_designator = smoke;
+            combat.smoke = smoke.then(|| Smoke::of("Smoke Designator", None));
+            // In the grab, its clip's event missed so far.
+            player.grabbing = Some(0.05);
+            let held = Trigger {
+                throw_held: true,
+                ..Trigger::default()
+            };
+            leaves_the_ground(&mut combat, &mut player, false, held);
+            lands(&mut combat, &mut player, Trigger::default());
+            assert_eq!((combat.fired.grenades, combat.grenades), (0, 1));
+            assert!(!combat.ammo_due && !combat.throwing_designator);
+            assert_eq!(combat.to_throw, smoke);
+        }
+    }
+
+    /// A throw and a detonation under way as she leaves the ground: their
+    /// clips' events, met in the air, let nothing go and set nothing off.
+    #[test]
+    fn a_throw_or_a_detonation_under_way_ends_with_a_jump() {
+        for jump in [false, true] {
+            let (mut combat, mut player) = armed(Weapon::Rifle);
+            combat.throw_in = Some(0.4);
+            let intent = crate::player::Intent {
+                jump,
+                ..Default::default()
+            };
+            player.update(&crate::npc::tests::ground(), intent, 1.0 / 60.0);
+            let (_, rig) = player.model.as_mut().unwrap();
+            rig.posted.push("releasegrenade".to_owned());
+            step_alone(&mut combat, &mut player, Trigger::default());
+            assert_eq!(combat.fired.grenades, u32::from(!jump));
+            assert_eq!(combat.throw_state(), "none");
+        }
+        for jump in [false, true] {
+            let (mut combat, mut player) = armed(Weapon::Rifle);
+            combat.projectiles.push(Projectile::Charge {
+                id: 1,
+                ammo: 30,
+                at: Vec3::new(50.0, 0.0, 0.0),
+                velocity: Vec3::ZERO,
+                model: None,
+                stuck: true,
+                blast: None,
+                timer: f32::INFINITY,
+                mine: None,
+                fall: 1.0,
+            });
+            combat.detonate_pending = true;
+            let intent = crate::player::Intent {
+                jump,
+                ..Default::default()
+            };
+            player.update(&crate::npc::tests::ground(), intent, 1.0 / 60.0);
+            // Its clip is still playing, and now meets its event.
+            player.detonating = Some((0, 0.1));
+            let (_, rig) = player.model.as_mut().unwrap();
+            rig.posted.push("fireweapon".to_owned());
+            step_alone(&mut combat, &mut player, Trigger::default());
+            assert_eq!(combat.projectiles.len(), usize::from(jump));
+            assert!(!combat.detonate_pending);
+            assert_eq!(player.detonating.is_none(), jump);
+        }
+    }
+
+    /// Her grenades, with nothing to them but being thrown.
+    fn a_grenade() -> Throwable {
+        Throwable {
+            template: 20,
+            name: "Grenade".to_owned(),
+            model: None,
+            ammo: Ammo {
+                template: 21,
+                velocity: 0.0,
+                max_velocity: 0.0,
+                human_boost: 1.0,
+                gravity: 0.0,
+                noise: None,
+                damage: 0.0,
+                damage_min: 0.0,
+                falloff: (0.0, 0.0),
+                dropoff: 1.0,
+                hero: 1.0,
+                key: None,
+                blast: None,
+                timer: None,
+                timer_blast: None,
+                homing: None,
+                model: None,
+                sticky: false,
+            },
+            max: MAX_GRENADES,
+            speeds: [0.0; 3],
+            pitches: [0.0; 3],
+            throw_angle: 0.0,
+            cook: false,
+            detonator: None,
+            detonator_model: None,
+            planted: None,
+            gravity_scale: m2_engine::weapons::DEFAULT_GRAVITY_SCALE,
+            icon: None,
+        }
     }
 
     /// A clip's `fireweapon` fires what she holds on her feet, and nothing
