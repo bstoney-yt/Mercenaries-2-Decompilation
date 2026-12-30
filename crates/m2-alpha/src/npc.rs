@@ -8422,12 +8422,28 @@ impl People {
         true
     }
 
+    /// The scripts moved `guid`, one [`People::stand_scripted`] stands: at
+    /// once if in play, else they come in where the scripts have them.
+    pub(crate) fn move_standing(&mut self, guid: u32, at: Vec3) {
+        if let Some(n) = self.npcs.iter_mut().find(|n| n.spawn == Some(guid)) {
+            n.moved_to(at);
+        }
+    }
+
     /// A soldier of the scripts' own, `guid` (template `template`, its own
     /// model `model`), on foot at `at`: a soldier delivery's, set down by
-    /// `Ai.Deploy`. Brought into play the first time as a soldier of their
+    /// `Ai.Deploy`. Brought into play the first time as one of their
     /// template's faction, running any route the scripts already gave
     /// them ([`People::walk`]: an outpost's rushers); moved after. False
     /// when their kind isn't in yet.
+    ///
+    /// They fight her as a layer's person does ([`People::refresh_sides`]):
+    /// when their faction does, or as a mission's target. From the 360
+    /// code: a pair of sides with no relation record is at 0, or 100 when
+    /// both come from the same one (`Relation_Get` 0x822F0440), and only
+    /// one below -33 is hostile (0x82163CE0,
+    /// `docs/fidelity/ai-minds.md`). Before, everyone brought in so fought
+    /// her: Fiona, out of her seat for a talk, shot at her through it.
     pub(crate) fn bring_scripted(
         &mut self,
         guid: u32,
@@ -8452,10 +8468,21 @@ impl People {
         };
         let mut n = Npc::new(kind, &self.kinds[kind].rig, at, 0.0, brain, Some(guid));
         n.outfit = self.dress_as(kind, template);
-        n.soldier = true;
         n.faction = faction_of(template);
+        n.soldier =
+            self.mission_soldiers.contains(&guid) || n.faction.is_some_and(|f| self.fights_for(f));
+        // The scripts' to place, as a layer's of no army is.
+        n.held = !n.soldier && n.faction.is_none();
         (n.gun, n.launcher) = self.weapons_of(kind, template);
-        eprintln!("people: the scripts' {template} ({guid:#x}) comes into play at {at:.1}");
+        eprintln!(
+            "people: the scripts' {template} ({guid:#x}) comes into play at {at:.1}, side {}, {}",
+            n.faction.unwrap_or("none"),
+            if n.soldier {
+                "fights her"
+            } else {
+                "doesn't fight her"
+            }
+        );
         self.npcs.push(n);
         true
     }
@@ -16294,6 +16321,29 @@ pub(crate) mod tests {
         people.update(&mut physics, &spawns, Vec3::ZERO, None, 1.0 / 60.0);
         assert_eq!(people.npcs.len(), 1);
         assert!(people.npcs[0].soldier && !people.npcs[0].held);
+    }
+
+    // One the scripts bring into play on foot fights her as their side
+    // does, or as a mission's target; one of no army does not (before,
+    // everyone did).
+    #[test]
+    fn a_person_the_scripts_bring_in_fights_her_only_as_their_side_does() {
+        let mut people = People::default();
+        people.set_hostile(["Vza"].into_iter().collect());
+        for who in ["Carmona", "VZ Soldier", "Allied Soldier"] {
+            people.add_kind(kind(who, true));
+        }
+        people.mission_soldiers.insert(4);
+        for (guid, who, fights, held) in [
+            (1, "Carmona", false, true),
+            (2, "VZ Soldier", true, false),
+            (3, "Allied Soldier", false, false),
+            (4, "Carmona", true, false),
+        ] {
+            assert!(people.bring_scripted(guid, who, Some(1), Vec3::ZERO));
+            let n = people.npcs.last().unwrap();
+            assert_eq!((n.soldier, n.held), (fights, held), "{guid} {who}");
+        }
     }
 
     #[test]

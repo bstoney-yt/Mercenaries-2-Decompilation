@@ -1,0 +1,80 @@
+# Fiona fights in the HQ talk, and her icon flickers
+
+Seen in play on 2026-12-29 (build 81ad223c); corrected 2026-12-30, not yet
+played. Class: port fault, both. Evidence levels are those of
+[the fidelity README](../README.md).
+
+In the talk after a lost wager (PmcCon031) Fiona fired a pistol at the player
+without stopping, side-stepped, struck, and a Venezuelan soldier's voice was
+heard. The blue round icon over her at her desk flickered.
+
+## Causes
+
+**The fight.** For a talk the scripts take the HQ's starter out of her seat
+(`Vehicle.Exit`) and put her at her spot (`Object.SetTransformToObject`). Her
+model was in already, as she had been drawn at her desk, so our handling of that
+move brought her in through `People::bring_scripted`, written for a soldier
+delivery's soldiers. That made everyone it brought in a soldier who fights the
+player, with their template's gun: hers is the `Pistol`, whose sound set is the
+d48c7d34 of the log. `People::refresh_sides` changes only those of an army, so
+she stayed one, and `People::stand_scripted`, which stands such a starter
+unarmed, found her in play and left her so.
+
+**The voice.** A soldier on alert whose own tables have no line gets our stand-in
+shout, and that is always from the Venezuelan soldiers' sets
+(`sound::VZ_SOLDIERS`). That this was the line heard is inferred; the log does
+not name the speaker.
+
+**The icon.** After the talk the scripts seat her again (`Vehicle.Enter`). Our
+handling took her for a passenger of a vehicle, and `ride_along` puts those at
+their vehicle's origin, ten times a second. She is also a starter drawn in a
+prop's seat, whose place goes back to the scripts each frame. So the object the
+icon follows went between the building's origin and her desk.
+
+The two are linked: both come from the same exit and entry of one talk. As a
+passenger she left her seat the next time by another way, which did not bring
+her in as a soldier. That fits the fight not coming back.
+
+By the code a lost wager is not needed for the fight: any first talk after the
+interior came in, with her model loaded, would do. Why it was not reported from
+one before is **not known**, nor is why her hits did no damage.
+
+## The original and the port
+
+| Behaviour | The original | Level | The port now |
+|---|---|---|---|
+| Who fights the player | Sides with no relation record are at 0, or 100 if both come from the same one (`Relation_Get` 0x822F0440); hostile is below -33 (0x82163CE0, [ai-minds.md](../ai-minds.md)) | Recovered code | One the scripts bring in fights if their army does, or as a mission's target. Of no army: does not |
+| Fiona's own side | Her template's army was not read | **Unknown** | Taken as none, from her template's name (inferred) |
+| The starter in a talk | The briefing script turns physics off for both, plays idle and talk clips and the speaker's own lines, and restores them after. The wager's scene starts the same way. It gives no order to fight | Recovered data (`MrxBriefing`) | She stands at her spot; the scripts' clips and lines as before |
+| Her gun in a talk | The script disarms the starter unless they are the HQ's boss, which Fiona is. Whether her pistol shows was not seen | Recovered data; the look **unknown** | None in her hands (inferred, as it already was where she came in by `stand_scripted`) |
+| Where she sits | One who sits takes the place of the seat's hardpoint each frame (`LinkPlace_Children` 0x8225D6E8, [hibernation.md](../hibernation.md)) | Recovered code | At her seat only, no longer also at the building's origin |
+| The icon | It follows its object (`Marker_Update` 0x82382578, [hud-markers.md](../hud-markers.md)), so it is as steady as she is | Recovered code | The same; the icon's own code is unchanged |
+
+The original was not run for this, and nothing was measured on it.
+
+## Who else it touches
+
+- The three recruits, who sit in props the same way: both corrections.
+- Anyone else of no army the scripts bring into play on foot (a hostage let out
+  of a vehicle, a passenger set down): they no longer fight the player, and as a
+  layer's story characters they do not run from danger either.
+- An army's soldier the scripts set down fights at once only if the army is
+  hostile. Before, `refresh_sides` put that right later.
+- An emplaced gun's gunner, of an army, is handled as before.
+
+## Checks
+
+- `the_hqs_starter_stands_unarmed_for_a_talk_and_then_stays_at_her_seat` and
+  `a_person_the_scripts_bring_in_fights_her_only_as_their_side_does`.
+- `--starter-talk-check` does the first with the game's own templates.
+
+The log says `people: the scripts' <who> (<guid>) comes into play at <place>,
+side <army>, fights her` (or `doesn't fight her`), and `people: <guid> sits down
+again on prop <guid>`. If someone friendly fights again, the first names how
+they came in; if the icon flickers and `people: <guid> rides <building>` is
+there, she is a passenger again.
+
+## Play check
+
+Lose a wager, talk to Fiona in the HQ and watch her through the whole scene, then
+watch her icon at the desk for a minute. Talk to her once more, and to a recruit.
