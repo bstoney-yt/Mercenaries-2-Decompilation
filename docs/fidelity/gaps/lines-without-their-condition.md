@@ -79,7 +79,9 @@ condition let it through.
 `a_step_remarks_only_on_a_foes_vehicle_she_wrecked`,
 `a_wrecked_vehicle_gets_no_line_meant_for_a_person`,
 `an_empty_car_earns_no_car_remark`,
-`she_speaks_of_a_ride_taken_only_through_a_door_with_someone_behind`. Each was
+`she_speaks_of_a_ride_taken_only_through_a_door_with_someone_behind`,
+`the_use_key_earns_her_car_remark_only_through_a_door_with_a_rider` (by the use
+key, as in play: in, out and in again, with a door and without). Each was
 seen to fail with its change undone.
 
 ## Not established

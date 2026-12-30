@@ -12624,6 +12624,112 @@ mod tests {
         assert!(!game.car_remark_due(), "an action hijack");
     }
 
+    // The same by the use key, as in play: the rider is asked after before
+    // the seat is emptied. Off the car and on again, nobody is there; with
+    // no door in the way (a motorbike) only the rider speaks.
+    #[test]
+    fn the_use_key_earns_her_car_remark_only_through_a_door_with_a_rider() {
+        use m2_engine::CollisionShape;
+        use m2_engine::seats::{Entrance, EntranceParams, EntranceToSeatRow, Seat, VehicleSeats};
+        use m2_engine::world::{TemplateInfo, VehicleKind};
+        let (seat, way, door) = (m2_assets::name_hash("seat_driver"), 5, 7);
+        for has_door in [true, false] {
+            let mut index = m2_engine::WorldIndex::default();
+            let info = TemplateInfo {
+                model: None,
+                vehicle: Some(VehicleKind::Car),
+                engine: None,
+                person: false,
+                human: false,
+            };
+            index.template_db.by_name.insert("test".into(), info);
+            let mut world = World::by_hand(index).unwrap();
+            let ground = CollisionShape::cuboid(Vec3::new(100.0, 5.0, 100.0));
+            let below = Vec3::Y * -5.0;
+            (world.physics).add_static(StaticKey::Cell(1), &ground, below, Quat::IDENTITY);
+            let mut car = crate::hijack::tests::truck(0x50, &[("seat_driver", "Civ Driver")]);
+            assert_eq!(car.spec.label, "test");
+            let entrance = Entrance {
+                name: way,
+                hardpoint: None,
+                params: EntranceParams {
+                    door: has_door.then_some(door),
+                    ..EntranceParams::default()
+                },
+            };
+            let at_door = Vec3::new(-2.0, 0.5, 0.0);
+            car.spec.entrances = vec![(entrance, at_door)];
+            car.spec.seating = Some(std::sync::Arc::new(VehicleSeats {
+                seats: vec![Seat {
+                    name: seat,
+                    hardpoint: None,
+                    driver: true,
+                    gunner: false,
+                    hijackable: true,
+                    player_use: true,
+                    toss_speed: -1.0,
+                    min_ditch_speed: 5.0,
+                    rows: vec![EntranceToSeatRow {
+                        link_name: way,
+                        can_enter: true,
+                        can_exit: true,
+                    }],
+                    links: Vec::new(),
+                    turret: None,
+                    flags: Default::default(),
+                    camera: None,
+                }],
+                entrances: vec![entrance],
+                turrets: Vec::new(),
+                couplings: Vec::new(),
+                doors: vec![m2_engine::vehicle_door::Door {
+                    name: door,
+                    kind: 0,
+                    bone: 1,
+                    axis: Vec3::Y,
+                    open_angle: 1.0,
+                    time_to_open: 0.3,
+                    time_to_close: 0.3,
+                    start_open: false,
+                }],
+            }));
+            car.id = Some((world.physics).add_vehicle(&car.spec, Vec3::Y * 0.1, 0.0));
+            let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+            game.scene.vehicles = vec![car];
+            game.scene.world = Some(world);
+            game.on_foot = true;
+            let use_key = |game: &mut Game| {
+                let asked = Intent {
+                    use_pressed: true,
+                    ..Intent::default()
+                };
+                game.step(asked, 1.0 / 60.0);
+            };
+            let driving = |game: &Game| game.scene.player.as_ref().unwrap().driving;
+            let get_in = |game: &mut Game| {
+                let her = game.scene.player.as_mut().unwrap();
+                her.character.position = Vec3::new(-2.3, 0.1, 0.0);
+                use_key(game);
+                assert_eq!(driving(game), Some(0), "she is in");
+                assert!(game.scene.vehicles[0].crew.is_empty());
+                game.car_remark_due()
+            };
+            assert_eq!(get_in(&mut game), has_door, "from its driver");
+            for _ in 0..600 {
+                if driving(&game).is_none() {
+                    break;
+                }
+                if game.boarding.is_some() {
+                    game.step(Intent::default(), 1.0 / 60.0);
+                } else {
+                    use_key(&mut game);
+                }
+            }
+            assert_eq!(driving(&game), None, "she is out");
+            assert!(!get_in(&mut game), "empty");
+        }
+    }
+
     // 0x822882C0: `Destroy` is said by who did it, and only a hostile
     // vehicle has a line in any hero's table (44).
     #[test]
