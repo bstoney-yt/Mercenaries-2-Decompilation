@@ -1958,9 +1958,11 @@ pub struct Scene {
     pub riders: Vec<crate::hijack::Rider>,
     /// Those killed in a vehicle's seat, while their death plays there.
     pub dying_riders: Vec<crate::hijack::DyingRider>,
-    /// Those killed in a seat since [`crate::game::Game`] last saw to what
-    /// they drop: where their gun lies, and their template.
-    pub seat_deaths: Vec<(Vec3, String)>,
+    /// A vehicle's or emplaced gun's crew killed since
+    /// [`crate::game::Game`] last saw to what they leave: where their gun
+    /// lies, their template, and whether they died in the seat (not once
+    /// out of a destroyed vehicle).
+    pub seat_deaths: Vec<(Vec3, String, bool)>,
     pub arsenal: Arsenal,
     /// Fuel tanks and barrels that blow up when hit.
     pub explosives: Vec<crate::combat::Explosive>,

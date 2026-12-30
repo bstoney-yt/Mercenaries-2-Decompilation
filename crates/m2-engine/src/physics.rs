@@ -13026,7 +13026,10 @@ impl Physics {
     /// the proxy's recovery speed (0x82176F38,
     /// [`crate::people_solid::RECOVERY`]). Inferred: that such a surface
     /// takes them along at its own speed (the library's solver, not read),
-    /// and that a hull they stand on, or a boat, is left out here.
+    /// and that a hull they stand on is left out. The port's choice: no
+    /// boat pushes anyone, whose crew and passengers stand among its own
+    /// shapes as it moves; the original's boats have layers a person meets
+    /// too ([`collision_layers::BOAT`]).
     pub fn shove_by_vehicles(&self, character: &mut Character, dt: f32) -> Option<Vec3> {
         if dt <= 0.0 {
             return None;
@@ -13052,6 +13055,9 @@ impl Physics {
             else {
                 continue;
             };
+            if self.of_a_boat(h) {
+                continue;
+            }
             let Ok(Some(contact)) =
                 rapier3d::parry::query::contact(c.position(), c.shape(), &at, &shape, 0.0)
             else {
@@ -13094,6 +13100,22 @@ impl Physics {
         character.position += vec3(moved.translation);
         character.rest = None;
         Some(vec3(moved.translation) / dt)
+    }
+
+    /// Whether body `h` is a boat's: its hull, or its turret's or gun's.
+    fn of_a_boat(&self, h: r::RigidBodyHandle) -> bool {
+        self.vehicles
+            .iter()
+            .flatten()
+            .filter(|v| v.hull.is_some())
+            .any(|v| {
+                let turret = v.hinge.as_ref();
+                v.controller.chassis == h
+                    || turret.is_some_and(|t| t.body == h)
+                    || turret
+                        .and_then(|t| t.gun.as_ref())
+                        .is_some_and(|g| g.body == h)
+            })
     }
 
     /// The normals, towards `character`, of the faces steeper than its
@@ -22333,6 +22355,62 @@ mod tests {
         for at in [Vec3::new(2.0, 0.02, 0.0), Vec3::new(0.0, 3.0, 0.0)] {
             let mut who = Character::new(at);
             assert_eq!(p.shove_by_vehicles(&mut who, DT), None);
+        }
+    }
+
+    // Those aboard a boat stand among its shapes as it moves: it pushes
+    // nobody, where a car of the same shape does.
+    #[test]
+    fn a_boat_pushes_nobody() {
+        for boat in [false, true] {
+            let mut p = Physics::new();
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
+            let mut spec = car();
+            if boat {
+                spec.kind = "boat".into();
+            }
+            assert_eq!(spec.is_boat(), boat);
+            let id = p.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+            p.step(DT);
+            p.set_vehicle_velocity(id, Vec3::X * 3.0);
+            let mut who = Character::new(Vec3::new(0.7, 0.02, 0.0));
+            assert_eq!(p.shove_by_vehicles(&mut who, DT).is_none(), boat);
+        }
+    }
+
+    // One killed in a seat goes limp inside the hull's shapes, and a limp
+    // body meets a vehicle's (layer 20 against 8, 9 and 11): it is pressed
+    // out of the hull and comes to rest on something, neither flung off nor
+    // left inside, the vehicle standing or driving on.
+    #[test]
+    fn a_body_gone_limp_in_a_seat_comes_out_of_the_hull() {
+        for speed in [0.0, 8.0] {
+            let mut p = Physics::new();
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
+            let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+            p.step(DT);
+            // Sat up through its roof, hips 0.5 m under it.
+            let sat: Vec<Mat4> = (0..6)
+                .map(|i| Mat4::from_translation(Vec3::new(0.3, 1.0 + 0.2 * i as f32, 0.0)))
+                .collect();
+            let parents: Vec<Option<usize>> = (0..6usize).map(|i| i.checked_sub(1)).collect();
+            let doll = p.add_ragdoll(&parents, &sat, Vec3::Z * speed);
+            let (mut fastest, mut highest) = (0.0f32, 0.0f32);
+            for _ in 0..600 {
+                p.set_vehicle_velocity(id, Vec3::Z * speed);
+                p.step(DT);
+                fastest = fastest.max(p.ragdoll_speed(doll).unwrap());
+                highest = highest.max(p.ragdoll_root(doll).unwrap().0.y);
+            }
+            let place = p.vehicle_transform(id).unwrap().inverse();
+            let (lo, hi) = car().hull;
+            for m in p.ragdoll_nodes(doll).unwrap() {
+                let l = place.transform_point3(m.w_axis.truncate());
+                let deep = (l - lo).min(hi - l).min_element();
+                assert!(deep < 0.05, "{speed} m/s: {l} is {deep} inside");
+            }
+            assert!(fastest < speed + 8.0, "{speed} m/s: flung at {fastest}");
+            assert!(highest < 3.5, "{speed} m/s: thrown to {highest}");
         }
     }
 

@@ -10182,18 +10182,20 @@ impl People {
     /// (nodes, in the world) they died in, at `velocity` (inferred: the
     /// vehicle's). Their death is told apart (an emplaced gunner's:
     /// [`crate::scene::Scene::gunners_killed`]).
+    /// So with one killed at the exit of a destroyed vehicle, who goes down
+    /// from their stand (no `pose`), in fresh looks where they had none.
     /// A foe counts as a soldier here ([`put_out`](Self::put_out)), but his is
-    /// no death of [`take_deaths`](Self::take_deaths): one killed in a seat
-    /// leaves no pickup ([`crate::drops`], from the game's `Soldier` script).
+    /// no death of [`take_deaths`](Self::take_deaths): what he leaves goes by
+    /// [`crate::scene::Scene::seat_deaths`], told whether he was in the seat.
     pub(crate) fn fall_dead(
         &mut self,
         template: &str,
         model: Option<u32>,
-        outfit: Vec<bool>,
+        outfit: Option<Vec<bool>>,
         (at, facing): (Vec3, f32),
         (pose, velocity): (Vec<Mat4>, Vec3),
     ) -> bool {
-        let made = self.put_out(template, model, Some(outfit), at, at);
+        let made = self.put_out(template, model, outfit, at, at);
         if let Some(n) = self.npcs.last_mut().filter(|_| made) {
             n.facing = facing;
             n.landed = true;
@@ -14442,6 +14444,21 @@ pub(crate) mod tests {
         assert_eq!(sent.len(), 1);
         // Not a Venezuelan: doesn't fight, nor is he a story character.
         assert!(!sent[0].soldier && !sent[0].held);
+        // What he leaves on dying goes by whom the list made him.
+        let who = sent[0].template.clone().unwrap();
+        assert!(spawns[0].list.iter().any(|l| l.0 == who), "{who}");
+    }
+
+    // One the scripts made has no spawn of the layers' to tell what he
+    // leaves on dying: his own template does.
+    #[test]
+    fn a_soldier_the_scripts_made_dies_as_his_template() {
+        let mut people = People::default();
+        people.add_kind(kind("VZ Heavy", true));
+        assert!(people.bring_scripted(7, "VZ Heavy", Some(1), Vec3::ZERO));
+        people.npcs[0].hurt(1000.0, Vec3::ZERO);
+        let died = people.take_deaths();
+        assert_eq!(died, [(Vec3::ZERO, Some(7), Some("VZ Heavy".to_owned()))]);
     }
 
     #[test]
@@ -18802,6 +18819,24 @@ pub(crate) mod tests {
         assert!(n.shoved.z > 3.0, "taken along at {}", n.shoved);
     }
 
+    // One a hull takes along moves with it: when it speeds up past the
+    // 6 m/s that hurts, he is not hit anew. One standing still is.
+    #[test]
+    fn one_taken_along_is_not_hit_by_the_car_that_takes_him() {
+        let bounds = (Vec3::new(-1.0, 0.0, -2.0), Vec3::new(1.0, 1.5, 2.0));
+        let velocity = Vec3::Z * 9.0;
+        for (shoved, hurt) in [(velocity, false), (Vec3::ZERO, true)] {
+            let post = Brain::Post { facing: 0.0 };
+            let mut n = Npc::new(0, &rig(), Vec3::new(0.3, 0.0, 2.1), 0.0, post, None);
+            n.landed = true;
+            n.shoved = shoved;
+            let mut people = People::default();
+            people.npcs.push(n);
+            people.traffic(&[(Mat4::IDENTITY, velocity, bounds, 2000.0)], None);
+            assert_eq!(!people.npcs[0].alive, hurt, "taken along at {shoved}");
+        }
+    }
+
     // With the damage table, a car hurts by the 360's proxy contact
     // ([`m2_engine::run_over`]) times their row's `Car` cell: nothing
     // under 6 m/s of closing; at 8 m/s two tonnes knock a `Human` (3x)
@@ -19087,7 +19122,7 @@ pub(crate) mod tests {
         assert!(people.fall_dead(
             "VZ Soldier",
             Some(1),
-            vec![true],
+            Some(vec![true]),
             (at, 0.5),
             Default::default()
         ));
@@ -19110,7 +19145,7 @@ pub(crate) mod tests {
         assert!(people.fall_dead(
             "VZ Soldier",
             Some(1),
-            vec![true],
+            Some(vec![true]),
             (at, 0.5),
             Default::default()
         ));

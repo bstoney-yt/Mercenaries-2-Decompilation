@@ -3653,6 +3653,23 @@ impl Game {
                     hers,
                     side,
                 );
+                let near = at
+                    .transform_point3(Vec3::ZERO)
+                    .distance(player.character.position)
+                    < crate::npc::DRAW_DISTANCE;
+                // Her own seat, the wheel unless told, is none of theirs.
+                let ride = self.ride.filter(|r| r.0 == i).map(|r| r.1);
+                let her_seat =
+                    hers.then(|| ride.unwrap_or_else(|| m2_assets::name_hash("seat_driver")));
+                if near {
+                    scene.seat_deaths.extend(crew_dies_outside(
+                        &mut scene.people,
+                        &scene.riders,
+                        (i, &mut scene.vehicles[i]),
+                        world,
+                        (&self.script_seats, her_seat),
+                    ));
+                }
             }
             for (at, size) in self.combat.crashes.drain(..) {
                 scene
@@ -4015,7 +4032,7 @@ impl Game {
         let seated = std::mem::take(&mut self.scene.seat_deaths).into_iter();
         let deaths: Vec<_> = on_foot
             .map(|(at, spawn, who)| (at, spawn, who, false))
-            .chain(seated.map(|(at, who)| (at, None, Some(who), true)))
+            .chain(seated.map(|(at, who, seated)| (at, None, Some(who), seated)))
             .collect();
         let Some(world) = &self.scene.world else {
             return;
@@ -9009,6 +9026,65 @@ fn put_out(
             }
         );
     }
+}
+
+/// The crew of the vehicle just destroyed (`v`, in slot `i` of the
+/// scene's) die outside it, each at their seat's exit, and its seats
+/// empty; those the scripts sat in one (`script_seats`) are the mission's,
+/// and `her_seat` is hers.
+/// Where each fell and their template, for what they leave
+/// ([`crate::scene::Scene::seat_deaths`]).
+///
+/// From the 360 code: a destroyed vehicle's riders, whatever their seat,
+/// are taken out of it, set at its exit (0x822A5D98, 0x822A1280), and
+/// killed there. Inferred: out of the seat, they die and leave things as
+/// anyone on foot does.
+fn crew_dies_outside(
+    people: &mut crate::npc::People,
+    riders: &[crate::hijack::Rider],
+    (i, v): (usize, &mut ParkedVehicle),
+    world: &World,
+    (script_seats, her_seat): (&HashSet<(u32, u32)>, Option<u32>),
+) -> Vec<(Vec3, String, bool)> {
+    use crate::flights::{Seated, exit_point};
+    let Some(at) =
+        v.id.and_then(|id| world.physics.vehicle_transform(id))
+            .filter(|at| at.is_finite())
+    else {
+        return Vec::new();
+    };
+    let ahead = at.transform_vector3(Vec3::Z);
+    let facing = ahead.x.atan2(ahead.z);
+    let mut deaths = Vec::new();
+    for (seat, who) in std::mem::take(&mut v.crew) {
+        let hash = crate::hijack::seat_hash(&seat);
+        let scripts = v.guid.is_some_and(|g| script_seats.contains(&(g, hash)));
+        if scripts || her_seat == Some(hash) {
+            v.crew.push((seat, who));
+            continue;
+        }
+        let exit = exit_point(Some(&v.spec), at, Seated::Seat(hash));
+        let exit = above_ground(&world.physics, exit);
+        let model = world.index.template_db.get(&who).and_then(|t| t.model);
+        let kind = people.rider_kind(&who, model);
+        let outfit = riders
+            .iter()
+            .find(|r| r.prop.is_none() && r.vehicle == i && r.seat == hash && Some(r.kind) == kind)
+            .map(|r| r.outfit.clone());
+        let body = people.fall_dead(
+            &who,
+            model,
+            outfit,
+            (exit, facing),
+            (Vec::new(), Vec3::ZERO),
+        );
+        eprintln!(
+            "rider: vehicle {i} is destroyed: its {seat}'s {who} dies outside at {exit:.1} (body \
+             {body})"
+        );
+        deaths.push((exit, who, false));
+    }
+    deaths
 }
 
 /// Whether vehicle `spec` can be got into at all: not one whose template

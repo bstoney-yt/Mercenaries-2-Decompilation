@@ -699,7 +699,8 @@ fn body_falls(game: &mut Game, who: &str, r: &Rider, velocity: Vec3) -> bool {
     let facing = ahead.x.atan2(ahead.z);
     let pose = r.rig.posed().0.iter().map(|m| r.frame * *m).collect();
     let people = &mut game.scene.people;
-    people.fall_dead(who, model, r.outfit.clone(), (at, facing), (pose, velocity))
+    let outfit = Some(r.outfit.clone());
+    people.fall_dead(who, model, outfit, (at, facing), (pose, velocity))
 }
 
 /// The seated death's actions: `InVehicle` `Die`, whose `Complete` goes
@@ -1472,7 +1473,7 @@ impl Hijacks {
         let mut r = game.scene.riders.remove(p);
         let from = r.frame.transform_point3(Vec3::ZERO);
         let lies = gun_lands(physics, at, hull, from);
-        game.scene.seat_deaths.push((lies, who.clone()));
+        game.scene.seat_deaths.push((lies, who.clone(), true));
         // Where his clips' origin is now, a gunner's turned with his gun.
         let playing = r.rig.animator.current().map_or(0, |c| c.0);
         let (_, turn, place) = ((at * carry).inverse()
@@ -1608,15 +1609,18 @@ impl Hijacks {
                 tally.no_seat += 1;
                 continue;
             };
-            if !seat.shown {
-                tally.hidden += 1;
-                continue;
-            }
             let model = game.scene.world.as_ref().and_then(|w| {
                 let db = &w.index.template_db;
                 db.get(&who).and_then(|t| t.model)
             });
-            let Some(kind) = game.scene.people.rider_kind(&who, model) else {
+            // Asked for though they aren't seen: their body lies outside
+            // once the vehicle is destroyed ([`crate::game`]).
+            let kind = game.scene.people.rider_kind(&who, model);
+            if !seat.shown {
+                tally.hidden += 1;
+                continue;
+            }
+            let Some(kind) = kind else {
                 tally.no_kind += 1;
                 continue;
             };
@@ -1990,6 +1994,7 @@ impl Hijacks {
             game.scene.seat_deaths.push((
                 at - r.frame.transform_vector3(Vec3::Z) * GUN_CLEAR,
                 who.clone(),
+                true,
             ));
             body_falls(game, who, r, Vec3::ZERO)
         });
@@ -4650,6 +4655,87 @@ pub(crate) mod tests {
             assert!(at.y < 0.3 && at.x.abs() > hull.1.x && at.x.abs() < hull.1.x + 1.0);
             assert_eq!(at.x > 0.0, seat == "seat_driver");
         }
+    }
+
+    // The crew of a destroyed vehicle are put out at their seats' exits and
+    // die there (0x822A5D98), whatever their seats leave: a body and a gun
+    // each. The scripts' own rider is left to the mission, and with her at
+    // the wheel the gunner beside her dies all the same.
+    #[test]
+    fn a_destroyed_jeeps_crew_die_outside_it_and_drop_their_guns() {
+        for (scripts, hers) in [(false, false), (true, false), (false, true)] {
+            let mut game = crewed_jeep();
+            game.on_foot = true;
+            if scripts {
+                let seat = m2_assets::name_hash("seat_gunner");
+                game.script_seats.insert((0x50, seat));
+            }
+            if hers {
+                game.scene.vehicles[0].crew.remove(0);
+                game.scene.player.as_mut().unwrap().driving = Some(0);
+            }
+            let theirs = 2 - usize::from(scripts || hers);
+            game.scene.vehicles[0].guid = Some(0x50);
+            game.combat.wreck_now(0);
+            for _ in 0..4 {
+                game.step(Default::default(), 1.0 / 60.0);
+            }
+            let v = &game.scene.vehicles[0];
+            assert!(v.wrecked);
+            assert_eq!(v.crew.len(), usize::from(scripts));
+            let people = &game.scene.people.npcs;
+            assert_eq!(people.len(), theirs);
+            for n in people {
+                let x = n.character.position.x.abs();
+                assert!(!n.alive && x > v.spec.hull.1.x, "outside it: {x}");
+            }
+            let guns = game.scene.flights.pickups();
+            assert_eq!(
+                guns.iter().filter(|g| g.what.template == 2).count(),
+                theirs,
+                "{guns:?}"
+            );
+        }
+    }
+
+    // What a template's `SpawnOnDeath` names comes whatever the stance:
+    // the 360 spawns it before it looks at the seat (0x82289F40).
+    #[test]
+    fn one_killed_in_a_seat_leaves_his_templates_pickup_too() {
+        let mut game = crewed_jeep();
+        let index = &mut game.scene.world.as_mut().unwrap().index;
+        let db = &mut std::sync::Arc::get_mut(index).unwrap().template_db;
+        db.leavings.spawns.insert(1, vec![3]);
+        let driver = m2_assets::name_hash("seat_driver");
+        game.combat.rider_kills.push((0, driver));
+        ready().seat(&mut game, 1.0 / 60.0);
+        game.step(Default::default(), 1.0 / 60.0);
+        let mut left: Vec<_> = (game.scene.flights.pickups().iter())
+            .map(|p| p.what.template)
+            .collect();
+        left.sort_unstable();
+        assert_eq!(left, [2, 3]);
+    }
+
+    // An emplaced gun's gunner falls limp at once and drops his gun
+    // (0x82280FF8), clear of the gun he manned.
+    #[test]
+    fn an_emplaced_guns_gunner_drops_his_gun_as_he_falls() {
+        let mut game = crewed_jeep();
+        let mut r = game.scene.riders.remove(1);
+        (r.prop, r.guid) = (Some(0x90), Some(0x91));
+        r.frame = Mat4::from_translation(Vec3::new(10.0, 0.0, 5.0));
+        let crew = vec![("seat_gunner".to_owned(), 0x91, "VZ Soldier".to_owned())];
+        game.scene.prop_crews = vec![(0x90, crew)];
+        ready().gunner_falls(&mut game, 0x91, &r);
+        assert_eq!(game.scene.people.npcs.len(), 1);
+        assert!(!game.scene.people.npcs[0].alive);
+        game.step(Default::default(), 1.0 / 60.0);
+        let guns = game.scene.flights.pickups();
+        assert_eq!(guns.len(), 1);
+        assert_eq!(guns[0].what.template, 2);
+        let behind = Vec3::new(10.0, 0.0, 5.0 - GUN_CLEAR);
+        assert!(guns[0].at.distance(behind) < 0.2, "{}", guns[0].at);
     }
 
     fn v_hull(game: &Game) -> (Vec3, Vec3) {

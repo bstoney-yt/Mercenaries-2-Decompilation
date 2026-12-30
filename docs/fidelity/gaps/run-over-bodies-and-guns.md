@@ -28,6 +28,9 @@ jeep's crew dropped a gun. Class: Functional bug. Priority: P1. Read from the
 | Gun dropped | on entering `Die`, `DieAnimatedRagdoll` or `Dead`, in any stance, whoever is no player drops the primary weapon | recovered code, 0x82280FF8, 0x8228F170 | the same, seated or on foot |
 | Which gun | the `EquipmentLink` marked in use whose `Equipment` type is 0 | recovered code, 0x8228EB50 | the same. A soldier with an RPG no longer drops his pistol too |
 | Pickup by the `Soldier` script | none for one killed in a seat, else every third death | the game's script 75e8c74d | the same; those in seats now count as deaths |
+| What `SpawnOnDeath` names | spawned for whoever dies, before the stance is looked at, so also for one killed in a seat | recovered code, 0x82289F40 | the same for those in seats now, whether or not a body stays; on foot unchanged |
+| Crew of a destroyed vehicle | every rider, whatever the seat, is taken out, set at their exit and then killed | recovered code, 0x822A5D98, 0x822A1280 | the same: a body and a gun at each exit |
+| A limp body and a vehicle | the ragdoll's layer, 20, meets a vehicle's 8, 9 and 11 | recovered code, the filter's row 0x28C5BB6F, the layer set in 0x8218F980 | the same: it is pressed out of the hull and lies on it or beside it |
 | How long a body stays | the dead are listed (64 at most) and trimmed to a limit, the farthest unseen first | recovered code, 0x822089B0, 0x8220A578, 0x8220A3F8 | unchanged. The limit's value (0x83133ED8) was not found, and the port's 32 is Invented |
 
 ### `SeatDieAction`
@@ -53,22 +56,32 @@ An emplaced gun's gunner drops his gun by the same rule.
   next contact, so a push that speeds up does not become a hit.
 - **Inferred:** the limp body leaves the seat at the vehicle's speed. A
   vehicle wrecked during the clip ends it early.
-- **Inferred:** a person standing on a hull, or right under one, and everyone
-  aboard a boat are left alone. The limit for "right under" is Invented.
+- **Inferred:** a person standing on a hull, or right under one, is left alone.
+  The limit for "right under" is Invented.
+- **Port's rule:** a boat pushes nobody. Its crew and passengers stand among its
+  own shapes. The original's boats do have layers that a person meets.
+- **Inferred:** a destroyed vehicle's crew, once out, die and leave things as
+  anyone on foot does. That includes the `Soldier` script's every third pickup,
+  since they are no longer in a seat.
+- **Invented:** that crew's bodies appear only within 200 m of the player, as
+  far as people are drawn.
 - **Inferred:** every crewman has his primary in his hands when he is made in
   a seat.
 - **Invented:** a crewman's gun is laid on the ground 0.4 m beside the hull, on
   his side. The original gives it a body thrown up at 2 m/s (0x820C77A4) and
-  lets it land. The port's pickups have no body.
+  lets it land. The port's pickups have no body. An emplaced gun's gunner's is
+  laid 0.4 m behind him for the same reason.
 - **Port's rule:** the seat counts as empty from the killing shot on. The
   original's rider holds it until he is out of it.
 
 ## Still different or unknown
 
-- A vehicle destroyed with its crew aboard: the original puts each rider out at
-  their exit and kills them there (0x822A5D98). The port does that for the
-  scripts' people only. The rest still go with the vehicle, without a body or
-  a gun.
+- **Unknown:** whether the original keeps a rider's limp body from meeting the
+  vehicle he fell in. No such exception was seen in the code that builds and
+  starts the ragdoll (0x82427828, 0x82191118, 0x8218F980), but its collision
+  group was not traced. The port has no exception.
+- An emplaced gun destroyed with its gunner on it still takes him with it,
+  without a body or a gun.
 - The player is not taken along by a vehicle. The proxy is the same in the
   original.
 - What a dropped gun's rounds come to was not fully read.
@@ -77,12 +90,19 @@ An emplaced gun's gunner drops his gun by the same rule.
 
 Tests, synthetic data only: `physics.rs`
 `a_car_takes_someone_along_and_never_goes_through_them`,
-`someone_inside_a_parked_car_is_put_out_of_it`; `npc.rs`
-`a_slow_vehicle_pushes_people_and_does_not_pass_through_them`; `seats.rs`
+`someone_inside_a_parked_car_is_put_out_of_it`, `a_boat_pushes_nobody`,
+`a_body_gone_limp_in_a_seat_comes_out_of_the_hull`; `npc.rs`
+`a_slow_vehicle_pushes_people_and_does_not_pass_through_them`,
+`one_taken_along_is_not_hit_by_the_car_that_takes_him`,
+`a_soldier_the_scripts_made_dies_as_his_template`,
+`spawners_send_out_whom_their_list_names`; `seats.rs`
 `a_seat_says_what_becomes_of_its_dead_rider`; `tuning.rs`
 `the_gun_in_hand_is_the_weapon_in_use`; `hijack.rs`
 `a_jeeps_crew_shot_in_their_seats_drop_their_guns_and_the_gunner_his_body`,
-`a_seated_death_lasts_as_long_as_its_clip`; `game.rs`
+`a_seated_death_lasts_as_long_as_its_clip`,
+`a_destroyed_jeeps_crew_die_outside_it_and_drop_their_guns`,
+`one_killed_in_a_seat_leaves_his_templates_pickup_too`,
+`an_emplaced_guns_gunner_drops_his_gun_as_he_falls`; `game.rs`
 `one_put_out_of_a_vehicle_drops_his_gun_and_only_that`.
 `--slow-push-check` drives her vehicle into a standing soldier at 2 and 4 m/s.
 
@@ -90,4 +110,5 @@ Play check: drive a jeep into soldiers on foot, slowly and fast. Slowly, they
 should be pushed along; fast, knocked down or killed, and never inside the
 jeep. Then shoot a jeep's gunner and driver. The gunner's body should fall and
 stay, the driver should slump and then go, and a rifle should lie beside the
-jeep for each. The log's `rider:` and `drop:` lines say what was done.
+jeep for each. Blow up a jeep with its crew aboard: a body and a rifle should
+lie beside it for each of them. The log's `rider:` and `drop:` lines say what was done.
