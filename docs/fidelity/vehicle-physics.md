@@ -469,8 +469,10 @@ The water action (0x820C95BC) holds a set of hull points (+0x2A8 of them,
     solve);
   - on the struck car, the front/back flag and a 1 s timer that counts
     down by dt before the drive;
-  - while the timer runs, the engine's drive push (which stands for
-    0x8219C518's) is held at 0;
+  - while the timer runs, the engine's push is held at 0: 0x8219C518's
+    with no player aboard
+    ([car-push-with-no-player.md](gaps/car-push-with-no-player.md)), and
+    the player's wheel drive too;
   - each axle's friction push is scaled by gain × w + (1 − w), with
     w = 1 − (1 − t)³ and the `PitNear`/`PitFar` multipliers (default 0)
     swapped by the flag.
