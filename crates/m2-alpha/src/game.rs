@@ -4101,8 +4101,10 @@ impl Game {
                 );
             }
             left.extend(guns);
-            // The script is the soldiers': a car's civilian driver has none.
-            let scripted = !seated || template.and_then(crate::npc::faction_of).is_some();
+            // Only a template that runs the script counts a death and leaves
+            // its pickup: no car's civilian driver, in the seat or out of
+            // the wreck. One of no known template counts as a soldier.
+            let scripted = id.is_none_or(|id| templates.leavings.soldiers.contains(&id));
             if scripted
                 && let Some(name) =
                     self.drops

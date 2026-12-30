@@ -18984,6 +18984,45 @@ mod tests {
 
     use super::*;
 
+    /// `--slow-push-check` in a world made by hand: it passes with the
+    /// vehicle pushing the soldier on, and fails when a wall holds the
+    /// vehicle just short of him, or him under the vehicle.
+    #[test]
+    fn the_slow_push_check_wants_him_moved() {
+        use m2_math::glam::{Quat, Vec3};
+        // Nose at 3 m, him 3 m on from it: a wall half a metre short of his
+        // middle holds a nose, not him.
+        for (walled, passes) in [(true, false), (false, true)] {
+            let mut index = m2_engine::WorldIndex::default();
+            index.template_db.names.insert(1, "VZ Soldier".to_owned());
+            let mut world = m2_engine::World::by_hand(index).unwrap();
+            world.physics = npc::tests::ground();
+            if walled {
+                let shape = m2_engine::CollisionShape::cuboid(Vec3::new(6.0, 1.0, 0.04));
+                let key = m2_engine::StaticKey::Cell(2);
+                let at = Vec3::new(0.0, 1.0, 5.54);
+                world.physics.add_static(key, &shape, at, Quat::IDENTITY);
+            }
+            let spec = npc::tests::tank(Default::default());
+            let id = world.physics.add_vehicle(&spec, Vec3::Y * 0.1, 0.0);
+            let mut backend = m2_render::NullBackend::new();
+            let scene = scene::Scene::new(&mut backend).unwrap();
+            let camera = camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+            let mut game = Game::new(scene, camera);
+            let mut her = player::Player::new(0.0, 0.0, 0.0, None);
+            her.driving = Some(0);
+            game.scene.player = Some(her);
+            game.scene.vehicles = vec![traffic::tests::parked(spec, id, 0x50)];
+            game.scene.world = Some(world);
+            (game.scene.people).add_kind(npc::tests::kind("vz_hum_soldier", false));
+            assert_eq!(slow_push_check(&mut game, 1.0 / 60.0), passes);
+        }
+        // Held up just short of him, over him, and as it should be.
+        assert!(!slow_push_ok(true, 0.0, 0.0));
+        assert!(!slow_push_ok(true, 0.6, 1.5));
+        assert!(slow_push_ok(true, 0.6, 0.2));
+    }
+
     /// The use press that takes the support menu's item starts no hijack as
     /// well, though the menu is shut by the time the hijack is asked.
     #[test]

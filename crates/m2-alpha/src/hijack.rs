@@ -4555,6 +4555,7 @@ pub(crate) mod tests {
         ] {
             db.names.insert(id, name.to_owned());
         }
+        db.leavings.soldiers.insert(soldier);
         db.equipment.insert(soldier, vec![grenade, rifle]);
         db.primaries.insert(soldier, rifle);
         for id in [rifle, grenade] {
@@ -4695,6 +4696,50 @@ pub(crate) mod tests {
                 theirs,
                 "{guns:?}"
             );
+        }
+    }
+
+    // Every third dead soldier leaves the `Soldier` script's pickup, and
+    // only those whose template runs it (`ObjectScript` 75e8c74d) count: the
+    // civilians in a destroyed car neither leave one nor bring the next
+    // soldier's nearer. Nor does one shot in the seat.
+    #[test]
+    fn a_destroyed_cars_civilians_are_no_soldiers_deaths() {
+        const SMALL: u32 = 8;
+        for (who, left) in [("Civ Casual (male)", 0), ("VZ Soldier", 1)] {
+            let mut game = crewed_jeep();
+            // Neither grenades nor health to be wished for instead.
+            (game.combat.grenades, game.combat.hp) = (9, 100.0);
+            let index = &mut game.scene.world.as_mut().unwrap().index;
+            let db = &mut std::sync::Arc::get_mut(index).unwrap().template_db;
+            db.names.insert(7, "Civ Casual (male)".to_owned());
+            db.names.insert(SMALL, crate::drops::SMALL.to_owned());
+            let info = db.leavings.pickups[&2].clone();
+            db.leavings.pickups.insert(SMALL, info);
+            game.on_foot = true;
+            for c in &mut game.scene.vehicles[0].crew {
+                c.1 = who.to_owned();
+            }
+            // One in a seat, then two outside the wreck: the third counts.
+            let lies = Vec3::new(9.0, 0.0, 0.0);
+            game.scene.seat_deaths.push((lies, who.to_owned(), true));
+            game.combat.wreck_now(0);
+            for _ in 0..4 {
+                game.step(Default::default(), 1.0 / 60.0);
+            }
+            assert!(game.scene.vehicles[0].crew.is_empty(), "both died");
+            let small = |game: &Game| {
+                let lie = game.scene.flights.pickups().iter();
+                lie.filter(|p| p.what.template == SMALL).count()
+            };
+            assert_eq!(small(&game), left, "{who}");
+            // The next three soldiers' count starts where theirs left it.
+            for n in 1..=3 {
+                let next = (lies, "VZ Soldier".to_owned(), false);
+                game.scene.seat_deaths.push(next);
+                game.step(Default::default(), 1.0 / 60.0);
+                assert_eq!(small(&game), left + n / 3, "{who}, soldier {n}");
+            }
         }
     }
 

@@ -28,6 +28,7 @@ jeep's crew dropped a gun. Class: Functional bug. Priority: P1. Read from the
 | Gun dropped | on entering `Die`, `DieAnimatedRagdoll` or `Dead`, in any stance, whoever is no player drops the primary weapon | recovered code, 0x82280FF8, 0x8228F170 | the same, seated or on foot |
 | Which gun | the `EquipmentLink` marked in use whose `Equipment` type is 0 | recovered code, 0x8228EB50 | the same. A soldier with an RPG no longer drops his pistol too |
 | Pickup by the `Soldier` script | none for one killed in a seat, else every third death | the game's script 75e8c74d | the same; those in seats now count as deaths |
+| Whose death that script counts | those whose template's `ObjectScript` is that script: 204 templates, every faction's soldiers and officers among them. `Civilian` and `Civ Casual (male)` have none, nor do `OC Executive` and the like | 360 data, `ObjectScript` | the same, on foot, in a seat and out of a wreck. Before, whoever fought counted on foot |
 | What `SpawnOnDeath` names | spawned for whoever dies, before the stance is looked at, so also for one killed in a seat | recovered code, 0x82289F40 | the same for those in seats now, whether or not a body stays; on foot unchanged |
 | Crew of a destroyed vehicle | every rider, whatever the seat, is taken out, set at their exit and then killed | recovered code, 0x822A5D98, 0x822A1280 | the same: a body and a gun at each exit |
 | A limp body and a vehicle | the ragdoll's layer, 20, meets a vehicle's 8, 9 and 11 | recovered code, the filter's row 0x28C5BB6F, the layer set in 0x8218F980 | the same: it is pressed out of the hull and lies on it or beside it |
@@ -101,10 +102,13 @@ Tests, synthetic data only: `physics.rs`
 `a_jeeps_crew_shot_in_their_seats_drop_their_guns_and_the_gunner_his_body`,
 `a_seated_death_lasts_as_long_as_its_clip`,
 `a_destroyed_jeeps_crew_die_outside_it_and_drop_their_guns`,
+`a_destroyed_cars_civilians_are_no_soldiers_deaths`,
 `one_killed_in_a_seat_leaves_his_templates_pickup_too`,
 `an_emplaced_guns_gunner_drops_his_gun_as_he_falls`; `game.rs`
 `one_put_out_of_a_vehicle_drops_his_gun_and_only_that`.
-`--slow-push-check` drives her vehicle into a standing soldier at 2 and 4 m/s.
+`--slow-push-check` drives her vehicle into a standing soldier at 2 and 4 m/s
+and wants him moved on, not only reached; `main.rs`
+`the_slow_push_check_wants_him_moved` runs it in a world made by hand.
 
 Play check: drive a jeep into soldiers on foot, slowly and fast. Slowly, they
 should be pushed along; fast, knocked down or killed, and never inside the
