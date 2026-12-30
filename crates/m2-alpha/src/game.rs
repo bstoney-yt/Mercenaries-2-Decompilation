@@ -402,6 +402,11 @@ pub struct Game {
     /// The scripts seated her in the vehicle she is in (the start's boat), rather
     /// than she getting in herself: no remark on it ([`car_remark`]).
     pub scripts_seated: bool,
+    /// The vehicle she got into last by taking the seat from its rider
+    /// through a door ([`crate::ride::taken_through_door`]): her remark on
+    /// it is due ([`Game::car_remark_due`]). `None` for one whose seat was
+    /// empty.
+    pub robbed: Option<usize>,
     /// The scripts' context action she stands at (`Pg.AddContextAction`:
     /// an HQ exit, a starter's talk), its object and prompt, as the
     /// mission last found it; the use key takes it before anything else.
@@ -826,6 +831,7 @@ impl Game {
             actions: Vec::new(),
             action_clip: None,
             scripts_seated: false,
+            robbed: None,
         }
     }
 
@@ -2110,9 +2116,15 @@ impl Game {
                             // Seated: she no longer waits to land (people
                             // wait on that, and she may have hopped out and
                             // back in before the ground streamed).
-                            if let Some((i, b, _)) = boarding {
+                            if let Some((i, b, boarded_by)) = boarding {
                                 player.landed = true;
                                 let v = &mut scene.vehicles[i];
+                                let door = crate::ride::taken_through_door(
+                                    crate::ride::Ride::of(v),
+                                    boarded_by,
+                                    &b,
+                                );
+                                self.robbed = door.then_some(i);
                                 let (ours, scripts) = crate::ride::split_script_seats(
                                     crate::ride::Ride::of(v),
                                     v.guid,
@@ -3640,7 +3652,7 @@ impl Game {
             for s in &self.combat.struck {
                 scene.people.stimuli.impact(s.at, None);
             }
-            for i in std::mem::take(&mut self.combat.wrecked_now) {
+            for (i, by_her) in std::mem::take(&mut self.combat.wrecked_now) {
                 let Some(v) = scene.vehicles.get(i) else {
                     continue;
                 };
@@ -3651,12 +3663,13 @@ impl Game {
                 let side = v.crew.iter().find_map(|(a, b)| {
                     crate::npc::faction_of(a).or_else(|| crate::npc::faction_of(b))
                 });
-                scene.people.vehicle_destroyed(
-                    at.transform_point3(Vec3::ZERO),
-                    vehicle_words(&v.spec.kind, v.spec.mass),
-                    hers,
-                    side,
-                );
+                let words = vehicle_words(&v.spec.kind, v.spec.mass);
+                let hostile = side.is_some_and(|f| scene.people.hostile_to_pmc(f));
+                self.combat
+                    .remark_wreck(&v.spec.label, by_her, words.clone(), hostile);
+                scene
+                    .people
+                    .vehicle_destroyed(at.transform_point3(Vec3::ZERO), words, hers, side);
             }
             for (at, size) in self.combat.crashes.drain(..) {
                 scene
@@ -4852,7 +4865,11 @@ impl Game {
             return;
         };
         let db = &world.index.template_db;
-        let out = take_seat(&mut self.scene.vehicles[i])
+        let out = take_seat(&mut self.scene.vehicles[i]);
+        // No entrance is known here, so whether a door is in the way is not
+        // either (inferred: one is).
+        self.robbed = (!out.is_empty()).then_some(i);
+        let out = out
             .into_iter()
             .map(|who| {
                 let model = db.get(&who).and_then(|t| t.model);
@@ -4875,6 +4892,9 @@ impl Game {
     /// the use key. The hijack's scripts see to its driver alone. Those the
     /// contract's scripts seated are left to the mission ([`Self::taken`]).
     pub(crate) fn foes_get_out(&mut self, i: usize) {
+        // An action hijack has the one thrown out speak, not her
+        // (`Vehicle.HijackComplete` 0x82347AD8 to 0x822F2EC8).
+        self.robbed = None;
         let Some(v) = self.scene.vehicles.get_mut(i) else {
             return;
         };
@@ -8854,8 +8874,16 @@ pub fn car_remark(kind: Option<m2_engine::world::VehicleKind>, scripts_seated: b
 
 impl Game {
     /// Whether her getting into the vehicle she now drives earns her
-    /// vehicle remark ([`car_remark`]).
+    /// vehicle remark: a car she got into herself ([`car_remark`]), whose
+    /// rider she pulled out through a door ([`Game::robbed`]).
+    ///
+    /// From the 360 code: she says a `Hijack` line only where 0x8229F440
+    /// starts to open the door of a seat someone sits in (the post at
+    /// 0x8229F65C; not for an action hijack, 0x822A3098). An empty vehicle
+    /// posts nothing. Before, any car she got into did.
     pub fn car_remark_due(&self) -> bool {
+        let driving = self.scene.player.as_ref().and_then(|p| p.driving);
+        let robbed = driving.is_some() && driving == self.robbed;
         let kind = self
             .scene
             .player
@@ -8864,7 +8892,21 @@ impl Game {
             .and_then(|i| self.scene.vehicles.get(i))
             .zip(self.scene.world.as_ref())
             .and_then(|(v, w)| w.index.template_db.get(&v.spec.label)?.vehicle);
-        car_remark(kind, self.scripts_seated)
+        let due = car_remark(kind, self.scripts_seated) && robbed;
+        eprintln!(
+            "voice: the player is in a vehicle ({kind:?}), {}: {}",
+            if robbed {
+                "its rider pulled out through a door"
+            } else {
+                "nobody pulled out through a door"
+            },
+            if due {
+                "a line may be said"
+            } else {
+                "no line is due"
+            }
+        );
+        due
     }
 }
 
@@ -12547,6 +12589,76 @@ mod tests {
             assert!(!car_remark(Some(kind), false), "{kind:?}");
         }
         assert!(!car_remark(None, false));
+    }
+
+    // 0x8229F440: her `Hijack` line comes of a rider pulled out, not of
+    // getting in (playtest of 2026-12-29, 46: "POLICE!" on getting back on
+    // her own bike).
+    #[test]
+    fn an_empty_car_earns_no_car_remark() {
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        let mut index = m2_engine::WorldIndex::default();
+        let info = m2_engine::world::TemplateInfo {
+            model: None,
+            vehicle: Some(m2_engine::world::VehicleKind::Car),
+            engine: None,
+            person: false,
+            human: false,
+        };
+        let car = crate::hijack::tests::truck(0x50, &[("seat_driver", "Civ Driver")]);
+        let label = m2_engine::world::member_stem(&car.spec.label).to_ascii_lowercase();
+        index.template_db.by_name.insert(label, info);
+        game.scene.vehicles = vec![car];
+        game.scene.world = Some(World::by_hand(index).unwrap());
+        let get_in = |game: &mut Game| {
+            game.scene.player.as_mut().unwrap().driving = Some(0);
+            game.take_from_driver(0);
+            game.car_remark_due()
+        };
+        assert!(get_in(&mut game), "its driver pulled out");
+        // Off it and back on: nobody is there any more.
+        assert!(!get_in(&mut game), "empty");
+        // An action hijack: only the one thrown out speaks.
+        game.robbed = Some(0);
+        game.foes_get_out(0);
+        assert!(!game.car_remark_due(), "an action hijack");
+    }
+
+    // 0x822882C0: `Destroy` is said by who did it, and only a hostile
+    // vehicle has a line in any hero's table (44).
+    #[test]
+    fn a_step_remarks_only_on_a_foes_vehicle_she_wrecked() {
+        use crate::combat::Remark;
+        use m2_engine::chatter_lines::TargetWord;
+        let said = |by_her: bool, relation: f32| {
+            let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+            game.scene.player.as_mut().unwrap().landed = true;
+            let relations = [(("Oil", crate::npc::PMC), relation)];
+            // The templates' own, which the step would else read anew.
+            let authored = [("VZ".to_owned(), "OC".to_owned(), -100.0)];
+            game.scene.people.set_authored_relations(&authored);
+            (game.scene.people).set_relations(relations.into_iter().collect());
+            let mut world = World::by_hand(m2_engine::WorldIndex::default()).unwrap();
+            let mut v = crate::hijack::tests::truck(0x50, &[("seat_driver", "OC Soldier")]);
+            v.id = Some((world.physics).add_vehicle(&v.spec, Vec3::new(40.0, 0.1, 0.0), 0.0));
+            v.wrecked = true;
+            game.scene.vehicles = vec![v];
+            game.scene.world = Some(world);
+            game.on_foot = true;
+            game.combat.wrecked_now.push((0, by_her));
+            game.step(Intent::default(), 1.0 / 60.0);
+            assert!(game.combat.wrecked_now.is_empty());
+            game.combat.take_remarks()
+        };
+        assert_eq!(said(false, -100.0), [], "another's");
+        assert_eq!(said(true, 0.0), [Remark::Wreck], "no foe's");
+        let foes = said(true, -10.0);
+        let [Remark::Kill(words)] = &foes[..] else {
+            panic!("{foes:?}");
+        };
+        for w in [TargetWord::Vehicle, TargetWord::Enemy] {
+            assert!(words.contains(&w.hash()), "{w:?}");
+        }
     }
 
     #[test]
