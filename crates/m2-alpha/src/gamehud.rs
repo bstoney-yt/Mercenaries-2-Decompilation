@@ -1825,6 +1825,11 @@ impl GameHud {
             .expect("could not start the HUD thread");
         let path = Config::file_beside(log);
         let log = File::create(&path).ok().map(BufWriter::new);
+        Self::with(tx, rx, log)
+    }
+
+    /// The HUD of the thread that hears `tx` and is heard by `rx`.
+    fn with(tx: Sender<HudState>, rx: Receiver<Output>, log: Option<BufWriter<File>>) -> Self {
         Self {
             tx,
             rx,
@@ -3992,7 +3997,10 @@ impl Thread {
             if row_press {
                 break;
             }
-            // A release whose press it never had is not its own.
+            // A release whose press it never had is not its own, in the
+            // pause menu too (invented): the window tells of one each time
+            // it loses the focus ([`pointer_input`]), and a movie let go
+            // as another came over it has heard its own.
             if down {
                 self.mouse_held = Some(swf);
             } else if self.mouse_held.take() != Some(swf) {
@@ -8538,6 +8546,75 @@ mod tests {
             hear(&mut hud, &mut on, &open_pda(&events));
             assert!(on.is_empty(), "{events:?}: {on:?}");
         }
+    }
+
+    /// The pause menu opened over the PDA has the mouse: the map hears its
+    /// button let go, though it is still down.
+    #[test]
+    fn the_pause_menu_over_the_pda_lets_the_button_go() {
+        let (mut hud, mut on) = panning(true);
+        let lib = hud.movies.borrow().libraries["topbar"].clone();
+        let mut movies = hud.movies.borrow_mut();
+        movies.libraries.insert(PAUSE_MOVIE.into(), lib);
+        drop(movies);
+        let lua = hud.mission.lua();
+        lua.load(format!(
+            "local G = _GuiInternal
+             local menu = G.CreateFlashWidget()
+             G.SetFlashSwfFile(menu, '{PAUSE_MOVIE}')
+             G.ActivateWidget(menu, true)"
+        ))
+        .exec()
+        .unwrap();
+        for _ in 0..3 {
+            hear(&mut hud, &mut on, &open_pda(&[]));
+        }
+        assert!(hud.pause_up() && hud.pda_shown);
+        assert!(on.is_empty(), "{on:?}");
+    }
+
+    /// The map hears a release while it is not drawn, and none whose press
+    /// it never had: the window tells of one each time it loses the focus.
+    #[test]
+    fn the_map_hears_the_release_of_its_own_press_alone() {
+        let (mut hud, mut on) = panning(true);
+        hud.flash.values().next().unwrap().drawn.set(None);
+        let release = open_pda(&[button([600.0, 300.0], false)]);
+        hear(&mut hud, &mut on, &release);
+        assert!(on.is_empty(), "{on:?}");
+
+        let mut hud = hud_with_a_pda(true);
+        let lost = open_pda(&[egui::Event::WindowFocused(false)]);
+        let Output::Frame { pause, .. } = hud.frame(&lost) else {
+            panic!("the HUD failed");
+        };
+        assert!(pause.news.stops.is_empty(), "{:?}", pause.news.stops);
+    }
+
+    /// The game hears from the HUD's thread that its script has the PDA
+    /// open, once it runs; with no HUD it is told nothing.
+    #[test]
+    fn the_game_hears_the_huds_pda() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let camera = crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+        let mut game = Game::new(scene, camera);
+        let (tx, rx) = (channel().0, channel().1);
+        let mut hud = GameHud::with(tx, rx, None);
+        crate::hear_pda(&mut game, Some(&hud));
+        assert_eq!(game.pda_open, None, "still loading");
+        let mut thread = hud_with_a_pda(true);
+        for (says, open) in [("pda", true), ("0", false)] {
+            let lua = thread.mission.lua();
+            lua.load(format!("_GuiInternal.SetPlayerPDAWidget(1, {says})"))
+                .exec()
+                .unwrap();
+            hud.take(thread.frame(&open_pda(&[])));
+            crate::hear_pda(&mut game, Some(&hud));
+            assert_eq!(game.pda_open, Some(open));
+        }
+        crate::hear_pda(&mut game, None);
+        assert_eq!(game.pda_open, None);
     }
 
     /// #1640: `MrxGuiPda` tells the map's movie to close and deletes its

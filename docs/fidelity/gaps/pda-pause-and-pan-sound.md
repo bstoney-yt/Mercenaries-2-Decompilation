@@ -85,11 +85,17 @@ here (the 360's movie has none):
 - a movie's loops still on as it goes, or as it is started again, are stopped;
 - the button counts as let go when the window loses the focus, and when the
   pause menu comes over the PDA;
+- a movie hears the button let go only if it had the press. This goes for the
+  pause menu as for the PDA: before, each heard every release. Without it the
+  two lines above would tell a movie of releases it has no press for;
 - a pan sound on for 0.25 s with nothing pushed and the map lying still is
   stopped, through the movie's own `soundPanStop`.
 
 ## Not compared, and still open
 
+- **Not shown:** that the pan is heard only while the map moves, with the button
+  held down and the mouse at rest. The 0.25 s watch waits for the button to be
+  let go, so then the movie alone decides, and the PC's could not be read here.
 - No recording or Xenia measurement of the PDA being opened was made or found.
 - In play the loop was not caught in the act: the cause was found by reading
   and by the tests. The PC's movie may keep the sound on for a reason of its

@@ -100,6 +100,13 @@ fn still_on(e: &Event, hosting: bool, on: bool) -> bool {
     }
 }
 
+/// Whether the session is still `on` after `events`, told to the game: it
+/// keeps the PDA from stopping play as long as it is ([`Game::pda_pauses`]).
+fn stay_on(events: &[Event], hosting: bool, on: &mut bool, game: &mut Game) {
+    *on = events.iter().fold(*on, |on, e| still_on(e, hosting, on));
+    game.online = *on;
+}
+
 impl Coop {
     pub fn start(setup: &Setup, hero: Hero) -> Self {
         let options = Options {
@@ -145,11 +152,11 @@ impl Coop {
 
     /// Once a frame: what came in, the player's hero out, the puppet on.
     pub fn tick(&mut self, game: &mut Game, backend: &mut dyn RenderBackend, dt: f32) {
-        for e in self.session.poll() {
+        let events = self.session.poll();
+        stay_on(&events, self.hosting, &mut self.on, game);
+        for e in events {
             self.event(e, game, backend);
         }
-        // A session keeps the PDA from stopping play, as long as it is on.
-        game.online = self.on;
         // A friend in the game lowers the health clamp's floor.
         game.combat.coop = self.peer.is_some();
         // On the session's clock, not the game's: a slow frame still
@@ -190,7 +197,6 @@ impl Coop {
     }
 
     fn event(&mut self, e: Event, game: &mut Game, backend: &mut dyn RenderBackend) {
-        self.on = still_on(&e, self.hosting, self.on);
         match e {
             Event::Invite(i) => {
                 // The link carries only the id and the relay; the full
@@ -476,5 +482,23 @@ mod tests {
             relayed: false,
         };
         assert!(still_on(&link, false, true) && !still_on(&link, false, false));
+    }
+
+    /// The game hears of the session each tick: from its start, with no
+    /// event yet, until it is gone.
+    #[test]
+    fn the_game_is_online_while_the_session_is_on() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let camera =
+            crate::camera::FlyCamera::looking_at(m2_math::glam::Vec3::ZERO, m2_math::glam::Vec3::Z);
+        let mut game = Game::new(scene, camera);
+        game.support.pda = true;
+        assert!(game.pda_pauses(), "alone");
+        let mut on = true;
+        stay_on(&[], false, &mut on, &mut game);
+        assert!(game.online && !game.pda_pauses(), "in a session");
+        stay_on(&[Event::Failed("no".into())], false, &mut on, &mut game);
+        assert!(!on && !game.online && game.pda_pauses(), "it is gone");
     }
 }

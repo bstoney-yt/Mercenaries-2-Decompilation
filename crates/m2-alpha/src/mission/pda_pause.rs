@@ -337,3 +337,168 @@ fn the_pda_stops_the_world_after_a_fanfare() {
         assert!(play.reporter() > reported + 0.9, "{case}: suppressed");
     }
 }
+
+/// The link's own clocks stand with the world: how long she has been on
+/// land, the speed her car had, an aimed marker's and a dropped vehicle's
+/// time to settle.
+#[test]
+fn the_links_clocks_stand_while_the_pda_is_open() {
+    let mut play = Play::new();
+    play.run(1.0);
+    play.press(KeyCode::F1);
+    play.run(0.1);
+    let (marker, dropped) = (0xF00, 0xF01);
+    let clocks = |play: &Play| {
+        let State::Running(m) = &play.link.state else {
+            unreachable!()
+        };
+        let left = |until: Option<f64>| until.map_or(-1.0, |t| (t - m.now()) as f32);
+        let aimed = play.link.aimed.iter().find(|a| a.0 == marker);
+        [
+            play.link.ashore_for,
+            play.link.speed,
+            left(aimed.map(|a| a.2)),
+            left(play.link.vehicles.landing.get(&dropped).copied()),
+        ]
+    };
+    let State::Running(m) = &play.link.state else {
+        unreachable!()
+    };
+    let now = m.now();
+    play.link.aimed.push((marker, Vec3::ZERO, now + 2.0));
+    play.link.vehicles.landing.insert(dropped, now + 2.0);
+    play.link.speed = 12.0;
+    let before = clocks(&play);
+    assert!(before[0] > 0.5, "she is on land: {before:?}");
+    play.run(4.0);
+    let after = clocks(&play);
+    for (b, a) in before.iter().zip(after) {
+        assert!((b - a).abs() < 0.15, "{before:?} {after:?}");
+    }
+    play.press(KeyCode::F1);
+    play.run(3.0);
+    assert!(play.link.aimed.is_empty(), "it settles after");
+    assert!(play.link.ashore_for > before[0] + 2.0);
+    assert_eq!(play.link.speed, 0.0);
+}
+
+/// The last step's blasts are still in `combat` with the PDA open where
+/// nothing takes its sounds: the scripts hear of them once.
+#[test]
+fn a_blast_is_not_told_again_while_the_pda_is_open() {
+    let mut play = Play::new();
+    play.press(KeyCode::F1);
+    play.run(0.1);
+    play.game.combat.blast_for_test(Vec3::X);
+    assert_eq!(play.game.combat.explosions().count(), 1);
+    for _ in 0..12 {
+        play.run(TICK);
+        assert!(play.link.blasts.is_empty());
+    }
+}
+
+/// The PDA's key closes none from under a dialog box, which has the keys.
+#[test]
+fn a_dialog_box_over_the_pda_keeps_its_key() {
+    let mut play = Play::new();
+    play.press(KeyCode::F1);
+    play.game.pda_paused = true;
+    let mut key = crate::player::Intent::default();
+    key.trigger.pda = true;
+    play.game.dialog_up = true;
+    play.game.step(key, TICK);
+    assert!(play.game.support.pda);
+    play.game.dialog_up = false;
+    play.game.step(key, TICK);
+    assert!(!play.game.support.pda);
+}
+
+/// A load has nothing of the PDA's pause left.
+#[test]
+fn a_load_ends_the_pdas_pause() {
+    let mut play = Play::new();
+    (play.game.pda_paused, play.game.pda_refused) = (true, true);
+    play.game.reset_for_load();
+    assert!(!play.game.pda_paused && !play.game.pda_refused);
+}
+
+/// The grapple's key does nothing with the PDA open: she stays on her line.
+#[test]
+fn the_grapple_waits_for_the_pda() {
+    let mut play = Play::new();
+    let line = crate::grapple::Line::Flying {
+        vehicle: 0,
+        hook: Vec3::ZERO,
+        flown: 0.0,
+        time: 0.0,
+    };
+    play.game.grapple.line = line;
+    for open in [true, false] {
+        play.game.support.pda = open;
+        play.input.button(Action::Use, true);
+        crate::grapple_keys(&mut play.game, &mut play.input, true);
+        play.input.button(Action::Use, false);
+        assert_eq!(play.game.grapple.grappling(), open);
+    }
+}
+
+/// The world's sounds wait for the PDA as the game has it, for the pause
+/// menu over it, and go on after both (0x8235CD20).
+#[test]
+fn the_sounds_wait_as_the_pda_opens() {
+    use crate::SoundHold;
+    use m2_engine::{Category, Play as Sound, SoundBuffer};
+    let mut play = Play::new();
+    let out = crate::sound::AudioOut::silent();
+    let sound = |seconds: usize| {
+        Sound::flat(SoundBuffer {
+            hash: 1,
+            channels: 1,
+            rate: 100,
+            samples: vec![1000; 100 * seconds].into(),
+        })
+        .category(Category::World)
+    };
+    let world = out.with(|m| m.play(sound(1)));
+    let mut held = SoundHold::None;
+    let mut heard = |play: &Play, menu: bool| {
+        crate::hold_sounds(&mut held, menu, &play.game, &out);
+        // Two seconds of it.
+        out.with(|m| {
+            let rate = m.rate() as usize;
+            m.mix(&mut vec![0.0; rate * 2 * 2]);
+            (held, m.is_playing(world))
+        })
+    };
+    play.game.support.pda = true;
+    assert_eq!(heard(&play, false), (SoundHold::Pda, true));
+    assert_eq!(heard(&play, true), (SoundHold::Menu, true));
+    assert_eq!(heard(&play, false), (SoundHold::Pda, true));
+    play.game.support.pda = false;
+    assert_eq!(heard(&play, false), (SoundHold::None, false));
+}
+
+/// The sounds the world makes by its time (its ambience here) get none
+/// while the PDA has it stand.
+#[test]
+fn the_ambience_waits_for_the_pda() {
+    for (paused, due) in [(true, false), (false, true)] {
+        let mut play = Play::new();
+        let mut audio = crate::sound::GameAudio::silent(None);
+        play.game.pda_paused = paused;
+        // Its first is due after 3 seconds.
+        crate::world_sounds(&mut audio, &mut play.game, &mut false, 2.0);
+        assert_eq!(audio.ambient_due(2.0), due, "paused: {paused}");
+    }
+}
+
+/// The HUD is told of the pause the game's last step had.
+#[test]
+fn the_hud_hears_that_the_world_waits() {
+    let mut play = Play::new();
+    let hears = |play: &mut Play| crate::gamehud::HudState::of(&mut play.game).world_waits;
+    assert!(!hears(&mut play));
+    play.press(KeyCode::F1);
+    play.run(0.1);
+    assert!(hears(&mut play));
+}

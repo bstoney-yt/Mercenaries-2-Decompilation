@@ -9748,8 +9748,12 @@ fn grapple_in(
 
 /// The grappling hook's keys, each frame on foot ([`grapple`]): with the
 /// grapple `allowed`, the helicopter in her sights is picked; the use key
-/// fires the hook at it, or, on the line, lets go ("Stop grappling").
+/// fires the hook at it, or, on the line, lets go ("Stop grappling"). None
+/// of it with the PDA open, which has the world stand.
 fn grapple_keys(game: &mut Game, input: &mut Input, allowed: bool) {
+    if game.pda_pauses() {
+        return;
+    }
     let mut g = std::mem::take(&mut game.grapple);
     g.enabled = allowed;
     if g.grappling() {
@@ -17457,7 +17461,7 @@ impl Running {
         {
             self.pause_news(news, config, event_loop);
         }
-        self.game.pda_open = self.hud.game.as_ref().and_then(gamehud::GameHud::pda_open);
+        hear_pda(&mut self.game, self.hud.game.as_ref());
         // The mission's callbacks the game's HUD called (the contract
         // fanfare closing), back to the mission's scripts.
         if let (Some(g), Some(m)) = (&mut self.hud.game, &mut self.mission) {
@@ -18464,17 +18468,12 @@ impl Running {
         if (self.input.take_pressed(Action::Cheats) || typed) && !self.hud.menu {
             self.show_cheats();
         }
-        let hold = if self.hud.menu || self.game.photo.is_some() {
-            SoundHold::Menu
-        } else if self.game.pda_pauses() {
-            SoundHold::Pda
-        } else {
-            SoundHold::None
-        };
-        if hold != self.sound_held {
-            self.audio.out.with(|m| hold.follow(self.sound_held, m));
-            self.sound_held = hold;
-        }
+        hold_sounds(
+            &mut self.sound_held,
+            self.hud.menu,
+            &self.game,
+            &self.audio.out,
+        );
         if self.hud.menu {
             // Paused: the world waits.
             waiting_tick(&mut self.game, &mut self.audio);
@@ -18567,26 +18566,20 @@ impl Running {
                 if self.culling { "on" } else { "off" }
             );
         }
-        // With the PDA open the world stands, a hijack and a grapple too.
-        let stands = self.game.pda_pauses();
-        if !stands {
-            spans::time("hijacks", || {
-                ridehijack::tick_hijacks(
-                    self.mission.as_mut(),
-                    self.hijacks.as_mut(),
-                    &mut self.game,
-                    &mut self.input,
-                    TICK.as_secs_f32(),
-                );
-            });
-        }
+        spans::time("hijacks", || {
+            ridehijack::tick_hijacks(
+                self.mission.as_mut(),
+                self.hijacks.as_mut(),
+                &mut self.game,
+                &mut self.input,
+                TICK.as_secs_f32(),
+            );
+        });
         // The grappling hook: on once the scripts allow it (or with
         // `--grapple`); the use key fires it at the helicopter in her
         // sights, or lets go of the line.
         let allowed = self.grapple || self.mission.as_ref().is_some_and(|m| m.grapple_enabled());
-        if !stands {
-            grapple_keys(&mut self.game, &mut self.input, allowed);
-        }
+        grapple_keys(&mut self.game, &mut self.input, allowed);
         if let Some(m) = &mut self.mission {
             m.set_grappling(self.game.grapple.grappling());
         }
@@ -18605,9 +18598,8 @@ impl Running {
         if let Some(c) = &mut self.coop {
             c.tick(&mut self.game, &mut *self.backend, TICK.as_secs_f32());
         }
-        if let Some(h) = self.hijacks.as_mut().filter(|_| !stands) {
-            h.place(&mut self.game, TICK.as_secs_f32());
-            h.seat(&mut self.game, TICK.as_secs_f32());
+        if let Some(h) = &mut self.hijacks {
+            ridehijack::place_hijacks(h, &mut self.game, TICK.as_secs_f32());
         }
         if let Some(m) = &mut self.mission {
             spans::time("scripts", || m.tick(&mut self.game, TICK.as_secs_f32()));
@@ -18636,7 +18628,7 @@ impl Running {
             &mut self.audio,
             &mut self.game,
             &mut self.was_driving,
-            if stands { 0.0 } else { TICK.as_secs_f32() },
+            TICK.as_secs_f32(),
         );
     }
 }
@@ -18647,6 +18639,28 @@ fn waiting_tick(game: &mut Game, audio: &mut sound::GameAudio) {
     game.count_save_icon(TICK.as_secs_f32());
     let (ear, facing) = game.listener();
     audio.update(ear, facing);
+}
+
+/// Tells the game whether the HUD's scripts have the PDA open
+/// ([`Game::pda_pauses`]).
+fn hear_pda(game: &mut Game, hud: Option<&gamehud::GameHud>) {
+    game.pda_open = hud.and_then(gamehud::GameHud::pda_open);
+}
+
+/// Has the world's sounds wait, or go on, as the pause menu (`menu`), photo
+/// mode and the PDA have it now; `held` is what they waited for till now.
+fn hold_sounds(held: &mut SoundHold, menu: bool, game: &Game, out: &sound::AudioOut) {
+    let hold = if menu || game.photo.is_some() {
+        SoundHold::Menu
+    } else if game.pda_pauses() {
+        SoundHold::Pda
+    } else {
+        SoundHold::None
+    };
+    if hold != *held {
+        out.with(|m| hold.follow(*held, m));
+        *held = hold;
+    }
 }
 
 /// What has the world's sounds waiting.
@@ -18735,7 +18749,8 @@ fn mission_sounds(audio: &mut sound::GameAudio, m: &mut mission::MissionLink) {
     audio.silence_ambience(m.ambience_silenced());
 }
 
-/// Hands the sound what the world did over `dt` seconds: the listener,
+/// Hands the sound what the world did over `dt` seconds (none, if the PDA
+/// had it stand in the last step): the listener,
 /// ambience, shouts, the fight, clip sounds, engines, rotors, strike
 /// aircraft and her remarks. The window and the offscreen runs
 /// (`--sound`) alike.
@@ -18747,6 +18762,7 @@ fn world_sounds(
     was_driving: &mut bool,
     dt: f32,
 ) -> Vec<scene::Cue> {
+    let dt = if game.pda_paused { 0.0 } else { dt };
     let (ear, facing) = game.listener();
     audio.update(ear, facing);
     // Every ambience region the listener is in asks for its ambience,

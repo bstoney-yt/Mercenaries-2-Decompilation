@@ -16251,6 +16251,21 @@ mod tests {
             let prompts = link.hijack_prompts().unwrap();
             let hint = crate::hijack::key_hint(&prompts[0], &keys);
             assert_eq!(hint.as_deref(), Some(key));
+            // Pressed in the PDA, it is not the hijack's.
+            game.support.pda = true;
+            input.button(action, true);
+            crate::ridehijack::tick_hijacks(
+                Some(&mut link),
+                Some(&mut hijacks),
+                &mut game,
+                &mut input,
+                0.1,
+            );
+            game.support.pda = false;
+            input.button(action, false);
+            input.clear_pressed();
+            link.tick(&mut game, 0.1);
+            assert_eq!(up(&link), Some(button), "still asked for");
             input.button(action, true);
             crate::ridehijack::tick_hijacks(
                 Some(&mut link),

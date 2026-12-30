@@ -11642,6 +11642,33 @@ mod tests {
         }
     }
 
+    /// The sky gets no time with the PDA open: a light the scripts set comes
+    /// after it.
+    #[test]
+    fn the_sky_waits_for_the_pda() {
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = crate::Scene::new(&mut backend).unwrap();
+        let mut world = m2_engine::World::by_hand(Default::default()).unwrap();
+        std::sync::Arc::get_mut(&mut world.index)
+            .unwrap()
+            .atmosphere = Some(m2_engine::atmosphere::Atmosphere::neutral());
+        scene.world = Some(world);
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let light = ScriptAtmosphere {
+            edits: Vec::new(),
+            interpolate: 0.0,
+            restore: None,
+        };
+        game.script_lights.push((0.5, light));
+        for (open, waiting) in [(true, 1), (false, 0)] {
+            game.support.pda = open;
+            for _ in 0..60 {
+                game.step(Intent::default(), 1.0 / 60.0);
+            }
+            assert_eq!(game.script_lights.len(), waiting, "open: {open}");
+        }
+    }
+
     /// The reticle at an emplaced gun is on what the gun points at, held
     /// within its turn, also with her own weapons put away; off it, on foot,
     /// only with a weapon in her hands.

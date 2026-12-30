@@ -238,7 +238,8 @@ impl RideHijack {
 /// The pad for the hijacks, a tick of `dt` seconds: first the one the
 /// mission's scripts play, if any, then the ordinary ones, which drop the
 /// face buttons' presses while none of theirs runs (before, they went
-/// first, and the Mi35's script heard of no B, A or X).
+/// first, and the Mi35's script heard of no B, A or X). With the PDA open
+/// the world stands, a hijack too ([`Game::pda_pauses`]).
 pub fn tick_hijacks(
     mission: Option<&mut MissionLink>,
     hijacks: Option<&mut Hijacks>,
@@ -246,6 +247,9 @@ pub fn tick_hijacks(
     input: &mut Input,
     dt: f32,
 ) {
+    if game.pda_pauses() {
+        return;
+    }
     if let Some(m) = mission
         && m.hijack_prompts().is_some()
     {
@@ -254,6 +258,15 @@ pub fn tick_hijacks(
     }
     if let Some(h) = hijacks {
         h.tick(game, input, dt);
+    }
+}
+
+/// Where the hijack's clips and the seats have everyone after the game's
+/// step: as they were, if the PDA had the world stand in it.
+pub fn place_hijacks(h: &mut Hijacks, game: &mut Game, dt: f32) {
+    if !game.pda_paused {
+        h.place(game, dt);
+        h.seat(game, dt);
     }
 }
 

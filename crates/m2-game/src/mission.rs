@@ -4719,6 +4719,58 @@ mod tests {
         }
     }
 
+    /// What the world does by itself stands with the PDA open: her honk
+    /// heard, a fade, a clip and a skirmish; and a line being said waits.
+    #[test]
+    fn the_worlds_own_clocks_stand_while_the_pda_is_open() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.run(
+            r#"VO.Cue(0, "A", function(state) said = state end, {}, 1, true)"#,
+            "test",
+        )
+        .unwrap();
+        let line = m
+            .take_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                Command::Say { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        m.line_length(line, 2.0);
+        m.tick(0.5);
+        {
+            let mut w = m.world().borrow_mut();
+            w.honk_heard = 1.0;
+            w.fades.insert(0xF0, (1.0, false));
+            w.raw_clips.insert(0xF1, Some(1.0));
+            // Alone and with no object, it ends at its first tick.
+            w.skirmishes.points.push(crate::skirmish::Point {
+                object: 0xF2,
+                at: [0.0; 3],
+                formation: 1,
+                faction: 0,
+                spawned: false,
+                squad: Vec::new(),
+            });
+            w.skirmishes.fighting.push(0);
+        }
+        let run = |m: &mut Mission| {
+            for _ in 0..30 {
+                m.tick(0.1);
+            }
+            let said = m.lua().globals().contains_key("said").unwrap();
+            let w = m.world().borrow();
+            let clip = w.raw_clips[&0xF1].unwrap();
+            let fade = w.fades.contains_key(&0xF0);
+            (w.honk_heard, fade, clip == 1.0, w.skirmishes.ended, said)
+        };
+        m.set_pda_paused(true);
+        assert_eq!(run(&mut m), (1.0, true, true, 0, false));
+        m.set_pda_paused(false);
+        assert_eq!(run(&mut m), (0.0, false, false, 1, true));
+    }
+
     // Solano's hijack (PmcCon004): the button that answered one prompt is
     // not a wrong button for the next, however long the world has waited
     // for streaming before.
