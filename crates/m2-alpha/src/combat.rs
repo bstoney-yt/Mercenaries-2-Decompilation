@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use m2_engine::durability::BurnDown;
 use m2_engine::tuning::DamageTable;
-use m2_engine::weapons::{AimWander, Ammo, Blast, Feel, Flight, Throwable, WeaponSpec};
+use m2_engine::weapons::{AimWander, Ammo, Blast, Feel, Flight, OwnDamage, Throwable, WeaponSpec};
 use m2_engine::{GpuModel, Physics, Skeleton, StateFx, StaticKey, VehicleId};
 use m2_math::glam::{Mat4, Quat, Vec3};
 
@@ -2196,8 +2196,8 @@ pub struct Strike {
 
 /// A round with no blast striking something ([`Combat::round_strikes`]):
 /// where it flew from, its way, how far it went, the person it hit if one,
-/// its own `Damage` and `DamageKey`, the vehicle that fired it, and
-/// whether a soldier's.
+/// what it does itself ([`OwnDamage`]) and its `DamageKey`, the vehicle that
+/// fired it, and whether a soldier's.
 #[derive(Clone, Copy, Debug)]
 struct DirectHit {
     from: Vec3,
@@ -2499,10 +2499,9 @@ enum Projectile {
         /// A homing missile fired on a lock on her vehicle: its number
         /// for the scripts ([`crate::homing::ScriptSide`]).
         round: Option<u32>,
-        /// Its round's own `Damage`, dealt to what it strikes when it
-        /// has no blast (a chain cannon's or deck cannon's round: no
-        /// `Explosive` reached from it, so the 360 makes no area damage).
-        direct: f32,
+        /// What it does itself to what it strikes, blast or none
+        /// ([`OwnDamage`]).
+        direct: OwnDamage,
         /// Its round's `GravityScale`: how much of the world's gravity
         /// bends its path ([`m2_engine::ordnance::step`]).
         gravity: f32,
@@ -6235,7 +6234,7 @@ impl Combat {
                     owner: None,
                     fired_by: None,
                     blast: ammo.burst(),
-                    direct: ammo.damage,
+                    direct: ammo.own_damage(true),
                     homing: None,
                     key: ammo.key,
                     army: false,
@@ -6591,7 +6590,7 @@ impl Combat {
             owner: None,
             fired_by,
             blast: l.ammo.burst(),
-            direct: l.ammo.damage,
+            direct: l.ammo.own_damage(false),
             homing,
             key: l.ammo.key,
             army: true,
@@ -8001,7 +8000,10 @@ impl Combat {
             owner: None,
             fired_by: None,
             blast: self.launcher.blast(),
-            direct: self.launcher.ammo.map_or(0.0, |a| a.damage),
+            direct: self
+                .launcher
+                .ammo
+                .map_or(OwnDamage::default(), |a| a.own_damage(true)),
             homing,
             key: self.launcher.ammo.and_then(|a| a.key),
             army: false,
@@ -8413,7 +8415,7 @@ impl Combat {
                     owner: Some(id),
                     fired_by: None,
                     blast: ammo.burst(),
-                    direct: ammo.damage,
+                    direct: ammo.own_damage(hers),
                     homing,
                     key: ammo.key,
                     army: self.crew_firing,
@@ -9167,9 +9169,10 @@ impl Combat {
             // other cannon shells; 1 on the Blast Cannon's).
             let shell = gun.and_then(|g| self.shells.get(&g.weapon));
             let model = shell.and_then(|a| a.model);
-            let (blast, key, direct, gravity) = shell.map_or((None, None, 0.0, 0.0), |a| {
-                (a.burst(), a.key, a.damage, a.gravity)
-            });
+            let (blast, key, direct, gravity) = shell
+                .map_or((None, None, OwnDamage::default(), 0.0), |a| {
+                    (a.burst(), a.key, a.own_damage(true), a.gravity)
+                });
             // A main gun that is a TOW (the M2A3's) flies on its wire.
             let homing = tow_of(v, self.seat)
                 .and_then(|(_, h)| h)
@@ -9943,7 +9946,7 @@ impl Combat {
             owner: None,
             fired_by: None,
             blast: ammo.burst(),
-            direct: ammo.damage,
+            direct: ammo.own_damage(false),
             homing: None,
             key: ammo.key,
             army: false,
@@ -11098,25 +11101,26 @@ impl Combat {
                     if *army {
                         armies.push(burst);
                     }
-                    if blast.is_some() && *direct > 0.0 {
+                    let damage = direct.at(*flown + d);
+                    if blast.is_some() && damage > 0.0 {
                         rocket_hits.push(DirectHit {
                             from: *at,
                             dir: step.normalize_or_zero(),
                             d,
                             who,
-                            damage: *direct,
+                            damage,
                             key: *key,
                             owner: *owner,
                             army: *army,
                         });
                     }
-                    if blast.is_none() && *direct > 0.0 {
+                    if blast.is_none() && damage > 0.0 {
                         strikes.push(DirectHit {
                             from: *at,
                             dir: step.normalize_or_zero(),
                             d,
                             who,
-                            damage: *direct,
+                            damage,
                             key: *key,
                             owner: *owner,
                             army: *army,
@@ -16105,6 +16109,208 @@ pub(crate) mod tests {
             loose: Vec::new(),
             debris_thrown: false,
             gone: false,
+        }
+    }
+
+    /// A round's record as the 360's `ProjectilePhysics` gives it:
+    /// `Damage`, `DamageDropoff`, its start, its stop, `DamageMinimum` and
+    /// `HeroMultiplier`. It bursts, for no damage.
+    fn shell_of([damage, dropoff, start, stop, least, hero]: [f32; 6]) -> Ammo {
+        let mut ammo = gun(1, 1, true).ammo;
+        ammo.damage = damage;
+        ammo.dropoff = dropoff;
+        ammo.falloff = (start, stop);
+        ammo.damage_min = least;
+        ammo.hero = hero;
+        ammo.key = Some(m2_assets::name_hash("RocketLarge"));
+        ammo.blast = ammo.blast.map(|b| Blast { damage: 0.0, ..b });
+        ammo
+    }
+
+    /// `Tank Shell (Default)` (0x80005696), 0x80009b30 and the RPG's
+    /// rocket (0x80004373), from the 360's data.
+    const TANK_SHELL: [f32; 6] = [100.0, 1.0, 25.0, 300.0, 50.0, 1.5];
+    const SHELL_9B30: [f32; 6] = [85.0, 1.0, 25.0, 300.0, 50.0, 2.0];
+    const RPG_ROCKET: [f32; 6] = [100.0, 0.0, 0.0, 300.0, 10.0, 1.5];
+
+    /// Who fires a round, each through the game's own way to fire it.
+    #[derive(Clone, Copy, Debug)]
+    enum Firer {
+        HerCannon,
+        HerMount,
+        HerLauncher,
+        CrewsMount,
+        Soldier,
+        /// A round fired by no one ([`Combat::fire_round`]).
+        NoOne,
+        /// Her rifle: a bullet, no shell or rocket.
+        HerRifle,
+    }
+
+    /// What a wall `off` metres on takes itself of `ammo` fired by `by`,
+    /// before the damage table's cell.
+    fn a_wall_takes(by: Firer, ammo: Ammo, off: f32) -> f32 {
+        use m2_engine::tuning::{GunTuning, VehicleTuning};
+        let mut physics = ground();
+        let wall = m2_engine::physics::CollisionShape::cuboid(Vec3::new(5.0, 5.0, 0.5));
+        let key = StaticKey::Entity(9);
+        physics.add_static(key, &wall, Vec3::new(0.0, 50.0, off + 0.5), Quat::IDENTITY);
+        let mut tank = crate::scene::tests::parked(None, None);
+        tank.spec = crate::npc::tests::tank(VehicleTuning {
+            gun: Some(GunTuning {
+                weapon: 5,
+                rate_of_fire: 45.0,
+                rounds: 9,
+                velocity: 72.0,
+                max_velocity: 72.0,
+                gravity_scale: 0.0,
+                flash: None,
+                sound_bank: None,
+            }),
+            ..VehicleTuning::default()
+        });
+        let mut heli = gunship(0.0);
+        heli.spec.armed[1].weapon.ammo = ammo;
+        let mut vehicles = vec![tank, heli];
+        for (v, x) in vehicles.iter_mut().zip([60.0, 90.0]) {
+            v.id = Some(physics.add_vehicle(&v.spec, Vec3::new(x, 0.1, 0.0), 0.0));
+        }
+        physics.step(1.0 / 60.0);
+        let mut player = Player::new(-60.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        let post = Brain::Post { facing: 0.0 };
+        let at = Vec3::new(-90.0, 0.0, 0.0);
+        people
+            .npcs
+            .push(Npc::new(0, &rig(), at, 0.0, post, Some(1)));
+        people.npcs[0].launcher = Some(m2_engine::weapons::NpcLauncher {
+            ammo,
+            ..crate::npc::tests::soldier_launcher()
+        });
+        let mut combat = Combat {
+            launcher: Rifle {
+                ammo: Some(ammo),
+                ..Rifle::launcher(Weapon::Rpg)
+            },
+            launcher_rounds: Some(Rounds { clip: 1, stored: 0 }),
+            ..Combat::default()
+        };
+        combat.shells.insert(5, ammo);
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &Arsenal::default(),
+            explosives: &mut [],
+        };
+        let f = &mut field;
+        let ahead = Some(Vec3::new(90.0, 2.0, 100.0));
+        match by {
+            Firer::HerCannon => combat.vehicle_fire(f, 0, false),
+            Firer::HerMount => drop(combat.fire_mount(f, 1, 0, 1, None)),
+            Firer::HerLauncher => combat.launch(f),
+            Firer::CrewsMount => drop(combat.fire_mount(f, 1, 0, 1, ahead)),
+            Firer::Soldier => combat.npc_launch(f, 0, ahead, None),
+            Firer::NoOne => combat.fire_round(Vec3::ZERO, Vec3::Z, &ammo),
+            Firer::HerRifle => combat.projectiles.push(Projectile::Bullet {
+                at: Vec3::ZERO,
+                velocity: Vec3::Z,
+                flown: 0.0,
+                shot: Shot {
+                    ammo: Some(ammo),
+                    damage: 0.0,
+                    firing: 0,
+                    round: Round::Bullet,
+                },
+            }),
+        }
+        // The round as it was launched, but flying at the wall.
+        assert_eq!(combat.projectiles.len(), 1, "{by:?}");
+        let (Projectile::Rocket { at, velocity, .. } | Projectile::Bullet { at, velocity, .. }) =
+            &mut combat.projectiles[0]
+        else {
+            panic!("{by:?} fires no rocket, shell or bullet");
+        };
+        (*at, *velocity) = (Vec3::Y * 50.0, Vec3::Z * 144.0);
+        for _ in 0..120 {
+            combat.fly(f, 1.0 / 60.0);
+        }
+        let hit = combat.struck.iter().find(|s| s.key == Some(key));
+        hit.expect("the wall is struck").round
+    }
+
+    // 0x82296940: a shell's own damage falls by its `DamageDropoff` a metre
+    // past `DamageDropoffStart`, never under `DamageMinimum`, whoever fires
+    // it, and with a blast or without.
+    #[test]
+    fn a_shells_own_damage_falls_with_the_metres_it_flew() {
+        let shell = shell_of(TANK_SHELL);
+        let inert = Ammo {
+            blast: None,
+            ..shell
+        };
+        for (off, damage) in [(10.0, 100.0), (45.0, 80.0), (90.0, 50.0)] {
+            for (by, ammo) in [
+                (Firer::NoOne, shell),
+                (Firer::NoOne, inert),
+                (Firer::CrewsMount, shell),
+                (Firer::Soldier, shell),
+            ] {
+                let took = a_wall_takes(by, ammo, off);
+                assert!((took - damage).abs() < 0.1, "{by:?} at {off} m: {took}");
+            }
+        }
+    }
+
+    // 0x82296940: her shells and rockets do their `HeroMultiplier` times
+    // that, from every gun she holds; no one else's do.
+    #[test]
+    fn her_shells_and_rockets_do_their_hero_multiple() {
+        let shell = shell_of(TANK_SHELL);
+        for by in [Firer::HerCannon, Firer::HerMount, Firer::HerLauncher] {
+            let took = a_wall_takes(by, shell, 10.0);
+            assert!((took - 150.0).abs() < 0.1, "{by:?}: {took}");
+        }
+        for by in [Firer::CrewsMount, Firer::Soldier, Firer::NoOne] {
+            let took = a_wall_takes(by, shell, 10.0);
+            assert!((took - 100.0).abs() < 0.1, "{by:?}: {took}");
+        }
+        // The multiple is of what is left after the drop.
+        let took = a_wall_takes(Firer::HerCannon, shell, 90.0);
+        assert!((took - 75.0).abs() < 0.1, "{took}");
+        // The shell of 85 does 100 from 60 m on and 170 from close.
+        let other = shell_of(SHELL_9B30);
+        let took = [10.0, 90.0].map(|off| a_wall_takes(Firer::HerCannon, other, off));
+        assert!((took[0] - 170.0).abs() < 0.1 && (took[1] - 100.0).abs() < 0.1);
+        // The RPG's rocket has the multiple and no drop.
+        for off in [10.0, 90.0] {
+            let took = a_wall_takes(Firer::HerLauncher, shell_of(RPG_ROCKET), off);
+            assert!((took - 150.0).abs() < 0.1, "{off} m: {took}");
+        }
+    }
+
+    // What neither rule covers does what it did before them: a rocket whose
+    // record has no drop, fired by a soldier or with a `HeroMultiplier` of
+    // 1, and her carbine's bullet (0x8000af92) on a wall, which is no shell
+    // or rocket.
+    #[test]
+    fn rounds_neither_rule_covers_do_the_damage_they_did() {
+        let rocket = shell_of(RPG_ROCKET);
+        let plain = Ammo {
+            hero: 1.0,
+            ..rocket
+        };
+        for off in [10.0, 90.0] {
+            assert_eq!(a_wall_takes(Firer::Soldier, rocket, off), 100.0);
+            for by in [Firer::HerLauncher, Firer::HerCannon, Firer::HerMount] {
+                assert_eq!(a_wall_takes(by, plain, off), 100.0, "{by:?}");
+            }
+        }
+        let bullet = shell_of([6.0, 0.1, 15.0, 50.0, 3.0, 3.0]);
+        for (off, damage) in [(10.0, 6.0), (30.0, 4.5), (90.0, 3.0)] {
+            let took = a_wall_takes(Firer::HerRifle, bullet, off);
+            assert!((took - damage).abs() < 0.01, "{off} m: {took}");
         }
     }
 

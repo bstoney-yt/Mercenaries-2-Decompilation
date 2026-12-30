@@ -107,9 +107,10 @@ the fault was within reach in play. It was reproduced by test, not in play.
 
 ## Still different
 
-- **Direct hits of her tank's shells** are dealt without the range dropoff
-  and `HeroMultiplier` above, to buildings, vehicles and people alike. Not
-  changed here: it would change every tank fight.
+- Direct hits of her tank's shells took neither the range dropoff nor
+  `HeroMultiplier` above when this was written. They do since 2026-12-29:
+  [shell-damage-distance.md](shell-damage-distance.md). The play check below
+  counts and logs hits without them.
 - The island's own placed buildings (no state layer) are still worn whole.
   So are state layer objects not labelled `Building`.
 - A state layer's `Building` that explodes (its template leaves a blast on
