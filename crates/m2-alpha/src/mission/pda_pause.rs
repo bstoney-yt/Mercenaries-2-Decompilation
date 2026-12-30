@@ -246,47 +246,94 @@ fn the_world_runs_until_the_huds_pda_is_open() {
 /// A fanfare suppresses the PDA as it starts and lets it go as its widget
 /// is taken down (`CommenceFanfare`, `_DeleteFanfareWidget`). The mission's
 /// copy is never taken down, so the HUD's alone counts: once the fanfare
-/// is over the PDA stops the world again. The scripts' own suppression
+/// is over the PDA stops the world again. So too when the fanfare had to
+/// wait in the queue, behind another or for `MrxState`'s fade, and starts
+/// after `Hud.Fanfare:Commence` has returned. The scripts' own suppression
 /// (`MrxState`'s) still keeps the PDA from stopping it.
 #[test]
 fn the_pda_stops_the_world_after_a_fanfare() {
-    let mut play = Play::new();
-    let lua = |play: &Play, code: &str| {
-        let State::Running(m) = &play.link.state else {
-            unreachable!()
+    for (case, before, after) in [
+        ("alone", "", ""),
+        (
+            "behind another",
+            "queue:Append(function() end)",
+            "queue:Advance()",
+        ),
+        (
+            "in a fade",
+            // Its `Create` ran and could not let the queue go on.
+            "queue.paused = true queue:Append(function() queue:Advance() end)",
+            "queue.paused = false queue:Advance()",
+        ),
+        ("taken down", "", "MrxGuiHudMessage._DeleteFanfareWidget()"),
+    ] {
+        let mut play = Play::new();
+        let lua = |play: &Play, code: &str| {
+            let State::Running(m) = &play.link.state else {
+                unreachable!()
+            };
+            m.lua().load(code).exec().unwrap();
         };
-        m.lua().load(code).exec().unwrap();
-    };
-    lua(
-        &play,
-        r#"
-        widget = { CustomData = { nSuppressedCount = 0 } }
-        MrxGui = { GetWidgetByNameAndOwner = function(name)
-            return name == "PDA" and widget or nil
-        end }
-        Pda = { SetSuppressed = function(self, t)
-            local d = widget.CustomData
-            d.nSuppressedCount = d.nSuppressedCount + (t.bSuppress and 1 or -1)
-        end }
-        Hud = { Fanfare = { Commence = function()
-            started = true
-            Pda:SetSuppressed({ bSuppress = true })
-        end } }
-        "#,
-    );
-    lua(&play, super::HUD_CALLS);
-    lua(
-        &play,
-        "Hud.Fanfare:Commence({ fCallback = function() end }) if not started then error(1) end",
-    );
-    play.press(KeyCode::F1);
-    assert!(play.game.support.pda);
-    let reported = play.reporter();
-    play.run(1.0);
-    assert_eq!(play.reporter(), reported, "the world stands");
-    lua(&play, "Pda:SetSuppressed({ bSuppress = true })");
-    play.run(0.1);
-    let reported = play.reporter();
-    play.run(1.0);
-    assert!(play.reporter() > reported + 0.9, "suppressed");
+        // The fanfares' module has an environment of its own, as the
+        // scripts' modules do.
+        lua(
+            &play,
+            r#"
+            widget = { CustomData = { nSuppressedCount = 0 } }
+            MrxGui = { GetWidgetByNameAndOwner = function(name)
+                return name == "PDA" and widget or nil
+            end }
+            Pda = { SetSuppressed = function(self, t)
+                local d = widget.CustomData
+                d.nSuppressedCount = d.nSuppressedCount + (t.bSuppress and 1 or -1)
+            end }
+            started = 0
+            MrxGuiHudMessage = setmetatable({}, { __index = _G })
+            setfenv(function()
+                function CommenceFanfare()
+                    _G.started = _G.started + 1
+                    Pda:SetSuppressed({ bSuppress = true })
+                end
+                function _DeleteFanfareWidget()
+                    Pda:SetSuppressed({ bSuppress = false })
+                end
+            end, MrxGuiHudMessage)()
+            queue = { idle = true }
+            function queue:Append(item)
+                if self.idle then
+                    self.idle = false
+                    item()
+                else
+                    table.insert(self, item)
+                end
+            end
+            function queue:Advance()
+                if not self.paused and self[1] then table.remove(self, 1)() end
+            end
+            Hud = { Fanfare = { Commence = function()
+                queue:Append(function() MrxGuiHudMessage.CommenceFanfare() end)
+            end } }
+            "#,
+        );
+        lua(&play, super::HUD_CALLS);
+        lua(&play, before);
+        lua(
+            &play,
+            "Hud.Fanfare:Commence({ fCallback = function() end }) at_once = started",
+        );
+        lua(&play, after);
+        assert_eq!(play.count("started"), 1, "{case}");
+        let waited = case == "behind another" || case == "in a fade";
+        assert_eq!(play.count("at_once"), i32::from(!waited), "{case}");
+        play.press(KeyCode::F1);
+        assert!(play.game.support.pda);
+        let reported = play.reporter();
+        play.run(1.0);
+        assert_eq!(play.reporter(), reported, "{case}: the world stands");
+        lua(&play, "Pda:SetSuppressed({ bSuppress = true })");
+        play.run(0.1);
+        let reported = play.reporter();
+        play.run(1.0);
+        assert!(play.reporter() > reported + 0.9, "{case}: suppressed");
+    }
 }

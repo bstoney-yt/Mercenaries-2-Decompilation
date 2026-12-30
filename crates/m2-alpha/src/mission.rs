@@ -572,12 +572,17 @@ end
 /// the HUD's count at 1 and the HUD asleep once the contract's fanfare
 /// closed (VzaCon001's end, as she comes out at the PMC's hut).
 ///
-/// `Pda:SetSuppressed` does nothing inside such a call for the same reason:
-/// `CommenceFanfare` suppresses the PDA and `_DeleteFanfareWidget` lets it
-/// go (`vz_da6af53d`, lines 648 to 650 and 1007 to 1008; recovered data).
-/// The HUD's copy does both to the HUD's PDA. Here only the first ran, and
-/// after one fanfare [`pda_refused`] held for good: the PDA never paused
-/// the game again. `MrxState` and `MrxBriefing` make theirs outside.
+/// `Pda:SetSuppressed` does nothing here when a fanfare calls it, for the
+/// same reason: `CommenceFanfare` suppresses the PDA and
+/// `_DeleteFanfareWidget` lets it go (`MrxGuiHudMessage`, `vz_da6af53d`,
+/// lines 648 to 650 and 1007 to 1008; recovered data). The HUD's copy does
+/// both to the HUD's PDA. Here only the first ran, and after one fanfare
+/// [`pda_refused`] held for good: the PDA never paused the game again.
+/// Told by the caller's module, not by `__m2_in_hud_call`: `Commence` only
+/// queues the fanfare, which starts after the call has returned when another
+/// is up or `MrxState` has the queue paused (`_tFanfareQueue`,
+/// `vz_7f4bf50e`, lines 1312 to 1374 and 1561 to 1567; recovered data).
+/// `MrxState`'s and `MrxBriefing`'s own calls count as they would.
 const HUD_CALLS: &str = r#"
 __m2_hud_calls = {}
 __m2_hud_call_count = 0
@@ -709,7 +714,13 @@ end
 if type(Pda) == "table" and type(Pda.SetSuppressed) == "function" then
     local suppress = Pda.SetSuppressed
     Pda.SetSuppressed = function(...)
-        if __m2_in_hud_call then return end
+        -- The caller's environment is its module: 3 is past `pcall` and
+        -- this function.
+        local ok, caller = pcall(getfenv, 3)
+        if ok and type(caller) == "table"
+            and type(rawget(caller, "CommenceFanfare")) == "function" then
+            return
+        end
         return suppress(...)
     end
 end
