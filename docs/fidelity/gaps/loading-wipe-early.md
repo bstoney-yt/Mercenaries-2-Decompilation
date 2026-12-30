@@ -39,7 +39,7 @@ and one loading of about 17 s.
    `Loading` and `WaitForStreaming`, not the quiet-tick count. `Loading` is the
    nearest original rule for the count of 10 here, and the port differs from
    it. It wants the 10 in a row, starts over on a move, does not look at the
-   scripts' imports or the table at 0x836580DC (what that holds is unknown),
+   scripts' imports or the table at 0x836580DC (the pending wakes),
    and gives up at a limit. The new game's cover, which was so before, also
    waits for her to stand and be placed, and has no `WaitForPlayer`.
 4. **Likely cause of the report: not shown to be this.** The issue's own

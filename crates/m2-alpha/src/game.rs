@@ -1365,7 +1365,10 @@ impl Game {
     }
 
     /// Whether anything of the place she is in still loads: the props
-    /// near her, or the world's pieces. For the scripts' streaming wait.
+    /// near her, the world's pieces, or any vehicle's or person's model.
+    /// For the scripts' streaming wait: from the 360 code (0x8220F0D0) it
+    /// lasts while the resource manager has anything waiting or under way,
+    /// of whatever kind.
     pub fn place_loading(&self) -> bool {
         let counts = self.scene.props.counts();
         counts.loading + counts.waiting_near > 0
@@ -1374,6 +1377,12 @@ impl Game {
                 .world
                 .as_ref()
                 .is_some_and(|w| w.stats().pending > 0)
+            || self.models_loading()
+    }
+
+    /// Whether any vehicle's or person's model is on its way.
+    pub fn models_loading(&self) -> bool {
+        self.scene.vehicles_loading() || self.scene.models_coming() > 0
     }
 
     /// The scripts' loading screen, `dt` seconds on: theirs to take down,
@@ -1436,6 +1445,7 @@ impl Game {
     /// One fixed tick with `intent` for the player (ignored while flying).
     pub fn step(&mut self, intent: Intent, dt: f32) {
         self.forget_reused();
+        self.scene.count_tick();
         self.save_icon = (self.save_icon - dt).max(0.0);
         if let Some(p) = self.scene.player.as_mut() {
             p.keep_lens(self.lens.0, self.lens.1);
@@ -1522,6 +1532,9 @@ impl Game {
                     self.scene.people.layer_anchor_resets = world.index.anchor_resets.clone();
                 }
                 self.scene.people.set_chatter(&world.index.template_db);
+                if self.combat.rider_aims.is_empty() {
+                    self.combat.rider_aims = world.index.template_db.fighter_aims();
+                }
                 self.scene.people.her_word =
                     Some(m2_assets::name_hash(self.scene.hero.base_template()));
                 if self.scene.people.spawner_slots.len() != world.index.spawner_slots.len() {
@@ -3909,7 +3922,7 @@ impl Game {
         /// above anything on the island).
         const GROUND_QUERY_TOP: f32 = 2000.0;
         if let Some(world) = self.scene.world.as_ref() {
-            state_effects(world, &mut self.combat);
+            state_effects(world, &self.scene.explosives, &mut self.combat);
         }
         let asked = std::mem::take(&mut self.combat.game_fx);
         // The fires among what they set off ([`m2_engine::fire`]).
@@ -4270,7 +4283,8 @@ impl Game {
                         &scene.props,
                         &self.destruction,
                     );
-                    blast_loose(world, &mut scene.props, &pushes, true);
+                    let thrown = blast_loose(world, &mut scene.props, &pushes, true);
+                    self.combat.threw(thrown, false);
                     if let Some(install) = &scene.install {
                         for blast in blasts {
                             self.destruction
@@ -4307,7 +4321,9 @@ impl Game {
         scene.strikes.step(&world.physics, dt);
         lap.mark("strike: flight");
         let fresh: Vec<_> = scene.strikes.burst[before..].to_vec();
-        for (_, template, at) in fresh {
+        let ride = player.driving.and_then(|i| scene.vehicles.get(i)?.guid);
+        for (guid, template, at) in fresh {
+            let hers = scene.strikes.hers(guid, ride);
             let ordnance = &world.index.template_db.ordnance;
             let (ids, infos): (Vec<u32>, Vec<_>) = template
                 .map(|t| ordnance.blasts_of(t))
@@ -4342,6 +4358,7 @@ impl Game {
                 arsenal: &scene.arsenal,
                 explosives: &mut scene.explosives,
             };
+            let was = (!hers).then(|| self.combat.by_another(&field));
             // The first is the blast itself; the rest (its frag) reach
             // further with the same push.
             if let Some(&(radius, damage, least)) = blasts.first() {
@@ -4371,25 +4388,30 @@ impl Game {
                     (id, kind, Some(detail)),
                 );
             }
+            self.combat.hers_again(&mut field, was);
             lap.mark("strike: harm");
             scene
                 .people
                 .watch
                 .things(Some(world), &world.physics, &scene.props, &self.destruction);
             if let (Some(reach), Some(push)) = (blasts.iter().map(|b| b.0).reduce(f32::max), push) {
-                blast_loose(world, &mut scene.props, &[push], reach >= combat::BOMB.0);
+                let big = reach >= combat::BOMB.0;
+                let thrown = blast_loose(world, &mut scene.props, &[push], big);
+                self.combat.threw(thrown, !hers);
             }
             lap.mark("strike: thrown loose");
             // They wear down what they reach here: the fight's own look at
             // what went off ([`hit_world`]) is already over this step, and
             // the next starts without them.
             let (wears, later) = strike_blasts(&world.index.template_db, &ids, at);
+            self.destruction.others_strike = !hers;
             for blast in wears {
                 self.destruction
                     .blast(world, &mut scene.props, scene.install.as_ref(), blast);
             }
+            self.destruction.others_strike = false;
             for (after, blast) in later {
-                self.combat.set_off_after(at, after, blast);
+                self.combat.set_off_after(at, after, Some(blast), hers);
             }
             world.destroyed.extend(
                 scene
@@ -5995,6 +6017,16 @@ const DROP: f32 = 0.3;
 /// Invented: the survey's vehicles stand within 0.2 m of what is under
 /// them, bar those on what loads later.
 pub const AUTHORED_FLOOR: f32 = 1.5;
+/// One with nothing that near under it is put there all the same
+/// ([`Put::Raised`]) once she has been within this many metres of it
+/// (flat), with nothing near her still loading, for this many seconds: no
+/// deck is coming. Both invented, as the wait itself is.
+pub(crate) const RAISED_NEAR: f32 = 100.0;
+pub(crate) const RAISED_AFTER: f64 = 1.0;
+/// But only over ground no further than this under its origin, metres
+/// (invented: a little over the 5 m of the one contract target known to
+/// need it; one higher up more likely lacks what it stands on).
+const RAISED_OVER: f32 = 6.0;
 /// Room left between parked vehicles, metres.
 const PARK_GAP: f32 = 1.5;
 
@@ -6243,27 +6275,25 @@ fn hit_world(
         }
         combat.last_push = blasts.first().map(|b| b.push);
         pushes.extend(combat.last_push);
+        destruction.others_strike = combat.others_went_off.contains(&at);
         for blast in blasts {
             destruction.blast(world, props, install, blast);
         }
+        destruction.others_strike = false;
     }
-    blast_loose(world, props, &pushes, false);
+    for push in &pushes {
+        let thrown = blast_loose(world, props, &[*push], false);
+        let others = combat.others_went_off.contains(&push.at);
+        combat.threw(thrown, others);
+    }
     blast_pickups(world, flights, &pushes);
     // What was worn down and blows up goes off at once, with the blast
     // its template leaves, and shows what its model's `CollapseState`
     // starts.
-    for (at, template, shows) in destruction.set_off.drain(..) {
-        combat.set_off(at, combat::left_blast(&world.index.template_db, template));
-        for (effect, at) in shows {
-            combat.game_fx.push(combat::GameFx {
-                template: combat::FxTemplate::Hash(effect),
-                at,
-                hold: None,
-                turn: None,
-                owner: None,
-                surface: None,
-            });
-        }
+    for (at, template, shows, hers) in destruction.set_off.drain(..) {
+        let blast = combat::left_blast(&world.index.template_db, template);
+        combat.set_off_after(at, 0.0, blast, hers);
+        combat.state_shows_of(None, shows, !hers);
     }
     let mut broken = flights.strike(&mut world.physics, &combat.struck, &combat.went_off);
     // The state layers' crates too ([`crate::placed`]).
@@ -6583,15 +6613,20 @@ const CARGO_WAKE_LOG: u32 = 90;
 /// "HP_Truckbed")`).
 pub(crate) const BED_NODE: &str = "HP_Truckbed";
 
-/// Vehicle model `model`'s own collision, its `PHY2` shapes (model space):
+/// What goods on vehicle model `model` lie on: its solid pieces, or, without
+/// those, all its `PHY2` shapes as a hollow mesh (model space):
 /// a pickup's bed floor and sides, for the goods on it to lie on.
 fn bed_shape(
     source: &mut m2_engine::AssetSource<std::io::BufReader<std::fs::File>>,
     model: u32,
 ) -> Option<std::sync::Arc<m2_engine::CollisionShape>> {
     let data = source.model(model).ok()?;
-    let cpu = m2_engine::CpuModel::from_data(&data, 0).ok()?;
-    cpu.collision.map(std::sync::Arc::new)
+    let solid = (data.parse().ok()).and_then(|m| m2_engine::vehicle::load_bed(&m, &data.base));
+    let bed = match solid {
+        Some(bed) => bed,
+        None => m2_engine::CpuModel::from_data(&data, 0).ok()?.collision?,
+    };
+    Some(std::sync::Arc::new(bed))
 }
 
 /// The props within this of a scripts' vehicle's load bed are logged
@@ -7129,7 +7164,9 @@ fn person_bumps(
         match who {
             Some(Bumper::Her) => combat.bumped_her(b.event, b.body_speed, prop_kind, b.at),
             Some(Bumper::Person(j)) => {
-                combat.bumped_person(people, j, (b.event, b.body_speed), prop_kind, b.at);
+                let others = combat.thrown_by_others(key);
+                let event = (b.event, b.body_speed);
+                combat.bumped_person(people, j, event, prop_kind, b.at, others);
             }
             None => {}
         }
@@ -7838,7 +7875,13 @@ fn blast_pickups(world: &mut World, flights: &mut crate::flights::Flights, pushe
 /// box and its template's `ExplosionFudge` ([`BlastPush::throw`], the 360
 /// code's push on what moves, 0x8215CBC8). An ordinary blast knocks loose
 /// only what [`blown_loose`] says; a `strike` (an air strike's) all of it.
-fn blast_loose(world: &mut World, props: &mut Props, pushes: &[BlastPush], strike: bool) {
+fn blast_loose(
+    world: &mut World,
+    props: &mut Props,
+    pushes: &[BlastPush],
+    strike: bool,
+) -> Vec<StaticKey> {
+    let mut thrown = Vec::new();
     let fudge = |db: &Templates, t: u32| db.explosion_fudges.get(&t).copied().unwrap_or(1.0);
     for push in pushes {
         props.blast(*push);
@@ -7869,6 +7912,7 @@ fn blast_loose(world: &mut World, props: &mut Props, pushes: &[BlastPush], strik
             let (velocity, spin) = push.throw(lo, hi, fudge(db, template));
             if props.knock(&mut world.physics, e, velocity, spin, strike) {
                 props.blast_thrown(&mut world.physics, e);
+                thrown.push(StaticKey::Entity(e));
             }
         }
         // The island's placed objects that are bodies of their own:
@@ -7901,6 +7945,7 @@ fn blast_loose(world: &mut World, props: &mut Props, pushes: &[BlastPush], strik
                 world.physics.push_debris(d, velocity);
             }
             props.island_thrown(&mut world.physics, i, first, half.length());
+            thrown.push(StaticKey::Object(i));
         }
         for i in props.take_disposed_island() {
             world.dispose(i);
@@ -7919,8 +7964,10 @@ fn blast_loose(world: &mut World, props: &mut Props, pushes: &[BlastPush], strik
                 world.physics.push_debris(d, velocity);
             }
             props.blast_thrown(&mut world.physics, e);
+            thrown.push(StaticKey::Entity(e));
         }
     }
+    thrown
 }
 
 /// What the island's explosives' models start on entering the states the
@@ -7929,33 +7976,41 @@ fn blast_loose(world: &mut World, props: &mut Props, pushes: &[BlastPush], strik
 /// object for a locator the model doesn't carry (inferred), each running
 /// as long as its template says (the fuel tanks' fire jets 10 s, their
 /// wreck's smoke 100 s). Asked of the particles as the fight's own are.
-fn state_effects(world: &World, combat: &mut Combat) {
+fn state_effects(world: &World, explosives: &[combat::Explosive], combat: &mut Combat) {
     for (i, state) in std::mem::take(&mut combat.explosive_states) {
         let (Some(o), Some(model)) = (world.index.objects.get(i), world.object_model(i)) else {
             continue;
         };
         let placed = Mat4::from_rotation_translation(o.rotation, o.position);
-        for fx in model.state_fx.iter().filter(|fx| fx.state == state) {
-            // From the 360 code: 0x8222FA68 starts nothing on a hardpoint
-            // the model doesn't have (0x8241E720 finds no node, and a prop
-            // has no skeleton to look in).
-            let Some(at) = fx.at else {
-                eprintln!(
-                    "state effect: {:08x} of object {i} names no node of its model: not started",
-                    fx.effect
-                );
-                continue;
-            };
-            combat.game_fx.push(combat::GameFx {
-                template: combat::FxTemplate::Hash(fx.effect),
-                at: placed.transform_point3(at),
-                hold: None,
-                turn: None,
-                owner: None,
-                surface: None,
-            });
-        }
+        start_state(&model.state_fx, state, (i, placed), explosives, combat);
     }
+}
+
+/// Starts those of `effects` that are `state`'s, of object `i` standing at
+/// `placed` ([`state_effects`]): not hers if another's strike hurt it last.
+fn start_state(
+    effects: &[m2_engine::StateFx],
+    state: u32,
+    (i, placed): (usize, Mat4),
+    explosives: &[combat::Explosive],
+    combat: &mut Combat,
+) {
+    let mut shows = Vec::new();
+    for fx in effects.iter().filter(|fx| fx.state == state) {
+        // From the 360 code: 0x8222FA68 starts nothing on a hardpoint
+        // the model doesn't have (0x8241E720 finds no node, and a prop
+        // has no skeleton to look in).
+        let Some(at) = fx.at else {
+            eprintln!(
+                "state effect: {:08x} of object {i} names no node of its model: not started",
+                fx.effect
+            );
+            continue;
+        };
+        shows.push((fx.effect, placed.transform_point3(at)));
+    }
+    let others = explosives.iter().any(|e| e.object == i && e.by_another);
+    combat.state_shows_of(None, shows, others);
 }
 
 /// Keeps each crewed vehicle's exhaust effects going at their nodes
@@ -8340,6 +8395,9 @@ impl Game {
 pub(crate) enum Put {
     /// As its layer authored it: this whole turn, no fit, no drop.
     Authored(Quat),
+    /// The same, all round it having loaded: over whatever ground is under
+    /// it within [`RAISED_OVER`] (AllCon003's third anti-air tank, 5 m up).
+    Raised(Quat),
     /// A helicopter its pilot flies at once: as authored, but with nothing
     /// needed under it (it may be in the air).
     Flown(Quat),
@@ -8424,7 +8482,9 @@ pub(crate) struct Watched {
 /// the terrain). It is stepped from add (Xenia parkedcar1). It
 /// waits until there is something under it within
 /// [`AUTHORED_FLOOR`] (its deck or bridge loaded, not only the terrain far
-/// below): invented, the 360 makes it with its layer.
+/// below): invented, the 360 makes it with its layer. Once what is round
+/// it has loaded ([`Put::Raised`]) dry ground within [`RAISED_OVER`] will
+/// do, and it falls to it.
 ///
 /// One the scripts made or moved (`Pg.Spawn`, [`Put::Given`]) is put
 /// **where they said**, upright facing `yaw`, with no fit to the ground
@@ -8447,7 +8507,7 @@ pub(crate) fn place(
     put: Put,
 ) -> bool {
     let authored = match put {
-        Put::Authored(q) => Some(q),
+        Put::Authored(q) | Put::Raised(q) => Some(q),
         _ => None,
     };
     if let Put::Flown(turn) = put
@@ -8483,7 +8543,13 @@ pub(crate) fn place(
         let floor = physics
             .cast_ray(at + Vec3::Y * 2.0, Vec3::NEG_Y, 2.0 + AUTHORED_FLOOR)
             .is_some();
-        if !floor {
+        // Not into water: what it stands on there is missing.
+        let raised = matches!(put, Put::Raised(_))
+            && physics
+                .cast_ray(at + Vec3::Y * 2.0, Vec3::NEG_Y, 2.0 + RAISED_OVER)
+                .map(|(d, _)| at.y + 2.0 - d)
+                .is_some_and(|h| physics.water_at(at.x, at.z).is_none_or(|w| h > w));
+        if !floor && !raised {
             return false;
         }
         // Stepped from the first step after it is added, then asleep by the
@@ -10081,6 +10147,352 @@ pub fn scope_next(
 
 #[cfg(test)]
 mod tests {
+    /// AllCon002's shelling, whose owner is China: the soldier a shell
+    /// hurts, the one hurt by what it sets off, the vehicle and the prop it
+    /// wears down are none of hers and nobody is provoked. A shell of hers,
+    /// or with no owner named, is.
+    #[test]
+    fn a_strike_its_script_gives_another_is_not_held_against_her() {
+        use crate::combat::{Explosive, Field, Trigger, tests::test_blast};
+        use crate::npc::{Brain, Npc, tests::rig};
+        use m2_engine::{ordnance, physics::StaticKey};
+        use m2_game::airstrike::{Fuse, Launch};
+        use m2_math::glam::{Quat, Vec3};
+        const SHELL: u32 = 0x8000_0001;
+        const BLAST: u32 = 0x8000_0002;
+        const FIRE: u32 = 0x8000_0003;
+        const CRATE: u32 = 0x8000_0004;
+        const CHINA: u32 = 0x40;
+        let ahead = Brain::Post { facing: 0.0 };
+        for (owner, hers) in [
+            (Some(CHINA), false),
+            (Some(m2_game::mission::PLAYER), true),
+            (None, true),
+        ] {
+            let mut index = m2_engine::world::WorldIndex::default();
+            let db = &mut index.template_db;
+            db.names.insert(SHELL, "Test Shell".into());
+            let projectile = ordnance::ProjectileInfo {
+                leaves: vec![BLAST],
+                ..Default::default()
+            };
+            db.ordnance.projectiles.insert(SHELL, projectile);
+            let blast = ordnance::BlastInfo {
+                radius: 8.0,
+                damage: 60.0,
+                min_damage: 20.0,
+                force: 300.0,
+                ..Default::default()
+            };
+            db.ordnance.blasts.insert(BLAST, blast);
+            // As the world is worn by it, and what its timer sets off.
+            let worn = m2_engine::durability::Explosion {
+                radius: 8.0,
+                damage: 60.0,
+                least: 20.0,
+                force: 300.0,
+                kind: 0,
+            };
+            db.explosions.insert(BLAST, worn);
+            let timer = ordnance::TimerInfo {
+                seconds: 2.0,
+                spawns: Some(BLAST),
+                ..Default::default()
+            };
+            db.ordnance.timers.insert(BLAST, timer);
+            db.durability.insert(CRATE, crate_of(1000.0));
+            // What the bomblet's effect lights.
+            db.names.insert(FIRE, crate::combat::fx::BOMBLET.into());
+            let ignitor = m2_engine::fire::Ignitor {
+                radius: 2.0,
+                least: 10.0,
+                most: 50.0,
+            };
+            let fire = m2_engine::fire::FireTemplate {
+                ignitor,
+                life: None,
+            };
+            db.fires.insert(FIRE, fire);
+            let shell = m2_game::api::Command::Ordnance {
+                guid: 0x71,
+                what: "Test Shell".into(),
+                at: [0.0, 20.0, 0.0],
+                launch: Launch::Velocity([0.0, -60.0, 0.0]),
+                fuse: Fuse::Impact,
+                target: None,
+                owner,
+            };
+            let mut scene = crate::Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+            scene.strikes.start(&shell, db);
+            let mut world = m2_engine::World::by_hand(index).unwrap();
+            let floor = m2_engine::CollisionShape::cuboid(Vec3::new(200.0, 1.0, 200.0));
+            let below = Vec3::new(0.0, -1.0, 0.0);
+            (world.physics).add_static(StaticKey::Cell(1), &floor, below, Quat::IDENTITY);
+            let car = Vec3::new(-5.0, 0.1, 0.0);
+            let spec = crate::npc::tests::tank(Default::default());
+            let id = world.physics.add_vehicle(&spec, car, 0.0);
+            (scene.vehicles).push(crate::traffic::tests::parked(spec, id, 0x90));
+            // One comes loose, one is worn.
+            let (loose, worn) = (Vec3::new(0.0, 0.5, 5.0), Vec3::new(0.0, 0.5, -5.0));
+            (scene.props).show_loose_for_test(&mut world.physics, 2, loose);
+            let parts = m2_engine::ModelParts::by_hand(&[], &[], Vec::new());
+            (scene.props).show_parts_for_test(3, worn, CRATE, parts, Default::default());
+            world.physics.step(DT);
+            scene.world = Some(world);
+            scene.player = Some(crate::player::Player::new(0.0, 0.0, -100.0, None));
+            // One by the shell, one by the drum it sets off.
+            for x in [3.0, 14.0] {
+                let at = Vec3::new(x, 0.0, 0.0);
+                let mut n = Npc::new(0, &rig(), at, 0.0, ahead.clone(), Some(1));
+                n.faction = Some("Allied");
+                n.hp = 1000.0;
+                scene.people.npcs.push(n);
+            }
+            scene.explosives.push(Explosive {
+                entity: None,
+                object: 0,
+                at: Vec3::new(7.0, 0.5, 3.0),
+                size: 0.5,
+                hp: 1.0,
+                gone: false,
+                row: None,
+                burn: None,
+                burning: None,
+                blast: Some(m2_engine::weapons::Blast {
+                    radius: 9.0,
+                    ..test_blast()
+                }),
+                damaged_at: None,
+                damaged: false,
+                by_another: false,
+            });
+            let mut game =
+                super::Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+            for _ in 0..60 {
+                game.strike_impacts(DT);
+            }
+            assert_eq!(game.scene.strikes.went_off, 1);
+            let asked = std::mem::take(&mut game.combat.game_fx);
+            let db = &game.scene.world.as_ref().unwrap().index.template_db;
+            game.combat.start_fires(&asked, db);
+            let lit = game.combat.fires_of_others();
+            assert_eq!(lit, [!hers], "the fire the shell lights");
+            let thrown = StaticKey::Entity(2);
+            assert!(game.scene.props.knocked_loose(2).is_some(), "thrown");
+            assert_eq!(game.combat.thrown_by_others(thrown), !hers);
+            let worn = StaticKey::Entity(3);
+            let health = |g: &super::Game| {
+                let world = g.scene.world.as_ref().unwrap();
+                g.destruction.health_of(world, &g.scene.props, worn)
+            };
+            assert!(health(&game).is_some_and(|(most, left)| left < most));
+            assert_eq!(game.destruction.struck_by_others(3), !hers);
+            // The drum's blast, and what the shell's timer sets off.
+            assert_eq!(game.combat.fuses_hers(), [hers; 2]);
+            let by_shell: Vec<_> = game
+                .scene
+                .people
+                .npcs
+                .iter()
+                .map(|n| n.hp < 1000.0)
+                .collect();
+            assert_eq!(by_shell, [true, false], "who the shell reaches");
+            assert!(game.scene.vehicles[0].damage > 0.0);
+            let scene = &mut game.scene;
+            let mut field = Field {
+                physics: &mut scene.world.as_mut().unwrap().physics,
+                player: scene.player.as_mut().unwrap(),
+                people: &mut scene.people,
+                vehicles: &mut scene.vehicles,
+                arsenal: &scene.arsenal,
+                explosives: &mut scene.explosives,
+            };
+            game.combat.step(&mut field, Trigger::default(), DT);
+            assert!(scene.explosives[0].gone);
+            let people = &mut scene.people;
+            assert!(people.npcs[1].hp < 1000.0, "the drum reaches the second");
+            let blamed: Vec<_> = people.npcs.iter().map(|n| n.hurt_by_her).collect();
+            assert_eq!(blamed, [hers; 2], "owner {owner:?}");
+            assert_eq!(game.combat.hurt_by_her.contains(&id), hers);
+            assert_eq!(game.combat.others_went_off.len(), if hers { 0 } else { 2 });
+            people.pursue(DT);
+            assert_eq!(people.pursuit.contains_key("Allied"), hers, "{owner:?}");
+        }
+    }
+
+    const DT: f32 = 1.0 / 60.0;
+
+    /// The durability of a prop of `health`, that doesn't burn or collapse.
+    fn crate_of(health: f32) -> m2_engine::durability::Durability {
+        m2_engine::durability::Durability {
+            health,
+            invincible: false,
+            collapse: None,
+            burn: None,
+        }
+    }
+
+    /// Makes `"test_fire"` a fire.
+    fn with_fire(db: &mut m2_engine::Templates) {
+        let ignitor = m2_engine::fire::Ignitor {
+            radius: 2.0,
+            least: 10.0,
+            most: 50.0,
+        };
+        let fire = m2_engine::fire::FireTemplate {
+            ignitor,
+            life: None,
+        };
+        db.names.insert(0xf1e, "test_fire".into());
+        db.fires.insert(0xf1e, fire);
+    }
+
+    fn lights(state: u32) -> m2_engine::StateFx {
+        m2_engine::StateFx {
+            part: 0,
+            state,
+            effect: m2_assets::name_hash("test_fire"),
+            at: Some(m2_math::glam::Vec3::ZERO),
+        }
+    }
+
+    /// A blast of the fight's that is another's strike's: what it throws,
+    /// what it wears, the barrel it blows up and the fire that lights are
+    /// none of hers. Of one of hers, all are.
+    #[test]
+    fn a_blast_hands_whose_strike_it_is_to_what_it_hits() {
+        use m2_engine::physics::StaticKey;
+        use m2_math::glam::Vec3;
+        const BARREL: u32 = 0xba;
+        const CRATE: u32 = 0xbb;
+        for others in [true, false] {
+            let mut index = m2_engine::world::WorldIndex::default();
+            let db = &mut index.template_db;
+            with_fire(db);
+            db.durability.insert(BARREL, crate_of(1.0));
+            db.durability.insert(CRATE, crate_of(1e4));
+            db.leavings.spawns.insert(BARREL, vec![10]);
+            let explosion = m2_engine::durability::Explosion {
+                radius: 6.0,
+                damage: 300.0,
+                least: 0.0,
+                force: 500.0,
+                kind: 0,
+            };
+            db.explosions.insert(10, explosion);
+            let mut world = m2_engine::World::by_hand(index).unwrap();
+            let mut scene = crate::Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+            for (e, template, x) in [(1, BARREL, 1.0), (3, CRATE, -1.0)] {
+                let parts = m2_engine::ModelParts::by_hand(&[], &[], Vec::new());
+                let at = Vec3::X * x;
+                (scene.props).show_parts_for_test(e, at, template, parts, Default::default());
+            }
+            let collapse = vec![lights(m2_engine::StateFx::COLLAPSE)];
+            scene.props.state_fx_for_test(1, collapse);
+            (scene.props).show_loose_for_test(&mut world.physics, 2, Vec3::Z);
+            scene.world = Some(world);
+            let camera = crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+            let mut game = super::Game::new(scene, camera);
+            if others {
+                game.combat.others_went_off.push(Vec3::ZERO);
+            }
+            game.hit_world_with(Vec::new(), vec![Vec3::ZERO]);
+            assert_eq!(game.destruction.struck_by_others(3), others, "worn");
+            assert!(game.scene.props.knocked_loose(2).is_some());
+            assert_eq!(game.combat.thrown_by_others(StaticKey::Entity(2)), others);
+            assert!(game.destruction.blew_up.contains(&1));
+            assert_eq!(game.combat.fuses_hers(), [!others], "its blast");
+            let asked = std::mem::take(&mut game.combat.game_fx);
+            let db = &game.scene.world.as_ref().unwrap().index.template_db;
+            game.combat.start_fires(&asked, db);
+            assert_eq!(game.combat.fires_of_others(), [others], "its fire");
+        }
+    }
+
+    /// A prop another's strike threw into a soldier hurts him on nobody's
+    /// account; one hers did, on hers.
+    #[test]
+    fn a_thrown_prop_hurts_on_the_account_of_whose_strike_threw_it() {
+        use m2_engine::physics::{PersonBump, StaticKey};
+        use m2_math::glam::Vec3;
+        for others in [true, false] {
+            let index = m2_engine::world::WorldIndex::default();
+            let mut world = m2_engine::World::by_hand(index).unwrap();
+            let mut props = super::Props::default();
+            props.show_body_for_test(&mut world.physics, 2, Vec3::X);
+            let debris = props.bodies_near(&world.physics, Vec3::X, 5.0)[0].2[0];
+            let mut people = crate::npc::People::default();
+            let post = crate::npc::Brain::Post { facing: 0.0 };
+            let rig = crate::npc::tests::rig();
+            let mut n = crate::npc::Npc::new(0, &rig, Vec3::ZERO, 0.0, post, Some(1));
+            n.hp = 1e6;
+            let person = n.character.position;
+            people.npcs.push(n);
+            let mut combat = super::Combat::default();
+            combat.threw(vec![StaticKey::Entity(2)], others);
+            let bump = PersonBump {
+                debris,
+                event: m2_engine::run_over::Event {
+                    size: 1e5,
+                    closing: 20.0,
+                },
+                at: Vec3::X,
+                person,
+                velocity: Vec3::ZERO,
+                mass: 80.0,
+                body_speed: 20.0,
+            };
+            let mut destruction = super::Destruction::default();
+            super::person_bumps(
+                &mut world,
+                &mut props,
+                &mut people,
+                None,
+                &mut destruction,
+                None,
+                &mut combat,
+                vec![bump],
+            );
+            assert!(people.npcs[0].hp < 1e6, "hurt");
+            assert_eq!(people.npcs[0].hurt_by_her, !others);
+        }
+    }
+
+    /// The fires the island's explosives (the fuel tanks) light as their
+    /// states change are the strike's that hurt them.
+    #[test]
+    fn a_fuel_tanks_fire_is_whose_strike_hurt_it() {
+        use m2_math::glam::Mat4;
+        for others in [true, false] {
+            let mut db = m2_engine::Templates::default();
+            with_fire(&mut db);
+            let mut combat = super::Combat::default();
+            let state = m2_engine::StateFx::DAMAGE;
+            let effects = [lights(state), lights(m2_engine::StateFx::COLLAPSE)];
+            let tank = |object, by_another| crate::combat::Explosive {
+                entity: None,
+                object,
+                at: m2_math::glam::Vec3::ZERO,
+                size: 1.0,
+                hp: 1.0,
+                gone: false,
+                row: None,
+                burn: None,
+                burning: None,
+                blast: None,
+                damaged_at: None,
+                damaged: true,
+                by_another,
+            };
+            // The other one's cause is not this one's.
+            let tanks = [tank(4, !others), tank(5, others)];
+            super::start_state(&effects, state, (5, Mat4::IDENTITY), &tanks, &mut combat);
+            let asked = std::mem::take(&mut combat.game_fx);
+            combat.start_fires(&asked, &db);
+            assert_eq!(combat.fires_of_others(), [others]);
+        }
+    }
+
     #[test]
     fn a_dead_hero_takes_nothing() {
         let mut combat = super::Combat::default();
@@ -10967,6 +11379,18 @@ mod tests {
             super::Put::Authored(turn)
         ));
         assert!(high.id.is_none());
+        // Nor once all has loaded, with no ground under it.
+        let up = super::Put::Raised(turn);
+        let off = Vec3::new(500.0, 10.0, 500.0);
+        assert!(!super::place(&mut physics, &mut high, off, 0.0, up));
+        // Nor with the ground further down than one is let fall.
+        let far = at + Vec3::Y * (super::RAISED_OVER + 0.5);
+        assert!(!super::place(&mut physics, &mut high, far, 0.0, up));
+        let over = at + Vec3::Y * 5.0;
+        // Over dry ground it is put where its layer has it.
+        assert!(super::place(&mut physics, &mut high, over, 0.0, up));
+        let m = physics.vehicle_transform(high.id.unwrap()).unwrap();
+        assert!(m.w_axis.truncate().distance(over) < 1e-3, "{m}");
         // One with no authored turn: on the ground, let go DROP over its
         // rest.
         let mut s = parked();
@@ -11008,6 +11432,9 @@ mod tests {
             0.0,
             super::Put::Given
         ));
+        // Nor is a layer's dropped into the sea, all round it loaded.
+        physics.set_water(0.5);
+        assert!(!super::place(&mut physics, &mut off, over, 0.0, up));
     }
 
     // The bail-out prompt's height (0x8242FA70): the lesser of the height
@@ -11457,6 +11884,29 @@ mod tests {
         assert_eq!(game.combat.gun_states_for_test(), 0);
         assert!(game.scene.people.npcs[0].board_to.is_none());
         assert!(game.stow.is_none() && game.aimed.is_none());
+    }
+
+    /// A vehicle's gunners aim by their own templates' values, which play
+    /// takes from the world's data once she stands in it.
+    #[test]
+    fn play_gives_the_gunners_their_templates_accuracy() {
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        game.scene.player.as_mut().unwrap().landed = true;
+        let mut index = m2_engine::WorldIndex::default();
+        let db = &mut index.template_db;
+        db.names.insert(1, "Allied Soldier".to_owned());
+        let his = m2_engine::ai::AiProfile {
+            accuracy: 0.9,
+            honorable: 0.75,
+            ..Default::default()
+        };
+        db.ai.insert(1, his);
+        game.scene.world = Some(World::by_hand(index).unwrap());
+        game.step(Intent::default(), 1.0 / 60.0);
+        assert_eq!(
+            game.combat.rider_aims.get("allied soldier"),
+            Some(&(0.9, 0.75))
+        );
     }
 
     /// The goods on a truck's bed are not aboard the car that takes its

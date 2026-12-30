@@ -452,6 +452,10 @@ const RIDE_NEAR: f32 = 40.0;
 /// One of the scripts' vehicles she hasn't driven is taken from this far,
 /// metres: they brought it for her.
 const RIDE_FRESH: f32 = 150.0;
+/// For an outpost or a person further than [`RIDE_FOR`], she sets out for
+/// an empty vehicle no farther than this share of the way there (invented:
+/// 150 m back for a place 160 m off saves nothing).
+const RIDE_SHARE: f32 = 0.5;
 /// A vehicle coming the other way within this far ahead (metres) and this
 /// far either side of her line (metres) has her swerve this far to the
 /// right of her way (radians) and ease off (invented).
@@ -655,6 +659,12 @@ const ROAD_REACH_WIDE: f32 = 1500.0;
 /// She has come to the road point she heads for this near it (metres);
 /// till then it stays hers. Invented.
 const ROAD_ARRIVE: f32 = 40.0;
+/// With goods riding on her vehicle she keeps to the road itself: straight
+/// on only as far as the road between stays within this of that line, and
+/// a road point is come to within this of it (metres). Invented: about a
+/// lane, and a truck's length.
+const LADEN_ROAD_SIDE: f32 = 3.0;
+const LADEN_ROAD_ARRIVE: f32 = 8.0;
 /// A hop that would put her back within this of where her last hop
 /// started (metres), from within this of where it ended, is the two of
 /// them hopping her to and fro (story run b3h: 297 hops between (2872,
@@ -831,6 +841,21 @@ fn board_first<'a>(
             (d < BOARD_FIRST).then_some((i, m, d))
         })
         .min_by(|a, b| a.2.total_cmp(&b.2))
+}
+
+/// Whether she has driven close enough to a person at `at` to go on on foot:
+/// within [`GET_OUT`] across the ground, however high over it they are (by
+/// the straight distance she would sit below a rooftop for good).
+fn by_person(here: Vec3, at: Vec3) -> bool {
+    (at - here).with_y(0.0).length() < GET_OUT
+}
+
+/// Into vehicle `i` (`label`), for `name`, `d` metres off.
+fn board_for(i: usize, label: &str, name: &str, d: f32) -> (Goal, String) {
+    (
+        Goal::Board(i),
+        format!("taking the {label} for {name} ({d:.0} m off)"),
+    )
 }
 
 /// What she is after.
@@ -1168,18 +1193,35 @@ fn at_perch(seen: bool, distrusted: bool, spot: Vec3, here: Vec3) -> bool {
 /// no longer trusted (invented).
 const SHORT_GIVE_UP: u32 = 5;
 
-/// How many of `struck` (this step's rounds and blows on the world) landed
-/// short of `target` on her side of it, as seen from `eye`: nearer her
+/// How many of her own of `struck` (this step's rounds and blows on the
+/// world, the soldiers' among them) landed short of `target` on her side
+/// of it, as seen from `eye`: nearer her
 /// than half the way, and more than [`SHOT_SHORT`] from it. Invented: a
 /// strike that near her and that far from it is one of hers that met
-/// something in between.
-fn short_strikes(struck: &[crate::combat::Strike], eye: Vec3, target: Vec3) -> u32 {
+/// something in between. Farther on only what met an object of the island's
+/// within [`SHOT_LINE`] of the line to it counts, for a target that is a
+/// prop or a vehicle (`put_up`): its own near side is no such object.
+fn short_strikes(struck: &[crate::combat::Strike], eye: Vec3, target: Vec3, put_up: bool) -> u32 {
     let way = eye.distance(target);
+    let dir = (target - eye).normalize_or_zero();
     struck
         .iter()
-        .filter(|s| s.at.distance(eye) < way * 0.5 && s.at.distance(target) > SHOT_SHORT)
+        .filter(|s| {
+            let off = s.at - eye;
+            let along = off.dot(dir);
+            let island = matches!(s.key, Some(StaticKey::Object(_) | StaticKey::Member(..)));
+            s.hers
+                && s.at.distance(target) > SHOT_SHORT
+                && (off.length() < way * 0.5
+                    || (put_up && island && along < way && off.distance(dir * along) < SHOT_LINE))
+        })
         .count() as u32
 }
+
+/// How near the line to her target a strike past half way is taken for one
+/// of her rounds at it (metres; invented). PmcCon034's palm tree took them
+/// 0.1 to 1.2 m off it, by where her eye and her aim may have been.
+const SHOT_LINE: f32 = 2.0;
 
 /// A round of hers that would strike something this much short of the
 /// target (metres) has no clear shot at it (invented: more than a
@@ -1314,6 +1356,14 @@ pub struct Autoplay {
     /// down for (AllCon003's Chinese AA, "medium": 21 bunker busters
     /// turned down in 2400 s on her first try at it).
     no_strike: Vec<u32>,
+    /// The anti-air that turned her last refused call down and is still up
+    /// ([`crate::mission::MissionLink::anti_air`]); set by the game loop
+    /// while [`wants_anti_air`](Self::wants_anti_air).
+    pub anti_air: Vec<(u32, Vec3)>,
+    /// The marks a call was turned down for while other guns were up: those
+    /// guns first, then the call again (PmcCon003's bunker, which her own
+    /// C4 did not fell, near two ZU-23s). Invented, the bot's own order.
+    guns_first: Vec<u32>,
     /// The delivery she last got out at, and when: getting back into a
     /// vehicle while it still stands is a failed delivery, logged.
     pub delivery_exit: Option<(u32, f32)>,
@@ -1381,8 +1431,9 @@ pub struct Autoplay {
     /// A target whose shots from her eye's line struck short anyway: her
     /// sight is not taken over her aim for it again ([`short_strikes`]).
     distrust: Option<u32>,
-    /// Her rounds that struck short of the trusted target so far.
-    short_hits: u32,
+    /// The target her rounds last struck short of, and how many have (kept
+    /// while she shoots at another in between).
+    short_hits: (u32, u32),
     /// Whether her rifle, last aimed, had no clear shot (and nowhere on
     /// her level to see the target from).
     blocked_logged: bool,
@@ -1419,6 +1470,12 @@ pub struct Autoplay {
     /// going for.
     boarding: Option<(usize, f32)>,
     left_rides: Vec<usize>,
+    /// Vehicles she got out of, making no headway in them: not taken again
+    /// for an outpost or a person ([`Self::ride_for`]).
+    stalled_rides: Vec<usize>,
+    /// The people's places of a headless test ([`Self::a_persons_place`]).
+    #[cfg(test)]
+    test_spawns: Vec<u32>,
     /// The load she is stacking with a winch ([`Autoplay::stack`]).
     lift: Option<Lift>,
     /// The helicopter she sits in and since when ([`FLY_SEATED_FOR`]).
@@ -1586,6 +1643,7 @@ impl Autoplay {
     /// one she never drove or left is there now.
     fn forget_reused(&mut self, scene: &crate::scene::Scene) {
         for i in scene.reused_since(&mut self.reused_seen) {
+            self.stalled_rides.retain(|&r| r != i);
             self.left_rides.retain(|&r| r != i);
             self.ridden.retain(|&r| r != i);
             self.ride = self.ride.filter(|&r| r != i);
@@ -2052,6 +2110,16 @@ impl Autoplay {
             );
             self.leave = true;
         }
+        // Kept to until she is out ([`Self::leave`]), her goal the same: a
+        // goal to get out, judged anew each tick, came and went as she
+        // rolled on.
+        if !self.leave && self.out_by_nobody_yet(game, marks) {
+            eprintln!(
+                "autoplay {:.1} s: by the place, nobody standing there yet: getting out",
+                self.clock
+            );
+            self.leave = true;
+        }
         if let (Some(Goal::Reach { target, .. }), Some(t)) = (&self.goal, self.arrived)
             && self.waiting.is_none_or(|w| w.0 != *target)
         {
@@ -2216,20 +2284,36 @@ impl Autoplay {
                 self.clock, p.template
             );
         }
-        // A call the scripts turned down: not again on what it was for.
+        self.guns_first
+            .retain(|g| marks.iter().any(|m| m.target == *g && m.alive));
+        // A call the scripts turned down: the guns that stop it first, or,
+        // where it was for such a gun or none is known, not again on that.
         if std::mem::take(&mut self.support_denied)
             && let Some(Goal::Blast { target, .. }) = &self.goal
             && !self.no_strike.contains(target)
         {
+            let own = !clears_first(&self.anti_air, marks, *target);
             eprintln!(
-                "autoplay {:.1} s: support turned down for {target:#x} (anti-air up): her own weapons from now on",
-                self.clock
+                "autoplay {:.1} s: support turned down for {target:#x} (anti-air up: {:x?}): {}",
+                self.clock,
+                self.anti_air.iter().map(|a| a.0).collect::<Vec<_>>(),
+                if own {
+                    "her own weapons from now on"
+                } else {
+                    "those first"
+                }
             );
-            self.no_strike.push(*target);
+            if own {
+                self.no_strike.push(*target);
+            } else if !self.guns_first.contains(target) {
+                self.guns_first.push(*target);
+            }
         }
         let striking = !rifle
             && matches!(&self.goal, Some(Goal::Blast { target, at })
                 if may_strike(&self.no_strike, *target)
+                    // Nor on a gun that would turn it down.
+                    && self.anti_air.iter().all(|a| a.0 != *target)
                     && ((sturdy(target) && !cannon) || (spent && !gun(at) && !cannon)))
             || matches!(self.goal, Some(Goal::Deliver(_)))
             // Her weapons put away by the scripts, or her goal held outside
@@ -2972,7 +3056,8 @@ impl Autoplay {
             // called again). A helicopter is left by its own rule
             // ([`FLY_SEATED_FOR`]).
             if let Some(i) = driving
-                && d < FLAG_ON_FOOT
+                // Across the ground: a flag high over it is walked to.
+                && m.at.with_y(0.0).distance(here.with_y(0.0)) < FLAG_ON_FOOT
                 && !vehicles.get(i).is_some_and(|v| v.spec.is_helicopter())
                 && self.may_get_out(game, i)
             {
@@ -3059,6 +3144,11 @@ impl Autoplay {
                         m.name, m.target
                     ),
                 ));
+            }
+            // Far off, driven there (PirCon052 on the 12-28 nightly: on foot
+            // for 23 minutes, an empty jeep 27 m from where she set out).
+            if let Some(i) = self.ride_for(game, here, m.at, &live) {
+                return Some(board_for(i, &vehicles[i].spec.label, &m.name, d));
             }
             return Some((
                 Goal::Reach {
@@ -3339,6 +3429,20 @@ impl Autoplay {
             return None;
         }
         if let Some(m) = pick {
+            // The guns that stop its strike first.
+            if self.guns_first.contains(&m.target)
+                && let Some((target, at)) = gun_to_clear(&self.anti_air, here, &self.goal, |t| {
+                    self.passed
+                        .iter()
+                        .any(|&(p, until)| p == t && self.clock < until)
+                })
+            {
+                let at = game.scene.props.centre(target).unwrap_or(at + Vec3::Y);
+                return Some((
+                    Goal::Blast { target, at },
+                    format!("blowing up the anti-air {target:#x} for {}", m.name),
+                ));
+            }
             // A vehicle to destroy is blown up, not its crew shot: the
             // crew aboard come into play under its guid (PmcCon003's
             // AMX30s: round 8 aimed at a tank's commander inside it,
@@ -3353,30 +3457,20 @@ impl Autoplay {
                     .iter()
                     .position(|n| n.spawn == Some(m.target) && n.alive)
             {
+                // Far off, driven there; from the vehicle she gets out
+                // close to them ([`Self::at_target_driving`]).
+                let at = npcs[i].character.position;
+                if let Some(j) = self.ride_for(game, here, at, &live) {
+                    let d = at.distance(here);
+                    return Some(board_for(j, &vehicles[j].spec.label, &m.name, d));
+                }
                 return Some((
                     Goal::Shoot(i),
                     format!("shooting {} ({:#x})", m.name, m.target),
                 ));
             }
-            let spawn = !a_vehicle
-                && game
-                    .scene
-                    .world
-                    .as_ref()
-                    .is_some_and(|w| w.index.spawns.iter().any(|s| s.entity == m.target));
-            if spawn {
-                return Some((
-                    Goal::Reach {
-                        target: m.target,
-                        at: m.at,
-                    },
-                    format!(
-                        "heading for {} ({:#x}), {:.0} m off, nobody standing there yet",
-                        m.name,
-                        m.target,
-                        m.at.distance(here)
-                    ),
-                ));
+            if !a_vehicle && self.a_persons_place(game, m.target) {
+                return Some(self.to_nobody_yet(game, here, m, &live));
             }
             let at = vehicles
                 .iter()
@@ -3790,29 +3884,7 @@ impl Autoplay {
     /// the next leg), else hers from before or another of theirs.
     fn ride_near(&self, game: &Game, here: Vec3, live: &[&Mark]) -> Option<usize> {
         let vehicles = &game.scene.vehicles;
-        let near = |i: usize, within: f32| {
-            vehicles
-                .get(i)
-                .is_some_and(|v| {
-                    !v.wrecked
-                        && !v.spec.is_boat()
-                        && !v.spec.is_helicopter()
-                        && crate::game::can_get_into(&v.spec)
-                })
-                && !self.left_rides.contains(&i)
-                // Not one she is to destroy (PmcCon031's flung cars: she
-                // drove off in its targets, round 16).
-                && !vehicles[i].guid.is_some_and(|g| {
-                    live.iter().any(|m| m.target == g && m.kind == "destroy")
-                })
-                // Nor one standing in the water, if not a boat's (#809's
-                // 11-27 check of PmcCon031: she jumped for the flung R90,
-                // which lay on the water and sank under her, fell 11.7 m
-                // into the sea, swam out of the scripts' LR_PMCOOB and the
-                // contract was cancelled at 140.3 s).
-                && !game.vehicle_in_water(i)
-                && vehicle_at(game, i).is_some_and(|t| t.w_axis.truncate().distance(here) < within)
-        };
+        let near = |i: usize, within: f32| self.may_ride(game, i, here, within, live);
         // The one she set out for while it is still close (round 6 turned
         // from vehicle to vehicle of the Chinese camp as she passed them).
         if let Some(Goal::Board(i)) = self.goal
@@ -3841,6 +3913,137 @@ impl Autoplay {
                     .filter(|&i| !led || vehicles[i].crew.is_empty())
                     .find(|&i| near(i, RIDE_NEAR))
             })
+    }
+
+    /// To where a person to shoot (`m`) is to stand, nobody there yet: far
+    /// off, driven there (GurCon005 on the 12-28 nightly: 3 km on foot to
+    /// its fourth target, empty vehicles on the way). By the place she gets
+    /// out ([`Self::out_by_nobody_yet`]).
+    fn to_nobody_yet(&self, game: &Game, here: Vec3, m: &Mark, live: &[&Mark]) -> (Goal, String) {
+        let vehicles = &game.scene.vehicles;
+        let d = m.at.distance(here);
+        if let Some(i) = self.ride_for(game, here, m.at, live) {
+            return board_for(i, &vehicles[i].spec.label, &m.name, d);
+        }
+        (
+            Goal::Reach {
+                target: m.target,
+                at: m.at,
+            },
+            format!(
+                "heading for {} ({:#x}), {d:.0} m off, nobody standing there yet",
+                m.name, m.target
+            ),
+        )
+    }
+
+    /// Whether `target` is a person's place with nobody standing there: made
+    /// by a spawn, and no vehicle or prop.
+    fn a_persons_place(&self, game: &Game, target: u32) -> bool {
+        // A headless test has no island to read the spawns from.
+        #[cfg(test)]
+        if game.scene.world.is_none() {
+            return self.test_spawns.contains(&target);
+        }
+        !game.scene.vehicles.iter().any(|v| v.guid == Some(target))
+            && game.scene.props.get(target).is_none()
+            && (game.scene.world.as_ref())
+                .is_some_and(|w| w.index.spawns.iter().any(|s| s.entity == target))
+    }
+
+    /// Whether, driving to where a person to shoot is to stand, she is by it
+    /// and nobody is there yet: out, to wait on foot as she did before she
+    /// drove there. Not with a cannon, to fire it, nor from a helicopter,
+    /// which is left by its own rule.
+    fn out_by_nobody_yet(&self, game: &Game, marks: &[Mark]) -> bool {
+        let Some(Goal::Reach { target, at }) = self.goal else {
+            return false;
+        };
+        let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
+            return false;
+        };
+        by_person(game.focus(), at)
+            // Marked to be shot, as [`Self::choose`] has it: not a place to
+            // deliver to or someone to use.
+            && (marks.iter())
+                .any(|m| m.target == target && matches!(m.kind.as_str(), "destroy" | "verify"))
+            && (game.scene.vehicles.get(i))
+                .is_some_and(|v| !v.spec.is_helicopter() && !v.spec.cannon())
+            && self.a_persons_place(game, target)
+            && !(game.scene.people.npcs.iter()).any(|n| n.spawn == Some(target))
+            && self.may_get_out(game, i)
+    }
+
+    /// Whether vehicle `i` stands within `within` metres of `here` and can be
+    /// ridden somewhere: not a wreck, a boat or a helicopter, one she gave
+    /// up or is to destroy (`live`), or one standing in the water.
+    fn may_ride(&self, game: &Game, i: usize, here: Vec3, within: f32, live: &[&Mark]) -> bool {
+        let vehicles = &game.scene.vehicles;
+        vehicles
+            .get(i)
+            .is_some_and(|v| {
+                !v.wrecked
+                    && !v.spec.is_boat()
+                    && !v.spec.is_helicopter()
+                    && crate::game::can_get_into(&v.spec)
+            })
+            && !self.left_rides.contains(&i)
+            // Not one she is to destroy (PmcCon031's flung cars: she
+            // drove off in its targets, round 16).
+            && !vehicles[i].guid.is_some_and(|g| {
+                live.iter().any(|m| m.target == g && m.kind == "destroy")
+            })
+            // Nor one standing in the water, if not a boat's (#809's
+            // 11-27 check of PmcCon031: she jumped for the flung R90,
+            // which lay on the water and sank under her, fell 11.7 m
+            // into the sea, swam out of the scripts' LR_PMCOOB and the
+            // contract was cancelled at 140.3 s).
+            && !game.vehicle_in_water(i)
+            && vehicle_at(game, i).is_some_and(|t| t.w_axis.truncate().distance(here) < within)
+    }
+
+    /// On foot, the vehicle to take to an outpost or a person at `at`:
+    /// farther than [`RIDE_FOR`], the nearest empty one she may ride within
+    /// [`RIDE_FRESH`] of her and [`RIDE_SHARE`] of the way there; the one
+    /// she has set out for while it stays close. Only an empty one: these
+    /// goals took none before, and running after each car that passes on a
+    /// long way would keep her from it. Not from inside the scripts'
+    /// bounds to outside them.
+    fn ride_for(&self, game: &Game, here: Vec3, at: Vec3, live: &[&Mark]) -> Option<usize> {
+        let p = game.scene.player.as_ref()?;
+        // Across the ground, as she drives: got out below someone on a
+        // rooftop she doesn't get in again.
+        let far = at.with_y(0.0).distance(here.with_y(0.0));
+        if p.driving.is_some()
+            || game.combat.manned.is_some()
+            || far <= RIDE_FOR
+            || !within(&self.keep, at)
+        {
+            return None;
+        }
+        let vehicles = &game.scene.vehicles;
+        let fit = |i: usize| -> Option<f32> {
+            let v = vehicles.get(i)?;
+            let stands = vehicle_at(game, i)?.w_axis.truncate();
+            (v.guid.is_some()
+                && v.crew.is_empty()
+                && !self.stalled_rides.contains(&i)
+                // Goods on it are for somewhere else.
+                && !game.scene.props.carrying(i)
+                && within(&self.keep, stands)
+                && self.may_ride(game, i, here, RIDE_FRESH, live))
+            .then(|| stands.distance(here))
+        };
+        if let Some(Goal::Board(i)) = self.goal
+            && fit(i).is_some()
+        {
+            return Some(i);
+        }
+        (0..vehicles.len())
+            .filter_map(|i| Some((i, fit(i)?)))
+            .filter(|&(_, d)| d < far * RIDE_SHARE)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
     }
 
     /// Opening supply crate `target`: to its side, turned to it, and a
@@ -4988,22 +5191,47 @@ impl Autoplay {
         // stood on, batch 0xd3c77, the statue 98 m off and 35 m below):
         // that sight is not trusted again for this target, and she looks
         // for another spot.
-        if self.trust_sight == Some(target) {
-            self.short_hits += short_strikes(&game.combat.struck, p.eye(), at);
-            if self.short_hits >= SHORT_GIVE_UP {
-                eprintln!(
-                    "autoplay {:.1} s: {} of her rounds struck short of {target:#x} from \
-                     [{:.1}, {:.1}, {:.1}]: her sight no longer trusted there",
-                    self.clock, self.short_hits, here.x, here.y, here.z
-                );
-                self.trust_sight = None;
-                self.distrust = Some(target);
-                self.perch_tried.push(here);
-                self.short_hits = 0;
-                self.steady = 0.0;
+        // So too past half way there, and however the shot was judged
+        // (PmcCon034, the 12-28 nightly: 187 rounds into a palm tree 58 m
+        // off, the statue 110 m). The count outlasts a look at another
+        // target: the bonus statues, passed over and due again, drew her
+        // off that one every few seconds for 500 s, and her time with it
+        // ([`rifle_try`](Self::rifle_try)) began anew each time.
+        let put_up = a_vehicle || game.scene.props.get(target).is_some();
+        let struck_short = short_strikes(&game.combat.struck, p.eye(), at, put_up);
+        if struck_short > 0 {
+            if self.short_hits.0 != target {
+                self.short_hits = (target, 0);
             }
-        } else {
-            self.short_hits = 0;
+            self.short_hits.1 += struck_short;
+        }
+        if struck_short > 0 && self.short_hits.1 >= SHORT_GIVE_UP {
+            let trusted = self.trust_sight == Some(target);
+            eprintln!(
+                "autoplay {:.1} s: {} of her rounds struck short of {target:#x} from \
+                 [{:.1}, {:.1}, {:.1}]: {}",
+                self.clock,
+                self.short_hits.1,
+                here.x,
+                here.y,
+                here.z,
+                if trusted {
+                    "her sight no longer trusted there"
+                } else {
+                    "another for now"
+                }
+            );
+            self.short_hits.1 = 0;
+            self.distrust = Some(target);
+            self.steady = 0.0;
+            if !trusted {
+                // Her aim was clear and they strike short all the same: the
+                // others first.
+                self.passed.push((target, self.clock + KEEP_PASS));
+                return Intent::default();
+            }
+            self.trust_sight = None;
+            self.perch_tried.push(here);
         }
         // Aimed at it this long and no round of hers fired at all: passed
         // over (#856's check: 20 s on PmcCon034's bonus statue, her rifle
@@ -5623,6 +5851,12 @@ impl Autoplay {
         }
     }
 
+    /// Whether she needs to know the anti-air up: a call was just turned
+    /// down, or one waits for guns to fall.
+    pub fn wants_anti_air(&self) -> bool {
+        self.support_denied || !self.guns_first.is_empty()
+    }
+
     /// Swimming, she can neither fire nor call in support (OilCon002
     /// round 3; AllCon003 on #631's check: 950 s treading water 58 m from
     /// its third AA gun, calling its bunker buster again and again): the
@@ -5876,18 +6110,30 @@ impl Autoplay {
         }
     }
 
-    /// Swimming, on her way to call a bunker buster on what only that
-    /// brings down: on to the spot she lases it from, or, still out of the
-    /// call's reach of it ([`swims_on`]), on towards it. `None`: out of the
-    /// water here. (JetCon001 on bf71552c: the bunker across the water, she
-    /// was turned back to the shore 410 m from it each time she swam, for
-    /// 650 s.)
+    /// Swimming, on her way to call a strike on a target: on to the spot
+    /// she lases a bunker buster from on what only that brings down, or,
+    /// still out of the call's reach of it ([`swims_on`]), on towards it.
+    /// `None`: out of the water here. (JetCon001 on bf71552c: the bunker
+    /// across the water, she was turned back to the shore 410 m from it each
+    /// time she swam, for 650 s; GurCon001 two nights running: its fortress
+    /// on an island, turned back 557 m short.) Invented, as all her ways.
     fn swim_to_call(&mut self, game: &mut Game, here: Vec3, at: Vec3, dt: f32) -> Option<Intent> {
         let Some(Goal::Blast { target, .. }) = self.goal else {
             return None;
         };
-        buster_for(game, target)?;
-        if self.nuke_for == Some(target)
+        let buster = buster_for(game, target).is_some();
+        // Not out to the edge of her bounds, to be held there in the water.
+        if !buster && !within(&self.keep, at) {
+            return None;
+        }
+        // As far off as [`Self::strike`] calls it from.
+        let reach = if buster {
+            CALL_FROM.1
+        } else {
+            call_reach(&game.support.entries())
+        };
+        if buster
+            && self.nuke_for == Some(target)
             && let Some(spot) = self.nuke_spot
         {
             self.nuke_walked += dt;
@@ -5901,20 +6147,16 @@ impl Autoplay {
         let flat = |a: Vec3| a.with_y(0.0).distance(at.with_y(0.0));
         let d = flat(here);
         let bank = self.landing.or_else(|| {
-            let world = game.scene.world.as_ref().filter(|_| d <= CALL_FROM.1)?;
+            let world = game.scene.world.as_ref().filter(|_| d <= reach)?;
             landing(&world.physics, here, at, &self.tried)
         });
-        if !swims_on(d, bank.map(flat)) {
+        if !swims_on(d, bank.map(flat), reach) {
             return None;
         }
         self.landing = None;
         self.blocked = 0.0;
         // As she walks there on land, so that her way stays the same one.
-        let arrive = if d > CALL_FROM.1 {
-            CALL_FROM.1 - 15.0
-        } else {
-            ARRIVE
-        };
+        let arrive = if d > reach { reach - 15.0 } else { ARRIVE };
         Some(self.walk(game, at, arrive, dt))
     }
 
@@ -6277,7 +6519,12 @@ impl Autoplay {
         let cannon = v.spec.cannon();
         let d = target.distance(m.w_axis.truncate());
         if !cannon {
-            if d < GET_OUT {
+            // A person high over the ground too; a thing to blow up is left
+            // to the straight distance.
+            let below = matches!(self.goal, Some(Goal::Shoot(_)))
+                && by_person(m.w_axis.truncate(), target)
+                && self.may_get_out(game, i);
+            if d < GET_OUT || below {
                 return self.press(speed);
             }
             return self.drive(game, i, target, GET_OUT - 5.0, dt);
@@ -6609,10 +6856,12 @@ impl Autoplay {
 
     /// Where to head for on her way by road to `at` from `pos`, once it is
     /// farther than [`ROAD_FROM`]: a road point [`ROAD_AHEAD`] on along
-    /// the way, else `at` itself (no way by road, or near its end).
-    fn by_road(&mut self, game: &Game, pos: Vec3, at: Vec3) -> Vec3 {
+    /// the way, else `at` itself (no way by road, or near its end). With
+    /// goods aboard (`laden`) she keeps to the road's bends and to its end
+    /// ([`laden_head`]).
+    fn by_road(&mut self, game: &Game, pos: Vec3, at: Vec3, laden: bool) -> Vec3 {
         let flat = |a: Vec3, b: Vec3| (a - b).with_y(0.0).length();
-        if !keeps_to_road(self.road_way.is_some(), flat(pos, at)) {
+        if !goes_by_road(self.road_way.as_ref(), flat(pos, at), laden) {
             self.road_way = None;
             self.road_skip = false;
             return at;
@@ -6655,7 +6904,7 @@ impl Autoplay {
             return at;
         };
         let was = road.head;
-        road.head = Some(next_head(&road.points, pos, road.head, skip));
+        road.head_on(pos, skip, laden);
         if skip && road.head != was {
             eprintln!(
                 "autoplay {:.1} s: road point {} of {} out of reach: heading for point {}",
@@ -6774,13 +7023,15 @@ impl Autoplay {
             self.way = None;
             return at;
         }
+        let laden = driving.is_some_and(|i| game.scene.props.carrying(i));
+        let place = at;
         let at = if boat || racing {
             at
         } else {
-            self.by_road(game, pos, at)
+            self.by_road(game, pos, at, laden)
         };
         let straight = (at - pos).with_y(0.0).length();
-        if straight < PLAN_FROM {
+        if straight_at_it(straight, laden && at != place) {
             self.way = None;
             return at;
         }
@@ -7016,6 +7267,9 @@ impl Autoplay {
                     "autoplay {:.1} s: no headway driving for {still:.0} s, {d:.0} m off: getting out",
                     self.clock
                 );
+                if !self.stalled_rides.contains(&i) {
+                    self.stalled_rides.push(i);
+                }
                 self.leave = true;
                 self.fresh_headway();
                 return false;
@@ -7679,11 +7933,11 @@ fn only_buster(db: &Templates, template: u32) -> bool {
 }
 
 /// Whether she swims on, `d` metres (flat) from what she is to call a
-/// bunker buster on, the bank she could get out at `bank` metres from it
-/// (`None`: none by her): getting out only helps where the call reaches
-/// from ([`CALL_FROM`]).
-fn swims_on(d: f32, bank: Option<f32>) -> bool {
-    d > CALL_FROM.1 || bank.is_none_or(|b| b > CALL_FROM.1)
+/// strike on, the bank she could get out at `bank` metres from it (`None`:
+/// none by her): getting out only helps where the call reaches from
+/// (`reach` metres).
+fn swims_on(d: f32, bank: Option<f32>, reach: f32) -> bool {
+    d > reach || bank.is_none_or(|b| b > reach)
 }
 
 /// The spot nearest `from` on [`NUKE_RINGS`] round `middle` that `fits` and
@@ -7796,6 +8050,34 @@ fn perch(
         }
     }
     None
+}
+
+/// Whether the anti-air `up` that turned down a call on `target` is cleared
+/// first: some is known, `target` is no such gun itself, and it is one of the
+/// `marks`, which she comes back to.
+fn clears_first(up: &[(u32, Vec3)], marks: &[Mark], target: u32) -> bool {
+    !up.is_empty()
+        && up.iter().all(|a| a.0 != target)
+        && marks.iter().any(|m| m.target == target && m.alive)
+}
+
+/// Which of the anti-air `up` she goes for from `here`: the one she is on,
+/// else the nearest; not one `passed` over while another is left.
+fn gun_to_clear(
+    up: &[(u32, Vec3)],
+    here: Vec3,
+    goal: &Option<Goal>,
+    passed: impl Fn(u32) -> bool,
+) -> Option<(u32, Vec3)> {
+    let on = |a: &(u32, Vec3)| matches!(goal, Some(Goal::Blast { target, .. }) if *target == a.0);
+    up.iter()
+        .min_by(|a, b| {
+            let key = |a: &(u32, Vec3)| (passed(a.0), !on(a));
+            key(a)
+                .cmp(&key(b))
+                .then(a.1.distance(here).total_cmp(&b.1.distance(here)))
+        })
+        .copied()
 }
 
 /// Whether she may call support on `target`: not on one a call was
@@ -8143,6 +8425,11 @@ fn vehicle_at(game: &Game, i: usize) -> Option<Mat4> {
 
 /// And its forward speed (m/s).
 fn vehicle_state(game: &Game, i: usize) -> Option<(Mat4, f32)> {
+    // Headless it stands still at its spot, as for [`vehicle_at`].
+    #[cfg(test)]
+    if game.scene.world.is_none() {
+        return Some((vehicle_at(game, i)?, 0.0));
+    }
     let id = game.scene.vehicles.get(i)?.id?;
     let physics = &game.scene.world.as_ref()?.physics;
     Some((physics.vehicle_transform(id)?, physics.vehicle_speed(id)))
@@ -8902,6 +9189,18 @@ struct RoadWay {
 }
 
 impl RoadWay {
+    /// Heads for the next road point from `pos`: as [`next_head`] has it,
+    /// or with goods aboard as [`laden_head`] has it.
+    fn head_on(&mut self, pos: Vec3, skip: bool, laden: bool) {
+        let head = if laden { laden_head } else { next_head };
+        self.head = Some(head(&self.points, pos, self.head, skip));
+    }
+
+    /// Whether she heads for one of its points, not yet the place itself.
+    fn under_way(&self) -> bool {
+        self.head.is_some_and(|i| i < self.points.len())
+    }
+
     /// Found again: the place has moved [`ROAD_REPLAN`], or she has strayed
     /// that much farther from its points than she was when it was found; a way of no points (no road found)
     /// only once she has moved that far from where it was looked for, not
@@ -8949,6 +9248,68 @@ fn next_head(way: &[Vec3], pos: Vec3, head: Option<usize>, skip: bool) -> usize 
     }
 }
 
+/// The road point (by index) a vehicle with goods on it heads for on `way`
+/// from `pos`: the furthest within [`ROAD_AHEAD`] that lies straight along
+/// the road, no point between her and it more than [`LADEN_ROAD_SIDE`] off
+/// the line to it; so never over the ground inside a bend, as
+/// [`next_head`]'s can be (PirCon002, nightly 12-28: its rum was lost twice
+/// up the hillside inside a bend, up to 40 m off the road). `head`, `skip`
+/// and what is returned at the end are [`next_head`]'s. Bot tuning: nothing
+/// of the original's.
+fn laden_head(way: &[Vec3], pos: Vec3, head: Option<usize>, skip: bool) -> usize {
+    let flat = |p: Vec3| Vec2::new(p.x, p.z);
+    let here = flat(pos);
+    let off = |i: usize| flat(way[i]).distance(here);
+    let mut i = match head {
+        Some(i) => i + usize::from(skip),
+        None => (0..way.len())
+            .min_by(|&a, &b| off(a).total_cmp(&off(b)))
+            .unwrap_or(0),
+    };
+    // Come to, or gone by: past the line across the road there (halfway
+    // between the ways in and out of it, so not short of a corner).
+    let passed = |i: usize| {
+        let dir = |a: usize, b: usize| (flat(way[b]) - flat(way[a])).normalize_or_zero();
+        let before = if i > 0 { dir(i - 1, i) } else { Vec2::ZERO };
+        let after = if i + 1 < way.len() {
+            dir(i, i + 1)
+        } else {
+            Vec2::ZERO
+        };
+        off(i) < LADEN_ROAD_ARRIVE
+            || (off(i) < ROAD_ARRIVE && (here - flat(way[i])).dot(before + after) > 0.0)
+    };
+    while i < way.len() && passed(i) {
+        i += 1;
+    }
+    if i >= way.len() {
+        return way.len();
+    }
+    // How far `p` is off the straight line from `a` to `b`.
+    let beside = |p: Vec2, a: Vec2, b: Vec2| {
+        let line = b - a;
+        let t = ((p - a).dot(line) / line.length_squared().max(1e-6)).clamp(0.0, 1.0);
+        p.distance(a + line * t)
+    };
+    // The first point ahead of her own place on the road. Looked at from
+    // there, not from point `i`: that is what she already heads for, so
+    // the line would be let creep on round a bend a point at a time.
+    let (mut next, mut nearest) = (i, f32::INFINITY);
+    for k in (0..i).rev().take_while(|&k| off(k) <= ROAD_AHEAD) {
+        let d = beside(here, flat(way[k]), flat(way[k + 1]));
+        if d < nearest {
+            (next, nearest) = (k + 1, d);
+        }
+    }
+    (i + 1..way.len())
+        .take_while(|&j| {
+            off(j) <= ROAD_AHEAD
+                && (next..j).all(|k| beside(flat(way[k]), here, flat(way[j])) <= LADEN_ROAD_SIDE)
+        })
+        .last()
+        .unwrap_or(i)
+}
+
 /// Whether a hop from `from` to `to` would undo the last one (`hops`:
 /// from, to): back within [`OSCILLATE_NEAR`] of where it started, from
 /// within that of where it ended. The two places, if so; `None` without a
@@ -8977,6 +9338,20 @@ fn passes_again(last: Option<Vec3>, here: Vec3, moved: f32) -> bool {
 /// is (`on_road`) or isn't on her way by road already.
 fn keeps_to_road(on_road: bool, off: f32) -> bool {
     off >= if on_road { ROAD_UNTIL } else { ROAD_FROM }
+}
+
+/// Whether she goes by road to a place `off` metres away, flat, on her way
+/// by road `way` if she has one: with goods aboard, to that way's end, not
+/// over the ground from [`ROAD_UNTIL`] on.
+fn goes_by_road(way: Option<&RoadWay>, off: f32, laden: bool) -> bool {
+    (laden && way.is_some_and(RoadWay::under_way)) || keeps_to_road(way.is_some(), off)
+}
+
+/// Whether what she heads for, `straight` metres off, is near enough to go
+/// straight at. Not a laden truck's road point (`road_point`): on a bend
+/// that is often nearer, and what stands there is gone round all the same.
+fn straight_at_it(straight: f32, road_point: bool) -> bool {
+    straight < PLAN_FROM && !road_point
 }
 
 /// What she does about something the scripts wait for her to see.
@@ -9761,6 +10136,204 @@ mod tests {
         assert_eq!(next_head(&way, start, Some(3), true), way.len());
     }
 
+    // A road round the foot of a hill (invented), the hill inside its bend
+    // no steeper than a truck takes, as where PirCon002's rum was lost
+    // (nightly 12-28). She is taken along her way as `drive` steers for it:
+    // laden, she stays by the road; empty, she cuts over the hill (what a
+    // laden truck did too).
+    #[test]
+    fn a_laden_truck_keeps_to_the_road_round_a_hill() {
+        let hill = |x: f32, z: f32| {
+            let r = Vec2::new(x - 55.0, z - 55.0).length();
+            (0.3 * (45.0 - r)).max(0.0)
+        };
+        let n = 91;
+        let at = |i: u32| -20.0 + 2.0 * i as f32;
+        let ground: Vec<Vec3> = (0..n * n)
+            .map(|k| {
+                let (x, z) = (at(k % n), at(k / n));
+                Vec3::new(x, hill(x, z), z)
+            })
+            .collect();
+        let mut triangles = Vec::new();
+        for k in 0..n - 1 {
+            for i in 0..n - 1 {
+                let a = k * n + i;
+                triangles.push([a, a + n, a + 1]);
+                triangles.push([a + 1, a + n, a + n + 1]);
+            }
+        }
+        let mut physics = Physics::new();
+        let shape = m2_engine::CollisionShape::mesh(&ground, &triangles).unwrap();
+        physics.add_static(
+            StaticKey::Cell(1),
+            &shape,
+            Vec3::ZERO,
+            m2_math::glam::Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        // Along z = 0, then up x = 100 (its corner cut off a little).
+        let road: Vec<Vec3> = [
+            (0.0, 0.0),
+            (30.0, 0.0),
+            (60.0, 0.0),
+            (90.0, 0.0),
+            (100.0, 10.0),
+            (100.0, 40.0),
+            (100.0, 70.0),
+            (100.0, 100.0),
+            (100.0, 140.0),
+        ]
+        .map(|(x, z)| Vec3::new(x, 0.0, z))
+        .to_vec();
+        let mover = Mover {
+            cell: DRIVE_CELL,
+            steepest: ON_WHEELS,
+            wades: false,
+            skip: None,
+            afloat: None,
+        };
+        // How far up the hill and off the road she gets, and where to.
+        let drive = |laden: bool| {
+            let mut way = RoadWay {
+                goal: *road.last().unwrap(),
+                points: road.clone(),
+                head: None,
+                planned_at: Vec3::ZERO,
+            };
+            let (mut pos, mut up, mut off) = (Vec3::ZERO, 0f32, 0f32);
+            let mut route: Option<Route> = None;
+            for _ in 0..1000 {
+                way.head_on(pos, false, laden);
+                if !way.under_way() {
+                    break;
+                }
+                let to = way.points[way.head.unwrap()];
+                if route.as_ref().is_none_or(|r| r.goal != to) {
+                    route = Some(Route::plan_avoiding(&physics, mover, (pos, to), -50.0, &[]));
+                }
+                let ahead = LOOK_AHEAD + LADEN_SPEED * LOOK_TIME;
+                let (toward, _) = route.as_mut().unwrap().steer(pos, ahead);
+                let step = (toward - pos).with_y(0.0).clamp_length_max(1.0);
+                pos = (pos + step).with_y(hill(pos.x + step.x, pos.z + step.z));
+                up = up.max(pos.y);
+                let nearest = road
+                    .windows(2)
+                    .map(|w| {
+                        let (a, line) = (w[0], w[1] - w[0]);
+                        let p = pos.with_y(0.0);
+                        let t = ((p - a).dot(line) / line.length_squared()).clamp(0.0, 1.0);
+                        p.distance(a + line * t)
+                    })
+                    .fold(f32::INFINITY, f32::min);
+                off = off.max(nearest);
+            }
+            (up, off, pos)
+        };
+        let (up, off, end) = drive(true);
+        assert!(end.distance(*road.last().unwrap()) < 10.0, "got to {end}");
+        // The hill's foot (0.3 up) comes to the road: no farther up it than
+        // `LADEN_ROAD_SIDE` off the road there.
+        assert!(
+            up < 0.3 * LADEN_ROAD_SIDE && off < 6.0,
+            "laden: {up:.1} m up, {off:.1} m off"
+        );
+        let (up, off, _) = drive(false);
+        assert!(
+            up > 2.0 && off > 15.0,
+            "empty: {up:.1} m up, {off:.1} m off"
+        );
+    }
+
+    // Laden, she leaves her way by road only at its end; and the way to a
+    // road point close by is planned, round what she stuck on there.
+    #[test]
+    fn a_laden_truck_goes_by_road_to_the_roads_end() {
+        let mut way = RoadWay {
+            goal: Vec3::new(0.0, 0.0, 900.0),
+            points: vec![Vec3::ZERO, Vec3::new(0.0, 0.0, 880.0)],
+            head: Some(1),
+            planned_at: Vec3::ZERO,
+        };
+        assert!(goes_by_road(Some(&way), ROAD_UNTIL - 100.0, true));
+        assert!(!goes_by_road(Some(&way), ROAD_UNTIL - 100.0, false));
+        way.head = Some(2);
+        assert!(!goes_by_road(Some(&way), ROAD_UNTIL - 100.0, true));
+        assert!(!goes_by_road(None, ROAD_FROM - 1.0, true));
+        assert!(!straight_at_it(PLAN_FROM - 5.0, true));
+        assert!(straight_at_it(PLAN_FROM - 5.0, false));
+        assert!(!straight_at_it(PLAN_FROM + 5.0, false));
+    }
+
+    // Laden, a point is hers until she has come to it or gone by it: not
+    // short of a corner, though the road beyond is near; one passed over
+    // for want of headway is not gone back to.
+    #[test]
+    fn a_laden_trucks_road_point_is_kept_to_the_corner() {
+        let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let way = [p(0.0, 0.0), p(50.0, 0.0), p(100.0, 0.0), p(100.0, 60.0)];
+        assert_eq!(laden_head(&way, p(0.0, 0.0), None, false), 2);
+        assert_eq!(laden_head(&way, p(75.0, 2.0), Some(2), false), 2);
+        assert_eq!(laden_head(&way, p(95.0, 1.0), Some(2), false), 3);
+        // Gone by wide of it, round what stood there.
+        assert_eq!(laden_head(&way, p(110.0, 12.0), Some(2), false), 3);
+        assert_eq!(laden_head(&way, p(75.0, 2.0), Some(2), true), 3);
+        assert_eq!(laden_head(&way, p(100.0, 55.0), Some(3), false), way.len());
+        assert_eq!(laden_head(&way, p(75.0, 2.0), Some(3), true), way.len());
+        assert_eq!(laden_head(&[], p(0.0, 0.0), None, false), 0);
+    }
+
+    // Laden, her road point does not creep on round a bend, tick by tick: the
+    // road from her place on it to that point stays by the straight line,
+    // standing still and driving on. Round bends of closely set points, at
+    // several sizes (invented).
+    #[test]
+    fn a_laden_trucks_road_point_does_not_creep_round_a_bend() {
+        for (radius, apart) in [
+            (60.0f32, 2.0f32),
+            (60.0, 5.0),
+            (100.0, 5.0),
+            (100.0, 10.0),
+            (200.0, 5.0),
+        ] {
+            let on = |s: f32| {
+                let a = s / radius;
+                Vec3::new(radius * a.sin(), 0.0, radius * (1.0 - a.cos()))
+            };
+            let length = 1.5 * std::f32::consts::PI * radius;
+            let way: Vec<Vec3> = (0..=(length / apart) as usize)
+                .map(|i| on(i as f32 * apart))
+                .collect();
+            // How far the road from `s` along it to point `head` strays
+            // from the straight line there.
+            let strays = |s: f32, head: usize| {
+                let (from, line) = (on(s), way[head] - on(s));
+                (0..head)
+                    .filter(|&k| k as f32 * apart > s)
+                    .map(|k| (way[k] - from).cross(line).length() / line.length())
+                    .fold(0.0, f32::max)
+            };
+            // A little over: she drives on to a point once it is hers.
+            let most = LADEN_ROAD_SIDE + 0.1;
+            let mut head = None;
+            for _ in 0..60 {
+                head = Some(laden_head(&way, on(1.0), head, false));
+                let off = strays(1.0, head.unwrap());
+                assert!(off <= most, "standing, r {radius}, {apart} m: {off:.1} m");
+            }
+            let mut s = 1.0;
+            while s < length - 20.0 {
+                let next = laden_head(&way, on(s), head, false);
+                assert!(Some(next) >= head, "never back");
+                assert!(way[next].distance(on(s)) > 8.0, "ahead of her");
+                let off = strays(s, next);
+                assert!(off <= most, "driving, r {radius}, {apart} m: {off:.1} m");
+                head = Some(next);
+                s += 0.2;
+            }
+        }
+    }
+
     // b3f/b3h: the first road point, 317 m off over the ground, can't be
     // got to. Instead of a hop, the next road point becomes hers; once
     // none is left, hopping is back to the old recovery.
@@ -10373,13 +10946,281 @@ mod tests {
         assert!(gets_out(false, None));
     }
 
+    /// An empty vehicle standing at `at`, a tank's data under another kind
+    /// (no cannon).
+    fn an_empty_car(guid: u32, at: Vec3) -> crate::scene::ParkedVehicle {
+        let mut spec = crate::npc::tests::tank(Default::default());
+        spec.kind = "car".to_owned();
+        spec.muzzle = None;
+        crate::scene::ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: None,
+            wrecked: false,
+            guid: Some(guid),
+            spot: Some((guid, at, 0.0)),
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            mount_fired: Vec::new(),
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            gone: false,
+        }
+    }
+
+    fn a_mark(kind: &str, off: f32) -> Mark {
+        Mark {
+            target: 0x51,
+            kind: kind.into(),
+            name: "Made-up place".into(),
+            at: Vec3::Z * off,
+            alive: true,
+            mission: None,
+            secondary: false,
+        }
+    }
+
+    /// PirCon052 on the 12-28 nightly, on made-up places: 1.6 km to an
+    /// outpost on foot, with an empty jeep 27 m from where she set out. Far
+    /// off, she takes the nearest empty vehicle by her and drives; near, or
+    /// with none to be had, she walks as before. Bot behaviour, not the
+    /// game's.
+    #[test]
+    fn a_far_outpost_is_driven_to_in_an_empty_vehicle_by_her() {
+        let on_foot = Some(Goal::Reach {
+            target: 0x51,
+            at: Vec3::ZERO,
+        });
+        let walks = |g: &Option<Goal>| {
+            g.as_ref()
+                .zip(on_foot.as_ref())
+                .is_some_and(|(a, b)| a.same(b))
+        };
+        // The goal with cars at `cars` (metres off to a side), `with` done
+        // to them and the bot first.
+        type With<'a> = &'a dyn Fn(&mut Game, &mut Autoplay);
+        let goal = |off: f32, cars: &[f32], with: With<'_>| {
+            let mut game = on_foot_among(Vec::new());
+            for (&x, guid) in cars.iter().zip(0x82..) {
+                game.scene.vehicles.push(an_empty_car(guid, Vec3::X * x));
+            }
+            let mut auto = Autoplay::default();
+            with(&mut game, &mut auto);
+            auto.step(&mut game, &[a_mark("outpost", off)], &[], &[], 1.0 / 60.0);
+            auto.goal
+        };
+        let as_is: With<'_> = &|_, _| ();
+        assert_eq!(
+            goal(1600.0, &[90.0, 27.0, 60.0], as_is),
+            Some(Goal::Board(1))
+        );
+        // Kept to, once she has set out for it.
+        let set_out: With<'_> = &|_, a| a.goal = Some(Goal::Board(0));
+        assert_eq!(goal(1600.0, &[90.0, 27.0], set_out), Some(Goal::Board(0)));
+        // A short walk stays one, and so does one that going back for the
+        // vehicle would hardly shorten.
+        assert!(walks(&goal(RIDE_FOR - 5.0, &[10.0], as_is)));
+        assert!(walks(&goal(RIDE_FOR + 40.0, &[100.0], as_is)));
+        // None to be had: too far off, crewed, wrecked, a boat, or one that
+        // got her nowhere before.
+        assert!(walks(&goal(1600.0, &[], as_is)));
+        assert!(walks(&goal(1600.0, &[RIDE_FRESH + 5.0], as_is)));
+        let crewed: With<'_> = &|g, _| {
+            g.scene.vehicles[0].crew = vec![("seat_driver".into(), "A Driver".into())];
+        };
+        assert!(walks(&goal(1600.0, &[27.0], crewed)));
+        assert!(walks(
+            &goal(1600.0, &[27.0], &|g, _| g.scene.vehicles[0].wrecked = true)
+        ));
+        let boat: With<'_> = &|g, _| g.scene.vehicles[0].spec.kind = "boat".to_owned();
+        assert!(walks(&goal(1600.0, &[27.0], boat)));
+        assert!(walks(&goal(1600.0, &[27.0], &|_, a| a
+            .stalled_rides
+            .push(0))));
+        // At the wheel she goes on to it.
+        let driving: With<'_> = &|g, _| g.scene.player.as_mut().unwrap().driving = Some(0);
+        assert!(walks(&goal(1600.0, &[0.0, 27.0], driving)));
+    }
+
+    /// A vehicle that got her nowhere is not taken again, but the next one
+    /// in its slot is another vehicle: she takes that. Bot behaviour, not
+    /// the game's.
+    #[test]
+    fn a_vehicle_in_a_stalled_ones_slot_is_taken_to_a_far_outpost() {
+        let mut game = on_foot_among(Vec::new());
+        (game.scene.vehicles).push(an_empty_car(0x82, Vec3::X * 27.0));
+        let mut auto = Autoplay {
+            stalled_rides: vec![0],
+            ..Default::default()
+        };
+        let marks = [a_mark("outpost", 1600.0)];
+        auto.step(&mut game, &marks, &[], &[], 1.0 / 60.0);
+        assert!(matches!(auto.goal, Some(Goal::Reach { target: 0x51, .. })));
+        game.scene.vehicles[0].leave();
+        (game.scene).fill_slot_for_test(an_empty_car(0x83, Vec3::X * 27.0));
+        assert_eq!(game.scene.vehicles.len(), 1);
+        auto.step(&mut game, &marks, &[], &[], 1.0 / 60.0);
+        assert_eq!(auto.goal, Some(Goal::Board(0)));
+    }
+
+    /// GurCon005 on the 12-28 nightly, on made-up places: 3 km on foot to a
+    /// person to shoot. Far off she drives, whether they stand there yet or
+    /// not, and she gets out by the place. Bot behaviour, not the game's.
+    #[test]
+    fn a_far_person_to_shoot_is_driven_to_and_got_out_by() {
+        let game_with = |off: f32| {
+            let mut game = on_foot_among(Vec::new());
+            game.scene.vehicles.push(an_empty_car(0x82, Vec3::X * 27.0));
+            game.scene.people.npcs.push(crate::npc::Npc::new(
+                0,
+                &crate::npc::tests::rig(),
+                Vec3::Z * off,
+                0.0,
+                crate::npc::Brain::Post { facing: 0.0 },
+                Some(0x51),
+            ));
+            game
+        };
+        let shot = |off: f32| {
+            let (mut game, mut auto) = (game_with(off), Autoplay::default());
+            auto.step(&mut game, &[a_mark("destroy", off)], &[], &[], 1.0 / 60.0);
+            auto.goal
+        };
+        assert_eq!(shot(3000.0), Some(Goal::Board(0)));
+        assert_eq!(shot(RIDE_FOR - 5.0), Some(Goal::Shoot(0)));
+
+        // Nobody there yet: the same.
+        let nobody = |off: f32| {
+            let (mut game, mut auto) = (game_with(off), Autoplay::default());
+            game.scene.people.npcs.clear();
+            auto.test_spawns = vec![0x51];
+            auto.step(&mut game, &[a_mark("destroy", off)], &[], &[], 1.0 / 60.0);
+            auto.goal
+        };
+        assert_eq!(nobody(3000.0), Some(Goal::Board(0)));
+        let near = nobody(RIDE_FOR - 5.0);
+        assert!(
+            matches!(near, Some(Goal::Reach { target: 0x51, .. })),
+            "{near:?}"
+        );
+    }
+
+    /// At the wheel of a car at the origin.
+    fn in_a_car() -> Game {
+        let mut game = on_foot_among(Vec::new());
+        game.scene.vehicles.push(an_empty_car(0x82, Vec3::ZERO));
+        game.scene.player.as_mut().unwrap().driving = Some(0);
+        game
+    }
+
+    /// Her car put at `at`, her in it.
+    fn park_at(game: &mut Game, at: Vec3) {
+        game.scene.vehicles[0].spot = Some((0x82, at, 0.0));
+        stand_at(game, at);
+    }
+
+    /// Tick after tick by a place 150 m up where nobody stands yet: she
+    /// keeps to getting out, rolling on past it too, her goal the same, and
+    /// out of the car she doesn't get in again.
+    #[test]
+    fn by_a_high_place_with_nobody_there_she_gets_out_once() {
+        const DT: f32 = 1.0 / 60.0;
+        let mut game = in_a_car();
+        let mut auto = Autoplay {
+            test_spawns: vec![0x51],
+            ..Autoplay::default()
+        };
+        let mut mark = a_mark("destroy", 0.0);
+        mark.at = Vec3::new(0.0, 150.0, 200.0);
+        let marks = [mark];
+        let goes = |a: &Autoplay| matches!(a.goal, Some(Goal::Reach { target: 0x51, .. }));
+        for _ in 0..10 {
+            auto.step(&mut game, &marks, &[], &[], DT);
+            assert!(goes(&auto) && !auto.leave, "driving there: {:?}", auto.goal);
+        }
+        // By it, right below it, and rolled on past it.
+        let mut presses = 0;
+        for z in [200.0 - GET_OUT + 5.0, 198.0, 200.0 + GET_OUT + 20.0] {
+            park_at(&mut game, Vec3::Z * z);
+            for _ in 0..(2.0 * PRESS_GAP / DT) as usize {
+                let intent = auto.step(&mut game, &marks, &[], &[], DT);
+                assert!(goes(&auto) && auto.leave, "at {z}: {:?}", auto.goal);
+                presses += u32::from(intent.use_pressed);
+            }
+        }
+        assert!(presses >= 3, "{presses}");
+        game.scene.player.as_mut().unwrap().driving = None;
+        for _ in 0..10 {
+            auto.step(&mut game, &marks, &[], &[], DT);
+            assert!(goes(&auto) && !auto.leave, "out of it: {:?}", auto.goal);
+        }
+    }
+
+    /// Someone to deliver to or to use who is not there yet is driven up to
+    /// as before.
+    #[test]
+    fn only_a_person_to_shoot_is_waited_for_on_foot() {
+        let leaves = |kind: &str| {
+            let mut game = in_a_car();
+            let mut auto = Autoplay {
+                test_spawns: vec![0x51],
+                ..Autoplay::default()
+            };
+            let marks = [a_mark(kind, GET_OUT - 5.0)];
+            auto.step(&mut game, &marks, &[], &[], 1.0 / 60.0);
+            assert!(matches!(auto.goal, Some(Goal::Reach { target: 0x51, .. })));
+            auto.leave
+        };
+        assert!(leaves("destroy"));
+        assert!(!leaves("deliverable"));
+        assert!(!leaves(ACTION_KIND));
+    }
+
+    /// At a target 60 m up in a car without a cannon: out for a person, and
+    /// for a thing to blow up she drives on as she always did.
+    #[test]
+    fn below_a_high_target_she_gets_out_for_a_person_only() {
+        let at_it = |goal: Goal, target: Vec3| {
+            let mut game = in_a_car();
+            let mut auto = Autoplay {
+                goal: Some(goal),
+                pressed: PRESS_GAP + 1.0,
+                ..Autoplay::default()
+            };
+            // As left by a drive that came as near as it goes.
+            auto.arrived = Some(0.0);
+            auto.at_target_driving(&mut game, 0, target, 1.0 / 60.0)
+                .use_pressed
+        };
+        let high = Vec3::new(0.0, 60.0, 30.0);
+        let blast = |at: Vec3| Goal::Blast { target: 0x51, at };
+        assert!(at_it(Goal::Shoot(0), high));
+        assert!(!at_it(blast(high), high));
+        // Not from afar; and near either, as before.
+        let (far, near) = (Vec3::Z * (GET_OUT + 5.0), Vec3::Z * (GET_OUT - 5.0));
+        assert!(!at_it(Goal::Shoot(0), far));
+        assert!(at_it(Goal::Shoot(0), near));
+        assert!(at_it(blast(near), near));
+    }
+
     /// OilCon052 on the 12-28 nightly, on made-up places: driving, she goes
     /// to the outpost's flag, and by it she gets out, to call its soldiers in
     /// on foot; she sat in the vehicle there for 570 s. Bot behaviour, not
     /// the game's.
     #[test]
     fn she_gets_out_of_her_vehicle_by_an_outposts_flag() {
-        let goal_at = |off: f32, driving: bool, kind: Option<&str>| {
+        let goal_up = |off: f32, up: f32, driving: bool, kind: Option<&str>| {
             let mut backend = m2_render::NullBackend::new();
             let scene = crate::scene::Scene::new(&mut backend).unwrap();
             let mut game = Game::new(
@@ -10400,7 +11241,7 @@ mod tests {
                 target: 0x51,
                 kind: "outpost".into(),
                 name: "Made-up outpost".into(),
-                at: game.focus() + Vec3::new(0.0, 0.0, off),
+                at: game.focus() + Vec3::new(0.0, up, off),
                 alive: true,
                 mission: None,
                 secondary: false,
@@ -10409,8 +11250,11 @@ mod tests {
             auto.step(&mut game, &[flag], &[], &[], 1.0 / 60.0);
             auto.goal
         };
+        let goal_at = |off, driving, kind| goal_up(off, 0.0, driving, kind);
         let reach = |g: Option<Goal>| matches!(g, Some(Goal::Reach { target: 0x51, .. }));
         assert_eq!(goal_at(3.0, true, None), Some(Goal::GetOut));
+        // High over the ground she can drive on, too.
+        assert_eq!(goal_up(3.0, 20.0, true, None), Some(Goal::GetOut));
         assert!(reach(goal_at(FLAG_ON_FOOT + 5.0, true, None)));
         assert!(reach(goal_at(3.0, false, None)));
         // Not out of a helicopter in the air.
@@ -10682,6 +11526,132 @@ mod tests {
         assert!(may_strike(&[], 0xf9a92));
         assert!(!may_strike(&[0xf9a92], 0xf9a92));
         assert!(may_strike(&[0xf9a92], 0xf9aa3));
+    }
+
+    /// PmcCon003 on the 12-29 nightly, on made-up places: the anti-air
+    /// turned down the laser strike on its bunker, she spent her C4 on the
+    /// bunker and stood by it for 460 s. The guns that turn the strike down
+    /// are blown up first, the nearest one first and with no strike called
+    /// on them, and then the strike is called again. Bot behaviour, not the
+    /// game's.
+    #[test]
+    fn the_guns_that_stop_a_strike_are_blown_up_and_it_is_called_again() {
+        const DT: f32 = 1.0 / 60.0;
+        const BUNKER: u32 = 0x51;
+        let guns = [(0x62, Vec3::X * -40.0), (0x61, Vec3::X * 25.0)];
+        let mut game = on_foot_among(Vec::new());
+        game.scene.props.sturdy.insert(BUNKER);
+        // As she was there: her launcher spent, five of C4.
+        game.combat.launcher_rounds = Some(crate::combat::Rounds::of(0, 1));
+        game.combat.explosive = 1;
+        game.combat.charges = 5;
+        // Her own bomb, which she waits for, and the contract's.
+        game.support.items = vec![crate::support::Item {
+            kind: crate::support::Kind::SatelliteBomb,
+            count: 1,
+            free: true,
+        }];
+        game.support.set_stock(vec![crate::support::Stocked {
+            key: "bunkerbuster".into(),
+            name: "Bunker Buster".into(),
+            method: "Laser".into(),
+            count: 1,
+            free: true,
+            uncounted: false,
+            cash: 0,
+            fuel: 0,
+            busy: None,
+        }]);
+        let marks = [Mark {
+            target: BUNKER,
+            kind: "destroy".into(),
+            name: "Made-up bunker".into(),
+            at: Vec3::Z * 60.0,
+            alive: true,
+            mission: None,
+            secondary: false,
+        }];
+        let mut auto = Autoplay::default();
+        // A step of hers, her view turned as she turns it.
+        let tick = |auto: &mut Autoplay, game: &mut Game| {
+            let intent = auto.step(game, &marks, &[], &[], DT);
+            let p = game.scene.player.as_mut().unwrap();
+            p.yaw += intent.look.x;
+            p.pitch += intent.look.y;
+            intent.trigger
+        };
+        let on = |auto: &Autoplay| match auto.goal {
+            Some(Goal::Blast { target, .. }) => target,
+            _ => panic!("{:?}", auto.goal),
+        };
+        assert!((0..10).any(|_| tick(&mut auto, &mut game).support));
+        assert_eq!(on(&auto), BUNKER);
+        assert!(!auto.wants_anti_air());
+
+        auto.support_denied = true;
+        assert!(auto.wants_anti_air());
+        auto.anti_air = guns.to_vec();
+        tick(&mut auto, &mut game);
+        for (gun, at) in [guns[1], guns[0]] {
+            tick(&mut auto, &mut game);
+            assert_eq!(on(&auto), gun);
+            assert!(auto.wants_anti_air());
+            stand_at(&mut game, at + Vec3::Z * 3.0);
+            let mut thrown = false;
+            for _ in 0..300 {
+                let t = tick(&mut auto, &mut game);
+                assert!(!t.support, "a strike called on {gun:#x}");
+                assert_eq!(on(&auto), gun);
+                thrown |= t.throw;
+                if thrown {
+                    break;
+                }
+            }
+            assert!(thrown, "no C4 thrown at {gun:#x}");
+            stand_at(&mut game, at + Vec3::Z * (PLANT_SAFE + 1.0));
+            assert!(tick(&mut auto, &mut game).detonate);
+            // It blew up: the scripts take it off their list.
+            auto.anti_air.retain(|a| a.0 != gun);
+        }
+
+        stand_at(&mut game, Vec3::ZERO);
+        let wait = ((LASER_AGAIN + 1.0) / DT) as usize;
+        assert!((0..wait).any(|_| tick(&mut auto, &mut game).support));
+        assert_eq!(on(&auto), BUNKER);
+    }
+
+    /// Her own weapons, as before, where the strike was for such a gun
+    /// itself (AllCon003's), no gun is known, or it was for no mark; and
+    /// the gun she is on is kept to until it is passed over.
+    #[test]
+    fn only_other_guns_are_cleared_for_a_mark_and_one_at_a_time() {
+        let (near, far) = ((0x61, Vec3::X * 60.0), (0x62, Vec3::X * -80.0));
+        let up = [far, near];
+        let marks = [0x51, near.0].map(|target| Mark {
+            target,
+            kind: "destroy".into(),
+            name: "Made-up mark".into(),
+            at: Vec3::ZERO,
+            alive: true,
+            mission: None,
+            secondary: false,
+        });
+        assert!(clears_first(&up, &marks, 0x51));
+        assert!(!clears_first(&up, &marks, near.0));
+        assert!(!clears_first(&[], &marks, 0x51));
+        assert!(!clears_first(&up, &marks, 0x99));
+
+        let clear = |goal: &Option<Goal>, passed: &[u32]| {
+            gun_to_clear(&up, Vec3::ZERO, goal, |t| passed.contains(&t)).map(|a| a.0)
+        };
+        assert_eq!(clear(&None, &[]), Some(near.0));
+        let on_far = Some(Goal::Blast {
+            target: far.0,
+            at: far.1,
+        });
+        assert_eq!(clear(&on_far, &[]), Some(far.0));
+        assert_eq!(clear(&on_far, &[far.0]), Some(near.0));
+        assert_eq!(clear(&None, &[near.0, far.0]), Some(near.0));
     }
 
     // AllCon003 on #631's check: in the water by its third AA gun she
@@ -10976,19 +11946,151 @@ mod tests {
         swim(&mut game);
         auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
         assert_eq!(auto.landing, None, "turned back to the shore");
-        // On what other strikes bring down too, as before.
-        let (mut game, mut auto) = bunker_game("Building", far);
-        swim(&mut game);
-        auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
-        assert!(auto.landing.is_some());
         // In the call's reach she gets out, at a bank that is in it too.
         let (mut game, mut auto) = bunker_game("Bunker", 70.0);
         swim(&mut game);
         auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
         assert!(auto.landing.is_some());
-        assert!(swims_on(CALL_FROM.1 + 1.0, Some(10.0)));
-        assert!(swims_on(80.0, Some(CALL_FROM.1 + 1.0)) && swims_on(80.0, None));
-        assert!(!swims_on(80.0, Some(70.0)));
+        let reach = CALL_FROM.1;
+        assert!(swims_on(reach + 1.0, Some(10.0), reach));
+        assert!(swims_on(80.0, Some(reach + 1.0), reach) && swims_on(80.0, None, reach));
+        assert!(!swims_on(80.0, Some(70.0), reach));
+    }
+
+    /// A target 24 m wide that any strike brings down on an island, its
+    /// shore 60 m from the middle, 4 m of water round it, and the bank she
+    /// comes from (+z) 180 m off it, where she stands 3 m from the edge.
+    fn island_game() -> (Game, Autoplay) {
+        use m2_engine::CollisionShape;
+        let (mut game, auto) = bunker_game("Building", 183.0);
+        game.support.set_stock(vec![crate::support::Stocked {
+            key: "VzaCon01_SatBomb".into(),
+            count: 1,
+            ..Default::default()
+        }]);
+        let physics = &mut game.scene.world.as_mut().unwrap().physics;
+        // In place of its flat ground: the seabed, the island and the bank,
+        // each shore a beach down to the bed, 1 in 4.
+        physics.remove_static(StaticKey::Cell(1));
+        let bed = WATERLINE - 4.0;
+        let strip = |z: [f32; 2], y: [f32; 2]| {
+            let v = |x: f32, i: usize| Vec3::new(x, y[i], z[i]);
+            CollisionShape::mesh(
+                &[v(-300.0, 0), v(-300.0, 1), v(300.0, 1), v(300.0, 0)],
+                &[[0, 1, 2], [0, 2, 3]],
+            )
+            .unwrap()
+        };
+        let top = BUNKER_AT.y;
+        let strips = [
+            strip([-300.0, 60.0], [top, top]),
+            strip([60.0, 80.0], [top, bed]),
+            strip([80.0, 160.0], [bed, bed]),
+            strip([160.0, 180.0], [bed, top]),
+            strip([180.0, 400.0], [top, top]),
+        ];
+        for (k, s) in strips.iter().enumerate() {
+            let key = StaticKey::Cell(10 + k as u32);
+            physics.add_static(key, s, Vec3::ZERO, Quat::IDENTITY);
+        }
+        physics.set_water(WATERLINE);
+        physics.step(1.0 / 60.0);
+        (game, auto)
+    }
+
+    /// Plays [`Autoplay::strike`] until it calls, `seconds` at most: whether
+    /// it did, and her distances (z) from the target's middle, a tick each,
+    /// with whether she swam.
+    fn play_strike(game: &mut Game, auto: &mut Autoplay, seconds: u32) -> (bool, Vec<(f32, bool)>) {
+        let dt = 1.0 / 60.0;
+        let mut way = Vec::new();
+        for _ in 0..seconds * 60 {
+            auto.clock += dt;
+            let intent = auto.strike(game, BUNKER_AT, dt);
+            if intent.trigger.support {
+                return (true, way);
+            }
+            let physics = &game.scene.world.as_ref().unwrap().physics;
+            let p = game.scene.player.as_mut().unwrap();
+            p.update(physics, intent, dt);
+            way.push((p.character.position.z, p.swimming()));
+        }
+        (false, way)
+    }
+
+    /// GurCon001, two nights running: its fortress on an island, she
+    /// stepped into the water, was turned back to the bank she came from
+    /// and tried again, 557 m short.
+    #[test]
+    fn a_strike_target_across_the_water_is_swum_to() {
+        let (mut game, mut auto) = island_game();
+        let (called, way) = play_strike(&mut game, &mut auto, 90);
+        let end = way.last().unwrap();
+        assert!(called, "never called: at {end:?}");
+        assert!(end.0 < CALL_FROM.1 && !end.1, "{end:?}");
+        assert!(way.iter().any(|w| w.1), "never swam");
+        assert!(auto.hops.is_empty(), "hopped: {:?}", auto.hops);
+        // Once swimming she never stands again but on the island's side.
+        let swam = way.iter().skip_while(|w| !w.1);
+        for w in swam {
+            assert!(w.1 || w.0 < 90.0, "back on the bank: {w:?}");
+        }
+    }
+
+    /// The bank by her in the call's reach is the right way: out there, no
+    /// swim across. So it is where the target lies outside her bounds.
+    #[test]
+    fn by_a_bank_in_reach_of_a_strike_target_she_leaves_the_water() {
+        let (mut game, mut auto) = island_game();
+        // 85 m off, swimming off the island's beach.
+        let start = Vec3::new(0.0, WATERLINE, 85.0);
+        game.scene.player.as_mut().unwrap().character.position = start;
+        game.scene.player.as_mut().unwrap().landed = true;
+        swim(&mut game);
+        auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+        let out = auto.landing.expect("not out of the water");
+        assert!(out.with_y(0.0).length() < 85.0, "{out}");
+        let (called, way) = play_strike(&mut game, &mut auto, 30);
+        let end = way.last().unwrap();
+        assert!(called && !end.1, "still in the water: {end:?}");
+        assert!(auto.hops.is_empty());
+
+        // By the bank she came from, bounds round it keeping her there.
+        let (mut game, mut auto) = island_game();
+        let p = game.scene.player.as_mut().unwrap();
+        p.character.position = Vec3::new(0.0, WATERLINE, 155.0);
+        swim(&mut game);
+        let h = 60.0;
+        auto.keep = vec![Keep {
+            guid: 1,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: vec![[-h, -h], [h, -h], [h, h], [-h, h]],
+            },
+            centre: [0.0, 190.0],
+            yaw: 0.0,
+        }];
+        auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+        let out = auto.landing.expect("held in the water");
+        assert!(out.z > 160.0, "{out}");
+    }
+
+    /// With a laser in the menu the call reaches further ([`LASER_FROM`]):
+    /// she gets out at a bank within that, and swims on from beyond it.
+    #[test]
+    fn a_lasers_longer_reach_counts_for_a_swimmer() {
+        for (key, out) in [("Practice Laser", true), ("VzaCon01_SatBomb", false)] {
+            let (mut game, mut auto) = bunker_game("Building", 110.0);
+            game.support.set_stock(vec![crate::support::Stocked {
+                key: key.into(),
+                count: 1,
+                ..Default::default()
+            }]);
+            swim(&mut game);
+            auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+            assert_eq!(auto.landing.is_some(), out, "{key}");
+        }
     }
 
     /// The beam ends on the bunker's front, 20 m from its middle, and the
@@ -11737,6 +12839,7 @@ mod tests {
             key: None,
             round: 10.0,
             kind: 0,
+            hers: true,
         };
         let eye = Vec3::new(2616.6, 23.8, -981.4);
         let statue = Vec3::new(2687.0, -12.9, -1039.8);
@@ -11747,9 +12850,161 @@ mod tests {
             &[strike(roof), strike(near_it), strike(far_off)],
             eye,
             statue,
+            true,
         );
         assert_eq!(got, 1);
-        assert_eq!(short_strikes(&[], eye, statue), 0);
+        assert_eq!(short_strikes(&[], eye, statue, true), 0);
+    }
+
+    /// PmcCon034 on bf71552c: her rounds at a statue met a palm tree a
+    /// little past half way, and none counted as short.
+    #[test]
+    fn rounds_into_a_palm_past_half_way_strike_short() {
+        let eye = Vec3::new(2611.5, 23.7, -988.0);
+        let statue = Vec3::new(2658.0, -12.9, -1080.8);
+        let short_by = |hers, at: Vec3, key, put_up| {
+            let strike = crate::combat::Strike {
+                at,
+                damage: 90.0,
+                key: Some(key),
+                round: 90.0,
+                kind: 0,
+                hers,
+            };
+            short_strikes(&[strike], eye, statue, put_up)
+        };
+        let short = |at, key, put_up| short_by(true, at, key, put_up);
+        let palm = eye.lerp(statue, 0.52);
+        let tree = StaticKey::Object(1);
+        assert_eq!(short(palm, tree, true), 1);
+        // As far off her line as the run's may have been.
+        let aside = (statue - eye).cross(Vec3::Y).normalize();
+        assert_eq!(short(palm + aside * 1.2, tree, true), 1);
+        // A soldier's, there or right by her.
+        assert_eq!(short_by(false, palm, tree, true), 0);
+        assert_eq!(short_by(false, eye + Vec3::X * 5.0, tree, true), 0);
+        assert_eq!(short(eye + Vec3::X * 5.0, tree, true), 1);
+        // Off her line, by the statue, on the ground or another target, or
+        // of a target that may be the island's object itself.
+        assert_eq!(short(palm + aside * 3.0, tree, true), 0);
+        assert_eq!(short(eye.lerp(statue, 0.99), tree, true), 0);
+        assert_eq!(short(palm, StaticKey::Cell(1), true), 0);
+        assert_eq!(short(palm, StaticKey::Entity(1), true), 0);
+        assert_eq!(short(palm, tree, false), 0);
+    }
+
+    /// PmcCon034 on bf71552c: a palm tree took every round at the nearest
+    /// statue, and bonus statues hidden from her roof came due again every
+    /// few seconds and drew her off it before [`RIFLE_TRY`] was up: the
+    /// statues beyond, in plain sight, were never shot at.
+    #[test]
+    fn a_target_behind_a_palm_does_not_keep_her_from_those_beyond() {
+        use m2_engine::CollisionShape;
+        const BEHIND: u32 = 1;
+        const BEYOND: u32 = 2;
+        const BONUS: [u32; 4] = [3, 4, 5, 6];
+        let hash = m2_assets::name_hash;
+        let mut index = m2_engine::WorldIndex::default();
+        let db = &mut index.template_db;
+        db.damage = Some(m2_engine::tuning::DamageTable::from_cells(
+            vec![hash("Target")],
+            vec![hash("Bullet")],
+            vec![1.0],
+        ));
+        db.modifiers.insert(1, hash("Target"));
+        let durability = m2_engine::durability::Durability {
+            health: 10.0,
+            invincible: false,
+            collapse: None,
+            burn: None,
+        };
+        db.durability.insert(1, durability);
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        let mut put = |key, half: Vec3, at: Vec3| {
+            let shape = CollisionShape::cuboid(half);
+            (world.physics).add_static(StaticKey::Cell(key), &shape, at, Quat::IDENTITY);
+        };
+        // Her roof, 20 m up, and what hides the bonus statues from it.
+        put(1, Vec3::new(4.0, 10.0, 4.0), Vec3::Y * 10.0);
+        put(2, Vec3::new(1.0, 30.0, 30.0), Vec3::new(-30.0, 0.0, 0.0));
+        world.physics.step(1.0 / 60.0);
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(
+            scene,
+            crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z),
+        );
+        game.scene.world = Some(world);
+        let mut marks = Vec::new();
+        let mut stand = |target: u32, at: Vec3| {
+            let half = Vec3::new(0.4, 1.0, 0.4);
+            (game.scene.props).show_box_for_test(target, at, 1, (-half, half));
+            marks.push(Mark {
+                target,
+                kind: "destroy".into(),
+                name: format!("statue {target}"),
+                at,
+                alive: true,
+                mission: None,
+                secondary: false,
+            });
+        };
+        stand(BEHIND, Vec3::new(0.0, 1.0, 100.0));
+        stand(BEYOND, Vec3::new(40.0, 1.0, 110.0));
+        for (i, b) in BONUS.into_iter().enumerate() {
+            stand(b, Vec3::new(-60.0, 1.0, i as f32));
+        }
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.character.position.y = 20.0;
+        p.landed = true;
+        game.scene.player = Some(p);
+        game.on_foot = true;
+        // Her rifle alone, as the contract has it.
+        game.combat.launcher_rounds = None;
+        let objectives = ["Destroy targets (0/6)".to_owned()];
+        let mut auto = Autoplay {
+            keep: vec![Keep {
+                centre: [0.0, 0.0],
+                ..square(3.5)
+            }],
+            ..Autoplay::default()
+        };
+        let (mut last, mut palm) = (f32::MIN, 0);
+        // The bonus statues come one by one, as the scripts' trucks do.
+        for i in 0..(200 * 30) {
+            let now = i as f32 / 30.0;
+            let up = 2 + ((now / 4.0) as usize).min(BONUS.len());
+            let intent = auto.step(&mut game, &marks[..up], &objectives, &[], 1.0 / 30.0);
+            let p = game.scene.player.as_mut().unwrap();
+            p.yaw += intent.look.x;
+            p.pitch += intent.look.y;
+            let eye = p.eye();
+            game.combat.struck.clear();
+            // An aimed round about every 1.5 s, as with her rifle there.
+            if !intent.trigger.fire || now - last < 1.5 {
+                continue;
+            }
+            last = now;
+            match auto.goal {
+                Some(Goal::Blast { target: BEYOND, .. }) => {
+                    assert!(palm >= SHORT_GIVE_UP, "the nearest first");
+                    return;
+                }
+                Some(Goal::Blast { target: BEHIND, at }) => {
+                    palm += 1;
+                    game.combat.struck.push(crate::combat::Strike {
+                        at: eye.lerp(at, 0.52),
+                        damage: 90.0,
+                        key: Some(StaticKey::Object(1)),
+                        round: 90.0,
+                        kind: hash("Bullet"),
+                        hers: true,
+                    });
+                }
+                _ => {}
+            }
+        }
+        panic!("never shot at the one beyond; {palm} rounds into the palm");
     }
 
     /// #814's 11-27 check: the boulder she wedged on (object 42914, its

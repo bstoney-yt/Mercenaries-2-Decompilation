@@ -225,6 +225,33 @@ pub fn aim(
     p
 }
 
+/// Where a mounted gun's round is aimed when its gunner's aim has wandered
+/// from `laid` (where the gun is laid) to `wandered`, `aim_ai` its weapon's
+/// `MaxAimAngleAi`, radians.
+///
+/// From the 360 code: the turret is given the point before the wander
+/// (0x822C95D8 posts its own +0x0) and the weapon the point after it
+/// (0x822CB030). The shot loop (0x82283A10) sends an AI's round at the
+/// weapon's point, turned back toward the barrel to `MaxAimAngleAi` when it
+/// is further off (0x823F8D90 keeps the cosine), and straight along the
+/// barrel when that angle is 0: such a gun shows no wander. Inferred: the
+/// barrel is taken as laid on `laid`, seen from `from`.
+pub fn mounted_aim(from: Vec3, laid: Vec3, wandered: Vec3, aim_ai: f32) -> Vec3 {
+    if aim_ai <= 0.0 {
+        return laid;
+    }
+    let to = wandered - from;
+    let (Some(barrel), Some(way)) = ((laid - from).try_normalize(), to.try_normalize()) else {
+        return wandered;
+    };
+    let off = barrel.angle_between(way);
+    if off <= aim_ai {
+        return wandered;
+    }
+    let held = barrel + (way - barrel) * (aim_ai / off);
+    from + held.normalize_or(barrel) * to.length()
+}
+
 /// 0x822C9250's three lines of sight, tried once a second: from the middle
 /// of its eye (`eye`) to the middle of its target, and crosswise from
 /// `own` either side of the eye (half the smaller side of its box) to
@@ -488,6 +515,18 @@ mod tests {
         assert!((h - 19.6).abs() < 1.0, "{h}");
         assert_eq!(drop(Vec3::Z * 200.0, 100.0, 0.0), Some(0.0));
         assert!(drop(Vec3::Z * 5000.0, 100.0, 9.81).is_none());
+    }
+
+    // 0x82283A10: a round goes at the wandered point, no further off the
+    // barrel than `MaxAimAngleAi`, and along the barrel when that is 0.
+    #[test]
+    fn a_mounted_guns_wander_is_held_to_its_ai_angle() {
+        let (laid, off) = (Vec3::Z * 40.0, Vec3::new(2.0, 0.0, 40.0));
+        assert_eq!(mounted_aim(Vec3::ZERO, laid, off, 0.0), laid);
+        assert_eq!(mounted_aim(Vec3::ZERO, laid, off, 0.2), off);
+        let held = mounted_aim(Vec3::ZERO, laid, off, 0.02);
+        let turned = held.angle_between(Vec3::Z);
+        assert!((turned - 0.02).abs() < 1e-3 && held.x > 0.0, "{turned}");
     }
 
     #[test]

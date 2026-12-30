@@ -49,12 +49,12 @@ use m2_game::hud::ObjectiveMessage;
 use m2_game::layers::LayerOp;
 use m2_game::mission::{GameData, Mission, PLAYER};
 use m2_game::vehicle_state::VehicleCommand;
-use m2_math::glam::{Quat, Vec3};
+use m2_math::glam::{Quat, Vec3, Vec3Swizzles};
 
 use crate::combat::{self, Weapon};
 use crate::config::Config;
 use crate::flights::{Copter, Leaves, Load, Seated, exit_point};
-use crate::game::{Game, Put, get_out, place};
+use crate::game::{Game, Put, RAISED_AFTER, RAISED_NEAR, get_out, place};
 use crate::gamehud::{HudCall, Plain, RadarRegion};
 use crate::hero::Hero;
 use crate::ridehijack::{self, RideHijack};
@@ -1519,6 +1519,8 @@ pub struct MissionLink {
     skip_to: Option<(String, bool)>,
     /// The job `--skip-to` names, followed as she takes it on.
     job: Option<crate::jobs::JobRun>,
+    /// What the scripts' streaming wait is held by, for the log.
+    stream_wait: StreamWait,
     /// Skipped there: ticks left to find where the scripts' new game
     /// spawns her ([`spawn_point`]) and put her there.
     spawn_tries: u32,
@@ -1698,6 +1700,12 @@ pub(crate) struct Fleet {
     riding: Option<u32>,
     /// Steps to the next look for vehicles near her.
     look: u32,
+    /// In the scripts' streaming wait: how often she had been put somewhere
+    /// at the last look ([`Fleet::look_in_wait`]).
+    waited: Option<u32>,
+    /// The script clock's time each vehicle now loading was asked for, for
+    /// the log.
+    asked: HashMap<u32, f64>,
     /// The one she was driving when the scripts moved it: she gets back in
     /// once it is placed again.
     reenter: Option<u32>,
@@ -1709,6 +1717,9 @@ pub(crate) struct Fleet {
     /// seated). They get out at its exits
     /// ([`crate::flights::Flights::passenger_exit`]).
     pub(crate) passengers: HashMap<u32, (u32, Seated)>,
+    /// Who sat down last in a vehicle's seat (hashed), of those in
+    /// `passengers`: the seat is theirs, not that of one they put out.
+    sitting: HashMap<(u32, u32), u32>,
     /// The people's orders ([`crate::orders`]).
     orders: crate::orders::Orders,
     /// Those given a goal nobody here can carry out: it fails.
@@ -1729,6 +1740,10 @@ pub(crate) struct Fleet {
     /// player: an outpost counts her among its rushers), and where it is:
     /// her goal is done once she stands within [`GOAL_REACH`] of it.
     player_goal: Option<(u32, Vec3)>,
+    /// Vehicles waiting for a floor under them with her near and nothing
+    /// still loading, by the scripts' time since when
+    /// ([`crate::game::RAISED_AFTER`]).
+    floorless: HashMap<u32, f64>,
 }
 
 impl std::fmt::Debug for MissionLink {
@@ -1823,6 +1838,7 @@ impl MissionLink {
             unmarked: Vec::new(),
             unmarked_for: 0.0,
             vehicles: Fleet::default(),
+            stream_wait: StreamWait::default(),
             vehicle_faction: None,
             out_for: 0.0,
             squads: None,
@@ -3295,6 +3311,7 @@ impl MissionLink {
             for (g, copter) in scene.flights.take_taken() {
                 mission.set_winched(g, Some(copter));
             }
+            scene.flights.tell_slipped(mission);
             for (pilot, done) in scene.flights.take_picked() {
                 mission.goal_ended(pilot, done);
             }
@@ -5063,6 +5080,10 @@ impl MissionLink {
                     if sturdy.contains(g) {
                         eprintln!("mission: target {g:#x} is brought down");
                     }
+                    if falls_to_another(game, mission, &self.blasts, ram, (*g, *at), wrecked) {
+                        continue;
+                    }
+                    let props = &game.scene.props;
                     // Her blast, ram or the bomb she called in.
                     match hero {
                         Some(h) => mission.kill_by(*g, h),
@@ -5102,7 +5123,9 @@ impl MissionLink {
                 check.tick(game, mission, STEP);
             }
             self.blasts.clear();
+            game.combat.others_went_off.clear();
             game.destruction.brought_down.clear();
+            game.destruction.brought_down_by_others.clear();
             // The scripts heal her and watch her health.
             game.combat.scripted_health = true;
             if std::mem::take(&mut game.combat.revived) {
@@ -5313,6 +5336,10 @@ impl MissionLink {
             homing_to_scripts(game, mission, &mut self.homing_rounds);
             crate::spans::time("scripts: lua", || mission.tick(f64::from(STEP)));
             game.stopped = mission.world_stopped();
+            let waking = mission.world().borrow().wake_queue.len();
+            if let Some(line) = self.stream_wait.step(game, waking, STEP) {
+                eprintln!("{line}");
+            }
             for (phase, took) in m2_game::tick_phases::take() {
                 crate::spans::add(phase, took);
             }
@@ -5735,17 +5762,8 @@ impl MissionLink {
                     );
                     mission.object_state_changed(g, machine, state);
                 }
-                // An explosion the scripts spawn (a mine's, a bunker
-                // buster's two stages) goes off there.
-                if let Command::Spawn { what, position, .. } = &c
-                    && let Some(blast) = game
-                        .scene
-                        .world
-                        .as_ref()
-                        .and_then(|w| crate::mines::explosion_blast(&w.index.template_db, what))
-                {
-                    eprintln!("mission: the scripts set off {what} at {position:.1?}");
-                    game.combat.set_off(Vec3::from(*position), Some(blast));
+                if let Command::Spawn { what, position, .. } = &c {
+                    crate::mines::spawned(game, what, Vec3::from(*position));
                 }
                 if c == Command::Notify("Pg.ContractCompleted".into()) {
                     self.completed = Some(0.0);
@@ -6930,6 +6948,19 @@ impl MissionLink {
         support_denials(mission.lua()).0
     }
 
+    /// The anti-air up that the scripts' last refused support call was
+    /// refused for ([`ANTI_AIR`]), each with where it is, for the autoplay.
+    pub fn anti_air(&self) -> Vec<(u32, Vec3)> {
+        let State::Running(m) = &self.state else {
+            return Vec::new();
+        };
+        let w = m.world().borrow();
+        anti_air_up(m.lua())
+            .into_iter()
+            .filter_map(|g| Some((g, Vec3::from(w.objects.get(&g)?.position))))
+            .collect()
+    }
+
     /// The names of the events the scripts wait for the game to post
     /// (`"PDA Open"`).
     pub fn awaited(&self) -> Vec<String> {
@@ -7672,6 +7703,17 @@ fn radar_views(
         .collect()
 }
 
+/// Whether `guid`, waiting for a floor under it, is to be put without one:
+/// it has had her `near` with nothing still loading for [`RAISED_AFTER`]
+/// ([`Put::Raised`]). `since` keeps from when; `now` is the scripts' time.
+fn no_floor_comes(since: &mut HashMap<u32, f64>, guid: u32, near: bool, now: f64) -> bool {
+    if !near {
+        since.remove(&guid);
+        return false;
+    }
+    now - *since.entry(guid).or_insert(now) >= RAISED_AFTER
+}
+
 impl Fleet {
     /// The vehicles' seats the scripts sat someone in ([`Game::script_seats`]).
     fn script_seats(&self) -> HashSet<(u32, u32)> {
@@ -7683,6 +7725,18 @@ impl Fleet {
             .collect()
     }
 
+    /// `guid` sits down in `seat` (hashed) of `vehicle`, in place of anyone there.
+    pub(crate) fn sits(&mut self, guid: u32, vehicle: u32, seat: u32) {
+        self.passengers.insert(guid, (vehicle, Seated::Seat(seat)));
+        self.sitting.insert((vehicle, seat), guid);
+    }
+
+    /// Whether somebody else has `guid`'s seat `at` (vehicle, seat) by now.
+    fn seat_taken(&self, guid: u32, at: (u32, u32)) -> bool {
+        let there = Some(&(at.0, Seated::Seat(at.1)));
+        (self.sitting.get(&at)).is_some_and(|g| *g != guid && self.passengers.get(g) == there)
+    }
+
     /// `guid`'s goal cannot be carried out, for `why`: it fails, and the
     /// next of theirs starts.
     fn refuse(&mut self, guid: u32, why: &str) {
@@ -7690,10 +7744,25 @@ impl Fleet {
         self.refused.push(guid);
     }
 
+    /// In the scripts' streaming wait (`wait` says how often she has been
+    /// put somewhere; none outside it) the vehicles near her are looked for
+    /// at once, as it begins and after each move: the wait lasts until
+    /// those have loaded, so they are asked for before it can end. Invented,
+    /// as the looks are.
+    fn look_in_wait(&mut self, wait: Option<u32>) {
+        if wait.is_some() && wait != self.waited {
+            self.look = 0;
+        }
+        self.waited = wait;
+    }
+
     /// Keeps the scripts' vehicles and the island's in step: loads those
     /// near the player, places them where the scripts say, tells the
     /// scripts where they went, which one she is in, and which are wrecked.
     fn sync(&mut self, game: &mut Game, mission: &mut Mission, quarry: &[u32]) {
+        let (focus, now) = (game.focus(), mission.now());
+        let waits = |v: &crate::scene::ParkedVehicle| v.id.is_none() && v.guid.is_some();
+        let loaded = game.scene.vehicles.iter().any(waits) && !game.place_loading();
         let Some(world) = &mut game.scene.world else {
             return;
         };
@@ -7733,6 +7802,16 @@ impl Fleet {
                             let flown = v.spec.is_helicopter() && game.gunships.owns(g);
                             let put = match turn {
                                 Some(q) if flown => Put::Flown(q),
+                                Some(q)
+                                    if no_floor_comes(
+                                        &mut self.floorless,
+                                        g,
+                                        loaded && at.xz().distance(focus.xz()) <= RAISED_NEAR,
+                                        now,
+                                    ) =>
+                                {
+                                    Put::Raised(q)
+                                }
                                 Some(q) => Put::Authored(q),
                                 None => Put::Given,
                             };
@@ -7742,6 +7821,7 @@ impl Fleet {
                             {
                                 return false;
                             }
+                            self.floorless.remove(&g);
                             // For `--parked-settle-check`.
                             if !v.spec.is_boat() && !flown {
                                 let given = turn.is_none();
@@ -7771,6 +7851,16 @@ impl Fleet {
         }
         if seated {
             game.scripts_seated = true;
+        }
+        for v in game.scene.vehicles.iter().filter(|v| v.id.is_some()) {
+            if let Some(asked) = v.guid.and_then(|g| self.asked.remove(&g)) {
+                eprintln!(
+                    "mission vehicle {:#x}: in the world at t={:.1}, {:.1} s after it was asked for",
+                    v.guid.unwrap_or(0),
+                    mission.now(),
+                    mission.now() - asked
+                );
+            }
         }
         for (g, at, turn, given) in as_authored {
             // Its first steps logged as an island vehicle's are (the
@@ -7860,6 +7950,7 @@ impl Fleet {
                 w.flipped.remove(&g);
             }
         }
+        self.look_in_wait(mission.world_stopped().then_some(game.placements));
         if self.look > 0 {
             self.look -= 1;
             return;
@@ -7945,6 +8036,7 @@ impl Fleet {
                     let ruin = game.scene.ruins.contains(&g);
                     let v = &mut game.scene.vehicles[i];
                     v.take_for_scripts(g, crew.as_ref(), ruin);
+                    crate::scene::seat_boarded(&mut v.crew, game.scene.boarded.remove(&g));
                     eprintln!(
                         "mission vehicle {g:#x}: the layers' {}, taken over",
                         v.spec.label
@@ -7956,9 +8048,59 @@ impl Fleet {
                         "mission vehicle {g:#x}: the layers' still loading, theirs as it loads"
                     );
                 }
-                crate::scene::ScriptsFind::Nothing => game.scene.load_vehicle(g, models),
+                crate::scene::ScriptsFind::Nothing => {
+                    self.asked.insert(g, mission.now());
+                    game.scene.load_vehicle(g, models);
+                }
             }
         }
+    }
+}
+
+/// How long the scripts' streaming wait has lasted and what still loaded
+/// meanwhile, seconds, for one log line as it ends.
+#[derive(Debug, Default)]
+struct StreamWait {
+    whole: f32,
+    /// Props near her and the world's pieces.
+    place: f32,
+    models: f32,
+    waking: f32,
+}
+
+impl StreamWait {
+    fn step(&mut self, game: &Game, waking: usize, dt: f32) -> Option<String> {
+        if !game.stopped {
+            let w = std::mem::take(self);
+            return (w.whole > 0.0).then(|| {
+                format!(
+                    "streaming wait: over after {:.1} s; loading meanwhile: props and world \
+                     pieces {:.1} s, vehicles' and people's models {:.1} s, objects to wake \
+                     {:.1} s; {} models still to come",
+                    w.whole,
+                    w.place,
+                    w.models,
+                    w.waking,
+                    game.scene.models_coming()
+                )
+            });
+        }
+        let counts = game.scene.props.counts();
+        let pieces = (game.scene.world.as_ref()).map_or(0, |w| w.stats().pending);
+        self.whole += dt;
+        for (sum, on) in [
+            (
+                &mut self.place,
+                counts.loading + counts.waiting_near + pieces > 0,
+            ),
+            (&mut self.models, game.models_loading()),
+            (&mut self.waking, waking > 0),
+        ] {
+            if on {
+                *sum += dt;
+            }
+        }
+        None
     }
 }
 
@@ -8335,6 +8477,7 @@ if not rawget(s, "__m2_denials") then
         local calls = rawget(_G, "__m2_hud_call_count")
         local why = tostring((...) or "")
         rawset(s, "__m2_denied", why)
+        rawset(s, "__m2_denied_for", why)
         local r = f(...)
         if rawget(_G, "__m2_hud_call_count") ~= calls then rawset(s, "__m2_denied", nil) end
         return r
@@ -8349,6 +8492,45 @@ fn support_denials(lua: &mlua::Lua) -> (u32, Option<String>) {
         .set_name("=support denials")
         .eval()
         .unwrap_or((0, None))
+}
+
+/// The guids of the anti-air that makes the scripts refuse what they last
+/// refused ([`SUPPORT_DENIALS`]' reason). From the game's scripts
+/// (Recovered): `MrxSupport.tAA` holds a count by level name and, by guid, a
+/// table with its `level` for each hostile gun up (`AddAntiAir` line 647,
+/// `RemoveAntiAir` line 690); `TestAALevel` (line 711) refuses for guns of
+/// the level tested, and for "medium" ones too where that is "basic". The
+/// reason given is that level, or "aa" from the laser designator, whose
+/// level is "medium". Any other reason ("fuel", "nodrop") is no gun's.
+const ANTI_AIR: &str = r#"
+local s = rawget(_G, "MrxSupport")
+local t = type(s) == "table" and rawget(s, "tAA")
+local level = type(s) == "table" and rawget(s, "__m2_denied_for")
+if type(t) ~= "table" or not level then return {} end
+level = string.lower(level)
+if level == "aa" then level = "medium" end
+local up = {}
+for g, v in pairs(t) do
+    if type(v) == "table" and (v.level == level or level == "basic" and v.level == "medium") then
+        table.insert(up, g)
+    end
+end
+return up
+"#;
+
+/// [`ANTI_AIR`]'s guids, which the scripts hold as userdata.
+fn anti_air_up(lua: &mlua::Lua) -> Vec<u32> {
+    match lua
+        .load(ANTI_AIR)
+        .set_name("=anti-air up")
+        .eval::<Vec<mlua::Value>>()
+    {
+        Ok(up) => up.iter().filter_map(m2_game::events::as_guid).collect(),
+        Err(e) => {
+            eprintln!("mission: the anti-air up isn't read: {e}");
+            Vec::new()
+        }
+    }
 }
 
 /// Puts `line` up as her next support notice ([`MissionView::support_notice`]).
@@ -9076,12 +9258,14 @@ fn physics_kinds(scene: &crate::scene::Scene, kinds: &mut std::collections::Hash
 /// ([`set_out_at_exit`]), whether the scripts seated them or they were of
 /// its crew from the start; the scripts hear of it. A driver's path ends.
 pub(crate) fn bring_out(game: &mut Game, mission: &mut Mission, fleet: &mut Fleet, guid: u32) {
-    let (vehicle, seat, drove, name) = {
-        let w = mission.world().borrow();
+    let (vehicle, seat, held, drove, name) = {
+        let mut w = mission.world().borrow_mut();
         let Some(v) = w.vehicle_of(guid) else { return };
+        let held = w.seat_held(guid);
         let seat = w.seats.seat_of(guid).and_then(|s| w.seats.get(s));
         let name = w.objects.get(&guid).map(|o| o.name.clone());
-        (v, seat.map(|s| s.name), w.driver_of(v) == Some(guid), name)
+        let seat = seat.map(|s| s.name);
+        (v, seat, held, w.driver_of(v) == Some(guid), name)
     };
     if drove {
         game.paths.quit(vehicle);
@@ -9096,15 +9280,8 @@ pub(crate) fn bring_out(game: &mut Game, mission: &mut Mission, fleet: &mut Flee
     );
     let out = set_out_at_exit(of, &mut game.scene.people, mission, fleet, guid);
     fleet.set_out.remove(&guid);
-    if let Some(i) = crate::orders::vehicle_index(&game.scene.vehicles, vehicle) {
-        let crew = &mut game.scene.vehicles[i].crew;
-        let his = |c: &(String, String)| match seat {
-            Some(s) => crate::hijack::seat_hash(&c.0) == s,
-            None => drove && c.0.to_ascii_lowercase().contains("driver"),
-        };
-        if let Some(k) = crew.iter().position(his) {
-            crew.remove(k);
-        }
+    if let Some(at) = held {
+        off_seat(game, fleet, guid, at);
     }
     mission.unseat(guid);
     let at = game.scene.people.put_at(guid).filter(|_| out);
@@ -9154,23 +9331,47 @@ fn scripts_foes_get_out(game: &mut Game, mission: &mut Mission, fleet: &mut Flee
 
 /// `guid`, seated by the scripts, is leaving: their vehicle's crew forgets
 /// them, unless someone else has the seat by now.
-fn off_crew(game: &mut Game, fleet: &Fleet, guid: u32) {
-    let Some(&(vehicle, Seated::Seat(seat))) = fleet.passengers.get(&guid) else {
-        return;
-    };
-    let shared =
-        (fleet.passengers.iter()).any(|(&g, &at)| g != guid && at == (vehicle, Seated::Seat(seat)));
-    if !shared {
-        crate::orders::leave_crew(&mut game.scene.vehicles, vehicle, seat);
+fn off_crew(game: &mut Game, fleet: &mut Fleet, guid: u32) {
+    if let Some(&(vehicle, Seated::Seat(seat))) = fleet.passengers.get(&guid) {
+        off_seat(game, fleet, guid, (vehicle, seat));
     }
+}
+
+/// `guid` leaves their seat `at` (vehicle, seat): it is empty, in the
+/// vehicle's crew and among those waiting for it, unless somebody else has
+/// it by now. From the 360 code (0x822A03F8): who takes a seat puts out the
+/// one there, who has no part in it any more.
+fn off_seat(game: &mut Game, fleet: &mut Fleet, guid: u32, at: (u32, u32)) {
+    if fleet.seat_taken(guid, at) {
+        return;
+    }
+    fleet.sitting.remove(&at);
+    crate::orders::leave_crew(&mut game.scene.vehicles, at.0, at.1);
+    await_vehicle(&mut game.scene, at.0, at.1, None);
+}
+
+/// `who` (nobody if `None`) has seat `seat` (hashed) of `vehicle` as it comes
+/// into play ([`crate::scene::Scene::boarded`]). Nothing for one the scripts
+/// have in play: its crew is its own. One of a layer's not taken over yet
+/// has the crew it is taken over with replaced, so its riders wait too.
+fn await_vehicle(scene: &mut crate::scene::Scene, vehicle: u32, seat: u32, who: Option<String>) {
+    let i = crate::orders::vehicle_index(&scene.vehicles, vehicle);
+    if i.is_some_and(|i| scene.vehicles[i].guid.is_some()) {
+        return;
+    }
+    let waiting = scene.boarded.entry(vehicle).or_default();
+    waiting.retain(|r| crate::hijack::seat_hash(&r.0) != seat);
+    waiting.push((m2_engine::population::seat_name(seat), who));
 }
 
 /// The scripts put `guid` in a seat of `vehicle`, one she isn't in
 /// (`Vehicle.Enter`, `Vehicle.EnterBySeatGuid`): out of play in that seat,
 /// drawn as one of its crew, in place of anyone there. Whether they were.
 ///
-/// A vehicle made in the same breath isn't in yet: its driver is drawn
-/// once it is; others ride it unseen.
+/// A vehicle made in the same breath isn't in yet: they wait for it in
+/// their seat ([`crate::scene::Scene::boarded`]), and are its crew once it
+/// is in. One whose seat isn't known rides it unseen, as does a
+/// helicopter's passenger, who has the next free seat.
 fn seat_aboard(
     game: &mut Game,
     mission: &Mission,
@@ -9178,41 +9379,36 @@ fn seat_aboard(
     guid: u32,
     vehicle: u32,
 ) -> bool {
-    let (seat, drives, name, at) = {
-        let w = mission.world().borrow();
-        let seat = (w.seats.seat_of(guid).and_then(|s| w.seats.get(s)))
-            .filter(|s| s.vehicle == vehicle)
-            .map(|s| s.name);
+    let (seat, name, at) = {
+        let mut w = mission.world().borrow_mut();
+        let seat = (w.seat_held(guid)).filter(|s| s.0 == vehicle);
         let (Some(o), Some(v)) = (w.objects.get(&guid), w.objects.get(&vehicle)) else {
             return false;
         };
-        (
-            seat,
-            !o.not_driving,
-            o.name.clone(),
-            Vec3::from(*v.position),
-        )
+        (seat.map(|s| s.1), o.name.clone(), Vec3::from(*v.position))
     };
+    let copter = flies_paths(game, mission, vehicle);
     let scene = &mut game.scene;
     let Some(world) = &mut scene.world else {
         return false;
     };
     scene.people.ride_elsewhere(&mut world.physics, guid, at);
-    // A vehicle not in play yet takes its crew from `mission_crews`.
-    let seat = seat.filter(|_| crate::orders::vehicle_index(&scene.vehicles, vehicle).is_some());
+    let i = crate::orders::vehicle_index(&scene.vehicles, vehicle);
+    let driver = name_hash("seat_driver");
+    let seat = seat.filter(|&s| i.is_some() || !copter || s == driver);
     let seated = match seat {
         Some(seat) => {
+            await_vehicle(scene, vehicle, seat, Some(name.clone()));
             crate::orders::join_crew(&mut scene.vehicles, vehicle, seat, name);
+            fleet.sits(guid, vehicle, seat);
             Seated::Seat(seat)
         }
-        None if drives => {
-            let crew = scene.mission_crews.entry(vehicle).or_default();
-            crew.push(("seat_driver".into(), name));
-            Seated::Seat(name_hash("seat_driver"))
+        None => {
+            let seated = next_rider_seat(game, fleet, vehicle);
+            fleet.passengers.insert(guid, (vehicle, seated));
+            seated
         }
-        None => next_rider_seat(game, fleet, vehicle),
     };
-    fleet.passengers.insert(guid, (vehicle, seated));
     eprintln!("people: {guid:08x} rides {vehicle:#x} ({seated:x?})");
     true
 }
@@ -10505,6 +10701,32 @@ fn support_item(c: &Command) {
     }
 }
 
+/// Whether target `g` at `at`, brought down now, is another's strike's
+/// doing ([`crate::strikes::Strikes::hers`]): it then dies to the scripts
+/// as nobody's kill. `blasts` went off since the last look, `ram` is
+/// where she drives hard, `wrecked` whether it was worn through.
+fn falls_to_another(
+    game: &mut Game,
+    mission: &mut Mission,
+    blasts: &[Vec3],
+    ram: Option<Vec3>,
+    (g, at): (u32, Vec3),
+    wrecked: bool,
+) -> bool {
+    let (props, others) = (&game.scene.props, &game.combat.others_went_off);
+    let caught = |p: Vec3| {
+        let touches = props.touches(g, p, BLAST_PAD);
+        touches.unwrap_or_else(|| p.distance(at) <= BLAST_REACH)
+    };
+    let hers = ram.is_some_and(|r| props.touches(g, r, RAM_PAD) == Some(true))
+        || blasts.iter().any(|b| !others.contains(b) && caught(*b));
+    let fell = game.destruction.felled_by_others(g, wrecked, hers);
+    if fell {
+        mission.kill(g);
+    }
+    fell
+}
+
 /// Breaks the state layers' models whose objects the scripts' world has
 /// dead (a gate blown up), and takes down those it no longer has.
 fn break_props(game: &mut Game, mission: &Mission) {
@@ -10538,7 +10760,7 @@ fn break_props(game: &mut Game, mission: &Mission) {
     for e in dead {
         scene.props.wreck(&mut world.physics, e, blast);
         let shows = scene.props.state_effects(e, m2_engine::StateFx::COLLAPSE);
-        fires.push((e, shows));
+        fires.push((e, shows, game.destruction.struck_by_others(e)));
         if scene.props.broke_apart(e)
             && let Some(at) = scene.props.centre(e)
         {
@@ -10554,8 +10776,8 @@ fn break_props(game: &mut Game, mission: &Mission) {
     // What broke apart shows what its model's `CollapseState` starts
     // (its smoke, the collapse's bits), and is heard coming down as its
     // state's messages say.
-    for (e, shows) in fires {
-        game.combat.state_shows(Some(e), shows);
+    for (e, shows, others) in fires {
+        game.combat.state_shows_of(Some(e), shows, others);
     }
     for (at, template, sent) in falling {
         game.combat.collapse(at, template, &sent);
@@ -11130,6 +11352,7 @@ fn drop_layer_vehicles(game: &mut Game, fleet: &mut Fleet, entities: &[u32]) -> 
         game.scene.script_owned.remove(g);
         game.scene.ruins.remove(g);
         game.scene.mission_crews.remove(g);
+        game.scene.boarded.remove(g);
         game.scene.adopt_on_load.remove(g);
     }
     gone.count
@@ -11189,6 +11412,17 @@ fn layer_vehicles_gone(
 fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> bool {
     if let Some(v) = ordered_off_patrol(mission, c) {
         game.traffic.take_orders(v);
+    }
+    // Whoever is put in another seat is out of their own first. From the 360
+    // code: 0x822A03F8 calls 0x822A1280 on the newcomer too.
+    if let Command::EnterVehicle {
+        guid,
+        left: Some(at),
+        ..
+    } = c
+        && *guid != PLAYER
+    {
+        off_seat(game, fleet, *guid, *at);
     }
     // A goal, or none, in place of an order being carried out
     // ([`crate::orders`]).
@@ -12567,6 +12801,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 }
             }
             if *op != LayerOp::Unload {
+                // Its vehicles are looked for at the next step.
+                fleet.look = 0;
                 scene.props.note_layer(entities.iter().copied(), name);
                 let shown = scene.show_props(entities);
                 if shown > 0 {
@@ -13722,6 +13958,77 @@ pub(crate) fn stand_in_faction_manager(labelled: &[u32]) -> Mission {
 #[cfg(test)]
 mod tests {
 
+    /// A target a blast catches falls to whoever's the blast is; one another's
+    /// strike caught as well as hers is hers, and one she rams too. Another's
+    /// is dead to the scripts at once, nobody's kill.
+    #[test]
+    fn a_target_only_anothers_blast_caught_is_nobodys_kill() {
+        use m2_math::glam::Vec3;
+        let (theirs, hers, far) = (Vec3::X, Vec3::Z, Vec3::X * 50.0);
+        for (blasts, ram, another) in [
+            (vec![theirs], None, true),
+            (vec![theirs, far], None, true),
+            (vec![hers], None, false),
+            (vec![theirs, hers], None, false),
+            (vec![theirs], Some(Vec3::ZERO), false),
+        ] {
+            let mut m = super::stand_in_faction_manager(&[7]);
+            let mut scene = crate::Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+            scene.props.show_for_test(7, Vec3::ZERO);
+            let camera = crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+            let mut game = crate::Game::new(scene, camera);
+            game.combat.others_went_off.push(theirs);
+            let target = (7, Vec3::ZERO);
+            let fell = super::falls_to_another(&mut game, &mut m, &blasts, ram, target, false);
+            assert_eq!(fell, another, "{blasts:?} {ram:?}");
+            assert_eq!(m.world().borrow().objects[&7].alive, !another);
+        }
+    }
+
+    /// A target another's strike brought down is wrecked as the scripts
+    /// have it dead: what its collapse shows is marked that strike's.
+    #[test]
+    fn the_wreck_of_anothers_strike_lights_no_fire_of_hers() {
+        use m2_assets::name_hash;
+        use m2_math::glam::Vec3;
+        for others in [true, false] {
+            let m = super::stand_in_faction_manager(&[7]);
+            m.world().borrow_mut().objects.get_mut(&7).unwrap().alive = false;
+            let mut index = m2_engine::world::WorldIndex::default();
+            index.template_db.names.insert(0xf1e, "test_fire".into());
+            let ignitor = m2_engine::fire::Ignitor {
+                radius: 2.0,
+                least: 10.0,
+                most: 50.0,
+            };
+            let fire = m2_engine::fire::FireTemplate {
+                ignitor,
+                life: None,
+            };
+            index.template_db.fires.insert(0xf1e, fire);
+            let mut scene = crate::Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+            let mut world = m2_engine::World::by_hand(index).unwrap();
+            let props = &mut scene.props;
+            props.show_loose_for_test(&mut world.physics, 7, Vec3::ZERO);
+            let fx = m2_engine::StateFx {
+                part: 0,
+                state: m2_engine::StateFx::COLLAPSE,
+                effect: name_hash("test_fire"),
+                at: Some(Vec3::ZERO),
+            };
+            props.state_fx_for_test(7, vec![fx]);
+            scene.world = Some(world);
+            let camera = crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+            let mut game = crate::Game::new(scene, camera);
+            game.destruction.felled_by_others(7, false, !others);
+            super::break_props(&mut game, &m);
+            let asked = std::mem::take(&mut game.combat.game_fx);
+            let db = &game.scene.world.as_ref().unwrap().index.template_db;
+            game.combat.start_fires(&asked, db);
+            assert_eq!(game.combat.fires_of_others(), [others]);
+        }
+    }
+
     /// #1641, on a stand-in faction manager that charges as economy.md has
     /// it (5,000, only for a player's character) and watches the deaths of
     /// `"civ && human"` with the same function: a civilian she kills costs
@@ -13778,6 +14085,101 @@ mod tests {
             .exec()
             .unwrap();
         assert_eq!(m.resources().0, 85_000.0);
+    }
+
+    /// Seconds of game time until `models` asked for have all been taken
+    /// in, drawing `fps` frames a second. The first is read `first` seconds
+    /// of the clock on the wall after the asking and one more every 0.1 s.
+    /// With `wait`, they are asked for in the scripts' streaming wait, as
+    /// OilCon002's trucks are: its layer comes in inside it.
+    fn game_time_until_in(fps: u32, models: usize, first: f32, wait: bool) -> f32 {
+        const TICKS: u32 = 60;
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let view = crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+        let mut game = Game::new(scene, view);
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        if wait {
+            m.world().borrow_mut().game_state = "WaitForStreaming".into();
+            game.stopped = m.world_stopped();
+            assert!(game.stopped);
+        }
+        let mut asked: std::collections::VecDeque<_> =
+            (0..models).map(|_| game.scene.ask_for_test()).collect();
+        let (mut ticks, mut played, mut frame) = (0, 0, 0);
+        while game.scene.models_coming() > 0 {
+            // As `frame` in main.rs: the ticks due, then the streaming.
+            for _ in 0..TICKS / fps {
+                if ticks % (STEP * TICKS as f32) as u32 == 0 {
+                    m.set_streaming(game.scene.updates, game.place_loading());
+                    m.tick(f64::from(STEP));
+                    game.stopped = m.world_stopped();
+                }
+                ticks += 1;
+                played += u32::from(!game.stopped);
+                game.step(crate::player::Intent::default(), 1.0 / TICKS as f32);
+            }
+            frame += 1;
+            let wall = frame as f32 / fps as f32;
+            let read = ((wall - first) / 0.1 + 1.0).floor().max(0.0) as usize;
+            while asked.len() > models.saturating_sub(read) {
+                let none = crate::scene::Loaded::NoPerson(0, String::new());
+                asked.pop_front().unwrap().send(none);
+            }
+            game.scene.update(&mut backend, Vec3::ZERO).unwrap();
+            assert!(wall < 60.0, "never in");
+        }
+        played as f32 / TICKS as f32
+    }
+
+    /// 0x8220F0D0: the wait lasts while anything asked for still loads, so
+    /// no game time passes before the vehicles are in, at 60 frames a
+    /// second or at 4 with the reading four times as slow.
+    #[test]
+    fn no_game_time_passes_until_the_vehicles_are_in_at_any_frame_rate() {
+        let quick = game_time_until_in(60, 20, 4.0, true);
+        let slow = game_time_until_in(4, 20, 16.0, true);
+        assert_eq!((quick, slow), (0.0, 0.0));
+    }
+
+    /// In play, models already read are taken in by the tick: twenty at
+    /// once took 20 frames, 0.33 s at 60 a second and 2 s at 10. Slower
+    /// than 10 a second, the most a frame takes in holds them back.
+    #[test]
+    fn models_are_taken_in_after_the_same_game_time_down_to_ten_frames_a_second() {
+        let quick = game_time_until_in(60, 20, -10.0, false);
+        let slow = game_time_until_in(10, 20, -10.0, false);
+        // Within the 0.1 s one of the slow frames lasts.
+        assert!((quick - slow).abs() <= 0.1, "{quick} s and {slow} s");
+    }
+
+    /// The vehicles near her are looked for at once when the streaming wait
+    /// begins, when she is moved in it, and when a layer comes in, not up
+    /// to [`VEHICLE_LOOK`] ticks later.
+    #[test]
+    fn vehicles_are_looked_for_at_once_in_the_streaming_wait() {
+        let mut fleet = Fleet {
+            look: 7,
+            ..Default::default()
+        };
+        fleet.look_in_wait(None);
+        assert_eq!(fleet.look, 7, "no wait");
+        for (moved, look) in [(3, 0), (3, 7), (4, 0)] {
+            fleet.look = 7;
+            fleet.look_in_wait(Some(moved));
+            assert_eq!(fleet.look, look);
+        }
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let view = crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+        let mut game = Game::new(scene, view);
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        for (op, look) in [(LayerOp::Unload, 7), (LayerOp::Load, 0)] {
+            fleet.look = 7;
+            let name = "a_layer".into();
+            obey(&mut game, &m, &mut fleet, &Command::Layer { op, name });
+            assert_eq!(fleet.look, look);
+        }
     }
 
     /// The intercom scene and the Rubin scene's menu: the script puts eye
@@ -13971,6 +14373,115 @@ mod tests {
             obey(&mut game, &m, &mut fleet, &Command::Remove(77));
             assert!(game.combat.thrown.is_empty());
         }
+    }
+
+    /// AllCon003's third anti-air tank, on made-up data: its layer has it
+    /// tilted 5 m over the ground, nothing else under it. Once she is by it
+    /// it comes into play, and falls onto the ground.
+    #[test]
+    fn a_tank_its_layer_has_over_the_ground_comes_into_play() {
+        const TANK: u32 = 0x70;
+        const DT: f32 = 1.0 / 60.0;
+        let start = Vec3::new(10.0, 5.0, 20.0);
+        let turn = Quat::from_rotation_x(0.39);
+        let mut data = GameData::default();
+        let tank = m2_game::mission::Entity {
+            guid: TANK,
+            name: "The_Tank".into(),
+            at: start.to_array(),
+            yaw: 0.0,
+            rotation: turn.to_array(),
+            region: None,
+            labels: Vec::new(),
+            script: None,
+            script_data: None,
+            faction: None,
+            path: Vec::new(),
+            template: Some("A Tank".into()),
+            crew: Vec::new(),
+            alarm: false,
+            association: None,
+            skirmish: None,
+            localized: None,
+        };
+        data.layers.insert("a_layer".into(), vec![tank]);
+        let mut m = Mission::new(data, "Mattias", [0.0; 3]).unwrap();
+        m.run(r#"Pg.LoadLayer("a_layer", function() end, {})"#, "a layer")
+            .unwrap();
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = crate::Scene::new(&mut backend).unwrap();
+        let mut world = m2_engine::World::by_hand(Default::default()).unwrap();
+        world.physics.add_static(
+            m2_engine::physics::StaticKey::Cell(1),
+            &m2_engine::physics::CollisionShape::cuboid(Vec3::new(900.0, 5.0, 900.0)),
+            Vec3::new(0.0, -5.0, 0.0),
+            Quat::IDENTITY,
+        );
+        world.physics.step(DT);
+        scene.world = Some(world);
+        scene.catalogue = Some(Default::default());
+        // Her, at first too far off to know that no floor is coming.
+        scene.player = Some(crate::player::Player::new(0.0, -200.0, 0.0, None));
+        scene.vehicles.push(crate::scene::ParkedVehicle {
+            spec: crate::npc::tests::tank(Default::default()),
+            model: crate::npc::tests::empty_model(),
+            id: None,
+            wrecked: false,
+            guid: Some(TANK),
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            mount_fired: Vec::new(),
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            gone: false,
+        });
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        game.on_foot = true;
+        let mut fleet = Fleet::default();
+        let steps = |s: f32, game: &mut Game, m: &mut Mission, fleet: &mut Fleet| {
+            for _ in 0..(s / DT) as usize {
+                m.tick(f64::from(DT));
+                fleet.sync(game, m, &[]);
+                game.scene.world.as_mut().unwrap().physics.step(DT);
+            }
+        };
+        steps(3.0, &mut game, &mut m, &mut fleet);
+        assert!(game.scene.vehicles[0].id.is_none(), "placed with her far");
+        let her = &mut game.scene.player.as_mut().unwrap().character;
+        her.position = Vec3::new(10.0, 0.0, -20.0);
+        steps(0.5, &mut game, &mut m, &mut fleet);
+        assert!(game.scene.vehicles[0].id.is_none(), "it did not wait");
+        steps(6.0, &mut game, &mut m, &mut fleet);
+        let id = game.scene.vehicles[0].id.expect("it never comes into play");
+        let physics = &game.scene.world.as_ref().unwrap().physics;
+        let at = physics.vehicle_transform(id).unwrap();
+        assert!((-0.5..2.0).contains(&at.w_axis.y), "it is not down: {at}");
+        assert!(at.y_axis.y > 0.9, "it is not upright: {at}");
+    }
+
+    #[test]
+    fn only_her_near_with_nothing_loading_says_no_floor_comes() {
+        let mut since = HashMap::new();
+        let mut comes = |near, now| super::no_floor_comes(&mut since, 7, near, now);
+        assert!(!comes(true, 100.0));
+        assert!(!comes(true, 100.9));
+        // Something loads, or she goes: from the start again.
+        assert!(!comes(false, 101.5));
+        assert!(!comes(true, 102.0));
+        assert!(!comes(true, 102.9));
+        assert!(comes(true, 103.0));
     }
 
     /// JetCon001's attack, on made-up data: a layer with a helicopter, its
@@ -14338,6 +14849,50 @@ mod tests {
             .map(|fx| fx.owner.map(|o| o.0))
             .collect();
         assert_eq!(on, [Some(prop_state_owner(78))]);
+    }
+
+    /// A prop taken away before its effects are set off takes them out of
+    /// the list: the fires of those left keep whose strike lit them.
+    #[test]
+    fn a_removed_props_effects_leave_the_others_blame_as_it_was() {
+        let mut t = m2_engine::world::Templates::default();
+        t.names.insert(0xf1e, "test_fire".into());
+        let fire = m2_engine::fire::FireTemplate {
+            ignitor: m2_engine::fire::Ignitor {
+                radius: 2.0,
+                least: 10.0,
+                most: 50.0,
+            },
+            life: None,
+        };
+        t.fires.insert(0xf1e, fire);
+        let lights = m2_assets::name_hash("test_fire");
+        // On what each was started, and whether by another's strike.
+        let asked = [
+            (Some(77), false),
+            (Some(78), true),
+            (None, false),
+            (Some(77), true),
+            (Some(79), false),
+            (Some(80), true),
+        ];
+        for (gone, left) in [
+            (77, vec![true, false, false, true]),
+            (78, vec![false, false, true, false, true]),
+            (80, vec![false, true, false, true, false]),
+            (81, vec![false, true, false, true, false, true]),
+        ] {
+            let scene = crate::Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+            let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+            let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+            for (on, others) in asked {
+                (game.combat).state_shows_of(on, vec![(lights, Vec3::ZERO)], others);
+            }
+            obey(&mut game, &m, &mut Fleet::default(), &Command::Remove(gone));
+            let asked = std::mem::take(&mut game.combat.game_fx);
+            game.combat.start_fires(&asked, &t);
+            assert_eq!(game.combat.fires_of_others(), left, "{gone} taken away");
+        }
     }
 
     /// An effect that burns, started on a prop by a script (the oil rig
@@ -15160,6 +15715,271 @@ mod tests {
         assert!(!aboard(unseen));
         // Once for each vehicle taken: they may be seated in it again.
         assert!(game.taken.is_none());
+    }
+
+    /// A boat of the scripts' own (a helicopter if `flies`), not in play
+    /// yet, whose template has a driver, a gunner and one more for a crew.
+    /// The scripts know a driver's and a gunner's seat of it, or none if
+    /// not `seated`.
+    fn boat_to_come(seated: bool, flies: bool) -> (crate::game::Game, super::Mission, u32) {
+        use m2_engine::WorldIndex;
+        use m2_engine::world::{TemplateInfo, VehicleKind};
+        let (gun, roof) = ("seat_gunner", "seat_commander");
+        let hash = crate::hijack::seat_hash;
+        let kind = if flies {
+            VehicleKind::Helicopter
+        } else {
+            VehicleKind::Boat
+        };
+        // The boat's template seats a driver, a gunner and one more.
+        let mut index = WorldIndex::default();
+        let db = &mut index.template_db;
+        for (id, name, vehicle) in [
+            (0x8000_0001, "a boat (full)", Some(kind)),
+            (0x8000_0002, "vz soldier", None),
+        ] {
+            let info = TemplateInfo {
+                model: Some(1),
+                vehicle,
+                engine: None,
+                person: vehicle.is_none(),
+                human: vehicle.is_none(),
+            };
+            db.by_name.insert(name.into(), info);
+            db.names.insert(id, name.into());
+        }
+        let riders = ["seat_driver", gun, roof].map(|s| (hash(s), 0x8000_0002));
+        db.population.riders.insert(0x8000_0001, riders.to_vec());
+        let mut game = test_game();
+        game.scene.world = Some(m2_engine::World::by_hand(index).unwrap());
+
+        let data = m2_game::mission::GameData::default();
+        let mut mission = super::Mission::new(data, "Jennifer", [0.0; 3]).unwrap();
+        let boat = mission.spawn("A Boat (Full)", [0.0; 3]).unwrap();
+        let seat = |name: &str, driver, gunner| {
+            let params = m2_game::vehicle_seats::SeatParams {
+                driver,
+                gunner,
+                ..Default::default()
+            };
+            (hash(name), params, false, vec![])
+        };
+        let seats = [seat("seat_driver", true, false), seat(gun, false, true)];
+        let seats = seats.into_iter().filter(|_| seated);
+        mission.world().borrow_mut().seats.add(boat, seats);
+        (game, mission, boat)
+    }
+
+    /// The scripts make a `who` and seat them in `boat` in a seat of `kind`.
+    fn enters(
+        (game, mission, boat): &mut (crate::game::Game, super::Mission, u32),
+        fleet: &mut super::Fleet,
+        who: &str,
+        kind: &str,
+    ) -> (u32, super::Seated) {
+        let g = mission.spawn(who, [0.0; 3]).unwrap();
+        let run = format!("Vehicle.Enter({boat}, {g}, {kind:?}, true)");
+        mission.run(&run, "test").unwrap();
+        obeyed(game, mission, fleet);
+        (g, fleet.passengers[&g].1)
+    }
+
+    /// Those the scripts seated since are, as in the game.
+    fn obeyed(
+        game: &mut crate::game::Game,
+        mission: &mut super::Mission,
+        fleet: &mut super::Fleet,
+    ) {
+        let commands = mission.take_commands();
+        for c in commands {
+            if matches!(c, m2_game::api::Command::EnterVehicle { .. }) {
+                super::obey(game, mission, fleet, &c);
+            }
+        }
+    }
+
+    /// Who waits for `boat` in which seat.
+    fn waiting(game: &crate::game::Game, boat: u32) -> Vec<(u32, String)> {
+        let riders = game.scene.boarded.get(&boat).into_iter().flatten();
+        let named = |r: &crate::scene::Boarded| {
+            Some((crate::hijack::seat_hash(&r.0), r.1.as_ref()?.to_lowercase()))
+        };
+        riders.filter_map(named).collect()
+    }
+
+    /// The scripts seat a gunner, then a driver, in a vehicle not in play
+    /// yet: each has their own seat as it comes in, and the rest of its
+    /// template's crew keep theirs (360 0x822A03F8 puts out only who sits
+    /// in that seat). One who leaves before then isn't in it.
+    #[test]
+    fn those_seated_before_a_vehicle_is_in_play_join_its_crew() {
+        let (gun, roof) = ("seat_gunner", "seat_commander");
+        let hash = crate::hijack::seat_hash;
+        let mut made = boat_to_come(true, false);
+        let boat = made.2;
+        let mut fleet = super::Fleet::default();
+        let crew = |game: &mut crate::game::Game| {
+            let mut crew = game.scene.mission_crew(boat, "A Boat (Full)");
+            crew.sort();
+            let named = crew.iter().map(|(s, w)| (hash(s), w.to_lowercase()));
+            named.collect::<Vec<_>>()
+        };
+        let want = |driver: &str, gunner: &str| {
+            [(roof, "vz soldier"), ("seat_driver", driver), (gun, gunner)]
+                .map(|(s, w)| (hash(s), w.to_owned()))
+                .to_vec()
+        };
+
+        let (_, at) = enters(&mut made, &mut fleet, "VZ Heavy", "g");
+        assert_eq!(at, super::Seated::Seat(hash(gun)));
+        assert_eq!(crew(&mut made.0), want("vz soldier", "vz heavy"));
+        let (_, at) = enters(&mut made, &mut fleet, "VZ Officer", "d");
+        assert_eq!(at, super::Seated::Seat(hash("seat_driver")));
+        assert_eq!(crew(&mut made.0), want("vz officer", "vz soldier"));
+        // Another, whose gunner gets out again before it is in.
+        let mut made = boat_to_come(true, false);
+        assert_eq!(made.2, boat);
+        let mut fleet = super::Fleet::default();
+        let (g, at) = enters(&mut made, &mut fleet, "VZ Heavy", "g");
+        assert_eq!(at, super::Seated::Seat(hash(gun)));
+        super::off_crew(&mut made.0, &mut fleet, g);
+        let empty = want("vz soldier", "")[..2].to_vec();
+        assert_eq!(crew(&mut made.0), empty, "nobody has his seat");
+    }
+
+    /// In a helicopter not in play yet a driver too takes only his own seat
+    /// (0x822A03F8): the template's gunners stay. Its passengers and
+    /// gunners are not drawn as its crew.
+    #[test]
+    fn a_driver_joins_the_crew_of_a_helicopter_to_come() {
+        let mut made = boat_to_come(true, true);
+        let boat = made.2;
+        let mut fleet = super::Fleet::default();
+        let (_, at) = enters(&mut made, &mut fleet, "VZ Heavy", "g");
+        assert!(matches!(at, super::Seated::Passenger(_)), "{at:?}");
+        enters(&mut made, &mut fleet, "VZ Officer", "d");
+        let crew = made.0.scene.mission_crew(boat, "A Boat (Full)");
+        let hash = crate::hijack::seat_hash;
+        let mut crew: Vec<_> = (crew.iter())
+            .map(|(s, w)| (hash(s), w.to_lowercase()))
+            .collect();
+        let mut want = [
+            ("seat_driver", "vz officer"),
+            ("seat_gunner", "vz soldier"),
+            ("seat_commander", "vz soldier"),
+        ]
+        .map(|(s, w)| (hash(s), w.to_owned()));
+        crew.sort();
+        want.sort();
+        assert_eq!(crew, want);
+    }
+
+    /// One without a seat of their own gets out of a vehicle not in play
+    /// yet, full or of no known seats: whoever waits for its driver's seat
+    /// waits on. Its driver, whose seat isn't known either, does leave it.
+    #[test]
+    fn a_rider_without_a_seat_leaves_the_waiting_driver_his() {
+        for seated in [true, false] {
+            let mut made = boat_to_come(seated, false);
+            let boat = made.2;
+            let mut fleet = super::Fleet::default();
+            let (driver, _) = enters(&mut made, &mut fleet, "VZ Officer", "d");
+            if seated {
+                enters(&mut made, &mut fleet, "VZ Heavy", "g");
+            }
+            let all = waiting(&made.0, boat);
+            assert_eq!(all.len(), 1 + usize::from(seated));
+            let (rider, at) = enters(&mut made, &mut fleet, "VZ Soldier", "p");
+            assert!(matches!(at, super::Seated::Passenger(_)), "{at:?}");
+            let (game, mission, _) = &mut made;
+            super::bring_out(game, mission, &mut fleet, rider);
+            assert_eq!(waiting(game, boat), all, "seats known: {seated}");
+            super::bring_out(game, mission, &mut fleet, driver);
+            assert_eq!(waiting(game, boat), all[1..], "seats known: {seated}");
+        }
+    }
+
+    /// One put in another seat leaves their own (0x822A03F8 calls 0x822A1280
+    /// on them): of a vehicle to come, of one in play, and of another vehicle.
+    #[test]
+    fn one_who_changes_seats_is_not_left_in_the_old_one() {
+        let (driver, gun) = (
+            m2_assets::name_hash("seat_driver"),
+            m2_assets::name_hash("seat_gunner"),
+        );
+        let mut made = boat_to_come(true, false);
+        let boat = made.2;
+        let mut fleet = super::Fleet::default();
+        let other = made.1.spawn("A Boat (Full)", [9.0; 3]).unwrap();
+        let (g, _) = enters(&mut made, &mut fleet, "VZ Heavy", "g");
+        assert_eq!(waiting(&made.0, boat), [(gun, "vz heavy".to_owned())]);
+        let (game, mission, _) = &mut made;
+        let mut moves = |game: &mut crate::game::Game, to: u32, kind: &str| {
+            let run = format!("Vehicle.Enter({to}, {g}, {kind:?}, true)");
+            mission.run(&run, "test").unwrap();
+            obeyed(game, mission, &mut fleet);
+        };
+        moves(game, boat, "d");
+        assert_eq!(waiting(game, boat), [(driver, "vz heavy".to_owned())]);
+
+        // In play: only the crew as it is.
+        let truck = crate::hijack::tests::truck(boat, &[("seat_driver", "VZ Heavy")]);
+        game.scene.boarded.clear();
+        game.scene.vehicles.push(truck);
+        let crew = |game: &crate::game::Game| -> Vec<u32> {
+            let crew = game.scene.vehicles[0].crew.iter();
+            crew.map(|c| crate::hijack::seat_hash(&c.0)).collect()
+        };
+        moves(game, boat, "g");
+        assert_eq!(crew(game), [gun]);
+        assert!(game.scene.boarded.is_empty(), "none waits for it");
+        // Into another.
+        moves(game, other, "d");
+        assert!(crew(game).is_empty());
+        assert_eq!(waiting(game, other), [(driver, "vz heavy".to_owned())]);
+    }
+
+    /// A template's own rider, whom the scripts never seated, leaves his seat
+    /// too as they put him in another.
+    #[test]
+    fn a_crews_own_rider_changes_seats() {
+        let (mut game, mut mission, boat) = boat_to_come(true, false);
+        let gun = m2_assets::name_hash("seat_gunner");
+        let mut fleet = super::Fleet::default();
+        let own = 0x4321;
+        let mut o = m2_game::api::Object::new("VZ Soldier", [0.0; 3]);
+        *o.vehicle = Some(boat);
+        o.comes_in_seat = Some(gun);
+        mission.world().borrow_mut().insert(own, o);
+        let run = format!("Vehicle.Enter({boat}, {own}, 'd', true)");
+        mission.run(&run, "test").unwrap();
+        obeyed(&mut game, &mut mission, &mut fleet);
+        let crew = game.scene.mission_crew(boat, "A Boat (Full)");
+        assert_eq!(crew.len(), 2);
+        assert!(!crew.iter().any(|c| crate::hijack::seat_hash(&c.0) == gun));
+    }
+
+    /// Two drivers in turn, the boat's seats known or not: the first gets out
+    /// and the second stays; the second gets out and neither is its driver.
+    #[test]
+    fn a_driver_put_out_of_his_seat_does_not_take_it_with_him() {
+        for (seated, first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut made = boat_to_come(seated, false);
+            let boat = made.2;
+            let mut fleet = super::Fleet::default();
+            let (a, _) = enters(&mut made, &mut fleet, "VZ Officer", "d");
+            let (b, _) = enters(&mut made, &mut fleet, "VZ Heavy", "d");
+            let theirs = waiting(&made.0, boat);
+            let driver = m2_assets::name_hash("seat_driver");
+            assert_eq!(theirs, [(driver, "vz heavy".to_owned())]);
+            let (game, mission, _) = &mut made;
+            if first {
+                super::bring_out(game, mission, &mut fleet, a);
+                assert_eq!(waiting(game, boat), theirs, "seats known: {seated}");
+            }
+            super::bring_out(game, mission, &mut fleet, b);
+            assert_eq!(waiting(game, boat), [], "seats known: {seated}");
+        }
     }
 
     // A cancel of the scripts' own, she alive, is no death's; nor is one
@@ -16494,6 +17314,47 @@ mod tests {
             .exec()
             .unwrap();
         assert_eq!(support_denials(&lua), (1, None));
+    }
+
+    /// The guns that turned a call down, by the reason the scripts gave: a
+    /// level's own, "medium" ones too for "basic", the laser designator's
+    /// "aa" for "medium"; none for a reason that is no gun's.
+    #[test]
+    fn the_anti_air_that_turned_a_call_down_is_read_from_the_scripts() {
+        let lua = mlua::Lua::new();
+        assert_eq!(anti_air_up(&lua), []);
+        for (name, g) in [("a", 0xa1_u32), ("b", 0xb2), ("c", 0xc3)] {
+            lua.globals()
+                .set(name, m2_game::events::guid_value(g))
+                .unwrap();
+        }
+        lua.load(
+            r#"MrxSupport = { DenialMessage = function() end, tAA = {
+                basic = 1, medium = 1, advanced = 0, jammer = 1,
+                [a] = { level = "medium" }, [b] = { level = "basic" },
+                [c] = { level = "jammer" } } }"#,
+        )
+        .exec()
+        .unwrap();
+        support_denials(&lua);
+        assert_eq!(anti_air_up(&lua), [], "nothing refused yet");
+        let refused = |why: &str| {
+            lua.load(format!("MrxSupport.DenialMessage({why:?})"))
+                .exec()
+                .unwrap();
+            let mut up = anti_air_up(&lua);
+            up.sort_unstable();
+            up
+        };
+        assert_eq!(refused("aa"), [0xa1]);
+        assert_eq!(refused("medium"), [0xa1]);
+        assert_eq!(refused("basic"), [0xa1, 0xb2]);
+        assert_eq!(refused("jammer"), [0xc3]);
+        assert_eq!(refused("fuel"), []);
+        // One gone (`RemoveAntiAir`) is off the list.
+        assert_eq!(refused("aa"), [0xa1]);
+        lua.load("MrxSupport.tAA[a] = nil").exec().unwrap();
+        assert_eq!(anti_air_up(&lua), []);
     }
 
     // The play test of 2026-12-24's OilCon002 marks were denied as "basic".
