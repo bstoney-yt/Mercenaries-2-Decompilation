@@ -2093,6 +2093,9 @@ pub struct Npc {
     /// In a fight: where they last saw her, and for how long they haven't.
     last_seen: Option<Vec3>,
     unseen: f32,
+    /// Seconds since he last saw or heard her, whatever he was doing; no
+    /// end of them before he first does ([`Npc::sense_her`]).
+    unsensed: f32,
     /// Seconds to the next look about.
     look: f32,
     /// In a fight, the 360's combat mover ([`m2_engine::ai_mover`]); and
@@ -2899,6 +2902,7 @@ impl Npc {
             ai: AiProfile::default(),
             last_seen: None,
             unseen: 0.0,
+            unsensed: f32::INFINITY,
             look: 0.0,
             mover: None,
             step_speed: None,
@@ -4951,6 +4955,26 @@ impl Npc {
         reach > 0.0 && self.character.position.distance(at) < reach
     }
 
+    /// `dt` seconds on, whatever he does now (a fight, a scripted run,
+    /// down): his percept of her, who is at `her`, ages unless he hears her
+    /// or his record of her is newer. His looks at her in a fight and on a
+    /// run start it again themselves.
+    fn sense_her(&mut self, her: Option<Vec3>, dt: f32) {
+        self.unsensed += dt;
+        if let Some(r) = self.senses.get(HER) {
+            self.unsensed = self.unsensed.min(r.since_update);
+        }
+        if her.is_some_and(|at| self.hears(at)) {
+            self.unsensed = 0.0;
+        }
+    }
+
+    /// Whether his percept of her is still strong
+    /// ([`m2_engine::ai_sense::STRONG_TIME`]).
+    fn strongly_aware(&self) -> bool {
+        self.unsensed < m2_engine::ai_sense::STRONG_TIME
+    }
+
     /// How far they see what they look at, metres.
     fn sight(&self) -> f32 {
         self.foe_reach.unwrap_or_else(|| self.her_sight())
@@ -4966,6 +4990,12 @@ impl Npc {
     /// 0.1 s, which the port's looks can't tell apart: inferred).
     pub fn just_saw(&self) -> bool {
         self.last_seen.is_some() && self.unseen < LOOK_EVERY * 1.5
+    }
+
+    /// He senses her this moment.
+    #[cfg(test)]
+    pub fn senses_her_for_test(&mut self) {
+        self.unsensed = 0.0;
     }
 
     /// He sees her at `at` this moment.
@@ -5182,6 +5212,9 @@ impl Npc {
                 self.spotted |= self.unseen > LOOK_EVERY * 1.5 || self.last_seen.is_none();
                 self.last_seen = Some(threat);
                 self.unseen = 0.0;
+                if self.foe_at.is_none() {
+                    self.unsensed = 0.0;
+                }
             }
         }
         let seen = self.unseen < LOOK_EVERY * 1.5 && self.last_seen.is_some();
@@ -6137,6 +6170,7 @@ impl Npc {
         if self.last_seen.is_none() || self.unseen > LOOK_EVERY * 1.5 {
             self.last_seen = Some(threat);
             self.unseen = LOOK_EVERY * 2.0;
+            self.unsensed = 0.0;
         }
     }
 
@@ -6402,6 +6436,9 @@ impl Npc {
                     self.alert = true;
                     self.spotted = true;
                     self.last_seen = Some(t);
+                    if self.foe_at.is_none() {
+                        self.unsensed = 0.0;
+                    }
                 }
             }
         }
@@ -6409,6 +6446,24 @@ impl Npc {
         // run it to its end first, and fight from there (inferred: the
         // villa's waves come in to the hall).
         let sent = matches!(self.brain, Brain::Route { .. });
+        // On the run he does not fight, but he still looks (every mind
+        // senses, whatever its goal: 0x822DB5A8): only for whether he is
+        // aware of her.
+        if self.soldier
+            && self.alert
+            && (sent || self.alarm.is_some())
+            && self.foe_at.is_none()
+            && let Some(t) = threat
+        {
+            self.look -= dt;
+            if self.look <= 0.0 {
+                self.look = LOOK_EVERY;
+                let head = t + Vec3::Y * (SEEN_FROM - crate::combat::TARGET_HEIGHT);
+                if self.sees_past(physics, head, false, None) {
+                    self.unsensed = 0.0;
+                }
+            }
+        }
         lap.mark("person: look");
         // Running to raise an alarm (its goal, 9.9, outranks the fight;
         // [`People::raise_alarms`]).
@@ -8775,6 +8830,17 @@ impl People {
         foes
     }
 
+    /// How many on foot count for the combat music: those hostile to her
+    /// whose percept of her is strong, up to
+    /// [`m2_engine::ai_sense::STRONG_TIME`] after they last saw or heard
+    /// her (0x822DD7C8).
+    pub fn aware_of_her(&self) -> u32 {
+        self.npcs
+            .iter()
+            .filter(|n| n.alive && n.soldier && n.strongly_aware())
+            .count() as u32
+    }
+
     /// Civilians within `reach` of `at` are flagged to panic (the 360's
     /// AIPed messages, 0x82305550, flagging by 0x82304DE8): `forced` for a
     /// shot or an impact, after which unforced alerts (damage, a panic
@@ -9562,6 +9628,9 @@ impl People {
         // far (0x822DAEE8's percepts not yet remarked on).
         let mut spotted: Vec<(usize, u32, f32)> = Vec::new();
         self.her_now = threat;
+        for n in self.npcs.iter_mut().filter(|n| n.alive && n.soldier) {
+            n.sense_her(threat, dt);
+        }
         let her_driving = self.her_driving;
         self.budget.start(self.npcs.len());
         // Sight checks so far this frame, across all of them.
@@ -14138,6 +14207,15 @@ pub(crate) mod tests {
         assert_eq!(n.cover_spot, Some(spot));
     }
 
+    /// A soldier turned on someone, for the mission's tests.
+    pub(crate) fn alert_soldier() -> Npc {
+        let post = Brain::Post { facing: 0.0 };
+        let mut n = Npc::new(0, &rig(), Vec3::Y, 0.0, post, Some(1));
+        n.soldier = true;
+        n.alert = true;
+        n
+    }
+
     pub(crate) fn rig() -> Rig {
         super::empty_rig()
     }
@@ -17072,6 +17150,92 @@ pub(crate) mod tests {
         let mut calm = chatty_squad(&[0.0, 10.0]);
         calm.remark_sightings(&[(0, HER, 20.0)]);
         assert!(posted(&mut calm).is_empty());
+    }
+
+    /// Steps the one soldier of `people` for `seconds`, she at `her`, as
+    /// play does: his mind, then himself.
+    fn watched(people: &mut People, physics: &Physics, her: Vec3, seconds: f32) {
+        let dt = 0.05;
+        let mut rng = Rng::default();
+        for _ in 0..(seconds / dt).round() as usize {
+            people.war(physics, Some(her), dt);
+            people.npcs[0].update(physics, &mut rng, Some(her), dt);
+        }
+    }
+
+    /// Far out of anyone's sight and hearing.
+    const AWAY: Vec3 = Vec3::new(5000.0, 0.0, 0.0);
+
+    // 0x822DD7C8 / 0x822D5370 / 0x822DDF50: a soldier counts for the
+    // combat music while his percept of her is strong, 14.85 s from when
+    // he last saw or heard her, whatever he does meanwhile: at his post,
+    // on a run the scripts sent him on, on his way to an alarm.
+    #[test]
+    fn a_soldier_counts_for_the_music_until_his_percept_of_her_fades() {
+        let physics = ground();
+        for doing in ["post", "route", "alarm"] {
+            let mut people = chatty_squad(&[0.0]);
+            people.budget = Default::default();
+            let n = &mut people.npcs[0];
+            n.ai.hearing = 10.0;
+            n.her_audibility = 1.0;
+            n.alert = true;
+            let far = Vec3::new(0.0, 0.0, 190.0);
+            match doing {
+                "route" => {
+                    n.brain = Brain::Route {
+                        route: vec![far],
+                        next: 0,
+                    }
+                }
+                "alarm" => {
+                    n.alarm = Some(AlarmRun {
+                        tower: 1,
+                        to: far,
+                        score: 1.0,
+                    })
+                }
+                _ => {}
+            }
+            // On to her as the scripts have him, but he never sensed her.
+            watched(&mut people, &physics, AWAY, 1.0);
+            assert_eq!(people.aware_of_her(), 0, "{doing}: never sensed her");
+            // Behind him, a metre off: heard.
+            people.npcs[0].alert = true;
+            let beside = people.npcs[0].character.position - Vec3::Z;
+            watched(&mut people, &physics, beside, 0.05);
+            assert_eq!(people.aware_of_her(), 1, "{doing}: hears her");
+            watched(&mut people, &physics, AWAY, 14.5);
+            assert_eq!(people.aware_of_her(), 1, "{doing}: 14.5 s on");
+            watched(&mut people, &physics, AWAY, 0.5);
+            assert_eq!(people.aware_of_her(), 0, "{doing}: 15 s on");
+        }
+    }
+
+    // Every mind senses whatever its goal (0x822DB5A8): one on a scripted
+    // run who sees her counts, deaf to her, and still runs.
+    #[test]
+    fn a_soldier_on_a_scripted_run_who_sees_her_counts() {
+        let physics = ground();
+        let mut people = chatty_squad(&[0.0]);
+        // Armies at war, as in play: his mind's own looks leave her out
+        // while he is alert.
+        people.relations.insert(("Vza", "Gur"), -100.0);
+        let n = &mut people.npcs[0];
+        n.alert = true;
+        n.ai.hearing = 0.0;
+        n.ai.vision = 60.0;
+        n.her_visibility = 1.0;
+        n.brain = Brain::Route {
+            route: vec![Vec3::new(0.0, 0.0, 190.0)],
+            next: 0,
+        };
+        // He faces +z; she is ahead of him, then behind.
+        watched(&mut people, &physics, Vec3::new(0.0, 1.0, 30.0), 0.5);
+        assert_eq!(people.aware_of_her(), 1);
+        assert!(matches!(people.npcs[0].brain, Brain::Route { .. }));
+        watched(&mut people, &physics, Vec3::new(0.0, 1.0, -40.0), 15.0);
+        assert_eq!(people.aware_of_her(), 0);
     }
 
     // 0x822F2AE0 / 0x822D2B20: one a vehicle knocks aside says `Damage`

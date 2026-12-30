@@ -3158,10 +3158,31 @@ return true
         }
     }
 
-    /// The score changed under the HUD's scripts (the pause menu's
-    /// music): see [`crate::music::Music::heard`].
-    pub fn music_heard(&mut self, cue: Option<String>) {
-        self.world.borrow_mut().music.heard(cue);
+    /// The piece the score plays now ([`crate::music::Music::playing`]).
+    pub fn music_playing(&self) -> Option<String> {
+        self.world.borrow().music.playing().map(str::to_owned)
+    }
+
+    /// The score goes to the radios' own state as one begins
+    /// ([`crate::music::Music::enter_source`]); false when there is none.
+    pub fn enter_source_music(&self) -> bool {
+        let mut w = self.world.borrow_mut();
+        let source = w.misc.source_music;
+        source.is_some_and(|s| w.music.enter_source(s))
+    }
+
+    /// Whether the score is in the radios' own state.
+    pub fn in_source_music(&self) -> bool {
+        let w = self.world.borrow();
+        w.misc.source_music == Some(m2_assets::name_hash(w.music.state()))
+    }
+
+    /// Whether the score may move by itself (`Sound.SetDynamicMusic`), and
+    /// whether its action level stands as it is
+    /// (`Sound.LockActionLevelMusic`).
+    pub fn music_moves(&self) -> (bool, bool) {
+        let w = self.world.borrow();
+        (!w.music.fixed, w.music.action_locked)
     }
 
     /// The faction the score plays now (`freeplay_city`, `pmc`, ...).

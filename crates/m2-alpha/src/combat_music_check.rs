@@ -137,3 +137,40 @@ pub fn run(install: &Install) -> bool {
     eprintln!("combat-music-check: {}", if ok { "PASS" } else { "FAIL" });
     ok
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The states the check needs, declared by hand as the scripts' calls
+    /// go (kind before sync), pass.
+    #[test]
+    fn a_score_declared_as_the_scripts_do_passes() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        begin(
+            &mut m,
+            r#"
+            Sound.AddFactionMusic("field")
+            Sound.AddMusicState("none", 15, 0, 0, 5, 0)
+            Sound.AddMusicState("explore", 30, 0, 0, 5, 0)
+            Sound.AddMusicState("action", 0, 1, 0, 15, 0)
+            Sound.AddMusicState("source", 0, 0, 0, 5, 4)
+            for _, quiet in ipairs({ "none", "explore" }) do
+                Sound.SetActionThresholdsMusic(quiet, 2, 0)
+                Sound.AddMusicTransition(quiet, "action", 1, 0, 0)
+                Sound.AddSourceMusicEntryState(quiet)
+            end
+            Sound.AddMusicTransition("none", "explore", 1, 1, 0)
+            Sound.AddMusicTransition("explore", "none", 1, 1, 0)
+            Sound.AddMusicTransition("source", "action", 1, 0, 0)
+            Sound.AddMusicTransition("action", "explore", 1, 0, 0)
+            Sound.SetSourceMusic("source")
+            Sound.BindMusicCue("mu_explore", "explore")
+            Sound.BindMusicCue("mu_action", "action")
+            Sound.TransitionMusic("explore")
+            "#,
+        )
+        .unwrap();
+        assert!(judge(&mut m));
+    }
+}
