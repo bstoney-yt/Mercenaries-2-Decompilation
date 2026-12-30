@@ -128,6 +128,7 @@ fn own_launch(o: &Options) -> Option<&'static str> {
         (
             o.log_check
                 || o.quit_limit_check.is_some()
+                || o.restart_check
                 || o.survival_check
                 || o.ragdoll_check
                 || o.sea_check
@@ -137,6 +138,7 @@ fn own_launch(o: &Options) -> Option<&'static str> {
                 || o.spray_check
                 || o.soldier_round_check
                 || o.crew_gun_check
+                || o.mounted_gun_check
                 || o.vehicle_round_check
                 || o.gunner_wander_check
                 || o.binocular_check

@@ -3255,6 +3255,7 @@ impl Scene {
 
     pub fn new(backend: &mut dyn RenderBackend) -> anyhow::Result<Self> {
         let mut materials = MaterialCache::new();
+        crate::stack::here();
         let ground = ground(backend, &mut materials)?;
         let effects = Effects::new(backend, &mut materials)?;
         Ok(Self {
@@ -3440,6 +3441,7 @@ impl Scene {
         spawn: Option<(f32, f32)>,
         start_name: &str,
     ) -> anyhow::Result<()> {
+        crate::stack::here();
         let started = std::time::Instant::now();
         let mut world = World::open(install, backend, &mut self.materials, settings)
             .context("indexing the island")?;
@@ -5121,6 +5123,20 @@ impl Scene {
                 &frustum,
                 world.settings.object_distance,
             )?;
+            // The emplaced guns' weapons on their mounts.
+            for (e, k, model, at) in self.props.linked_weapons(
+                &world.physics,
+                &world.index.template_db.arms,
+                eye,
+                &frustum,
+                world.settings.object_distance,
+            ) {
+                if let Some(w) = self.arsenal.by_model.get(&model) {
+                    queue.place("prop weapon", u64::from(e) << 32 | k as u64, &[at]);
+                    w.model.draw(queue, at);
+                }
+            }
+            queue.moved(false);
             // Leaves over the view (#1554).
             let now = Instant::now();
             if self.close_foliage_log.due(now) {
@@ -5998,6 +6014,72 @@ fn rifle_clips(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// The scene draws an emplaced gun's weapon on its mount with nobody at
+    /// it, as it draws a vehicle's (PmcCon031, playtest of 2026-12-24).
+    #[test]
+    fn an_emplaced_guns_weapon_is_drawn_on_its_mount() {
+        use m2_engine::weapons::{Armament, Mount};
+        use m2_math::glam::{Mat4, Vec3};
+        use m2_render::{DrawQueue, RenderBackend};
+        const GUN: u32 = 0x8000_0010;
+        const MODEL: u32 = 0xbb03;
+        let mut index = m2_engine::world::WorldIndex::default();
+        let mut weapon = crate::combat::tests::gun(7, 100, false);
+        weapon.model = Some(MODEL);
+        index.template_db.arms.weapons.insert(7, weapon);
+        let mount = Mount {
+            link: 1,
+            weapon: 7,
+            hardpoint: 3,
+        };
+        let arm = Armament {
+            mounts: vec![mount],
+            ..Armament::default()
+        };
+        index.template_db.arms.armaments.insert(GUN, arm);
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        let mut backend = m2_render::RecordingBackend::new();
+        let mut scene = super::Scene::new(&mut backend).unwrap();
+        let (at, up) = (Vec3::new(0.0, 50.0, 0.0), Mat4::from_translation(Vec3::Y));
+        scene
+            .props
+            .show_mount_for_test(&mut world.physics, 1, at, GUN, (3, up));
+        scene.world = Some(world);
+        let mut cpu = m2_engine::osprey::model();
+        cpu.pieces.truncate(1);
+        cpu.pieces[0].node = None;
+        let mut materials = m2_engine::MaterialCache::new();
+        let gpu = m2_engine::GpuModel::upload(&mut backend, &mut materials, &cpu).unwrap();
+        scene
+            .arsenal
+            .add_model(MODEL, gpu, (Vec3::ZERO, None), None);
+        let eye = at + Vec3::new(0.0, 1.0, 10.0);
+        let view = m2_render::View {
+            view: Mat4::look_at_rh(eye, at + Vec3::Y, Vec3::Y),
+            projection: Mat4::perspective_rh(1.0, 1.0, 0.1, 1000.0),
+            near: 0.1,
+            far: 1000.0,
+            ..m2_render::View::default()
+        };
+        let mut drawn = |scene: &mut super::Scene| {
+            let mut queue = DrawQueue::new();
+            backend.take_commands();
+            backend.begin_frame(&view).unwrap();
+            let fight = crate::combat::Combat::default();
+            scene.draw(&mut backend, &mut queue, &view, &fight).unwrap();
+            queue.flush(&view, &mut backend).unwrap();
+            backend.end_frame().unwrap();
+            let want = Mat4::from_translation(at) * up;
+            backend
+                .draws()
+                .filter(|d| d.world.abs_diff_eq(want, 1e-4))
+                .count()
+        };
+        assert!(drawn(&mut scene) > 0, "its weapon on its mount");
+        scene.arsenal.by_model.clear();
+        assert_eq!(drawn(&mut scene), 0, "that was the weapon's model");
+    }
+
     /// A vehicle of `Distance` 250 (wakes within 300 m) and default
     /// quality distances, 4 m across: asleep it asks for nothing; awake far
     /// off, level 3; nearer, levels 2, 1 and 0; going away it keeps the

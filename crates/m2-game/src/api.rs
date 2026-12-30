@@ -1027,9 +1027,13 @@ pub enum Command {
     /// camera takes it its own way (the helicopter's sets its pitch, the
     /// car's its pitch offset, on foot it is added to the 0..1).
     CameraPitch(f32),
-    /// The player's aiming is on or off (`Player.SetAimMode(player, on)`):
+    /// The player's aim mode is on or off (`Player.SetAimMode(player, on)`):
     /// the HQ turns it off as she goes in, with `Human.DisableWeapons`,
-    /// and on again as she leaves; off, she has no reticle.
+    /// and on again as she leaves; PmcCon031 has it off throughout. From
+    /// the 360 code: a flag of the player's (0x8233FEE0) that only the
+    /// on-foot input was found to read, for a movement message as the aim
+    /// button goes down or up (0x82436030, 0x82436308). Inferred from that:
+    /// it does not hide the reticle.
     AimMode(bool),
 }
 
@@ -5978,7 +5982,8 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // them back with false; the first boolean is the switch (the scripts'
     // 1-argument and 5-argument calls).
     // Player.SetAimMode(player, on): the HQ's entry (with
-    // `Human.DisableWeapons`) turns her aiming off, its exit on again.
+    // `Human.DisableWeapons`) turns it off, its exit on again
+    // ([`Command::AimMode`]).
     add(&player, "SetAimMode", |w, _, a| {
         if let Some(on) = a.iter().find_map(|v| match v {
             Value::Boolean(b) => Some(*b),

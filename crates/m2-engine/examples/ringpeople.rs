@@ -36,6 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|(_, r)| r.drivable() && r.points.len() >= 2)
         .map(|(i, _)| i)
         .collect();
+    let all: Vec<_> = world.zones.iter().collect();
     let (mut zones, mut far_rings, mut far_spots, mut far_people) = (0, 0, 0, 0);
     let (mut near_rings, mut near_spots, mut near_people) = (0, 0, 0);
     let mut far_from_her = Vec::new();
@@ -63,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 spots += 1;
                 let road = net_roads[p.road];
                 let along = p.frac * net.roads[p.road].length;
-                if let Some(w) = world.walker_at(road, along, 1.0, WALKER_BASE) {
+                if let Some(w) = world.walker_at(&all, road, along, 1.0, WALKER_BASE) {
                     people += 1;
                     dists.push((w.position - at).with_y(0.0).length());
                 }

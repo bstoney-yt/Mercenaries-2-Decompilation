@@ -719,7 +719,7 @@ pub fn headless_input(width: u32, height: u32, time: f64) -> RawInput {
 /// Where the reticle goes: the crosshair's point on the screen, -1..=1
 /// across and up it. None while she is down, aims at nothing (in a
 /// vehicle without a gun) or the point is behind the camera.
-fn reticle(info: &HudInfo) -> Option<[f32; 2]> {
+pub(crate) fn reticle(info: &HudInfo) -> Option<[f32; 2]> {
     if info.down {
         return None;
     }

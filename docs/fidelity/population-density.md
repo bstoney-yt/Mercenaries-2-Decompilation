@@ -188,8 +188,8 @@ port's `pursuers.rs` already follows it.
 | What | 360 | Port today |
 |---|---|---|
 | Vehicles wanted | Zone +0x24; 2 outside; doubled in a vehicle when dense and no pursuit | Same (`road_population::wanted`'s pursuit flag) |
-| People wanted | Zone +0x28; 2 outside; 0 during a pursuit | `walker_cap` = zone count (2 outside), 0 during a pursuit; at most 24 (invented) |
-| Where people come out | 62 to 70 m every 0.1 s, 8 m every 0.5 s | Fixed points every `WALKER_EVERY` m along roads (invented), in play within 70 m, beyond 50 m only in view (inferred) |
+| People wanted | Zone +0x28; 2 outside; 0 during a pursuit | `walker_cap` = zone count (2 outside), 0 during a pursuit |
+| Where people come out | 62 to 70 m every 0.1 s, 8 m every 0.5 s | Same rings and placer (`PeopleTimers`, `place_people`), by the zones whose layer is in; in play within 100 m, beyond 50 m only in view ([gaps/no-passers-by-in-cities.md](gaps/no-passers-by-in-cities.md)) |
 | Where people go | Kept within 50 m, taken beyond 100 m, unseen between | Same for walkers (`population::person_goes`, two a pass); others by their `HibernationControl` `Distance` (144 m, asleep past 151 m) |
 | Soldiers out | Spawners and pursuit, no global cap found | No cap (live spawners as [spawners.md](spawners.md) has them, vehicles' too) |
 | Pursuit sends | One a type every 5 s, by her state | Ported (`pursuers.rs`; men not sent: no table asks) |
