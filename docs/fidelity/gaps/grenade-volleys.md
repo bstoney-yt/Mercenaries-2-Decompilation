@@ -39,8 +39,15 @@ Damage, throw speed, aim and each soldier's own wait are unchanged.
   soldier's hand gun does its flat `Damage` (`Combat::npc_round`; `HandGun`
   does not carry the drop). She is hurt too much from afar. Not fixed here.
   How much that is for each gun was not read.
-- **A hand grenade's two blasts are one in the port**, which hurts her less
-  than the original's records would. Known before; not changed.
+- **A hand grenade's two blasts are one in the port.** In the 360's records
+  its explosion (0x8000a5f0, 160 over 5 m) links a second one, its
+  fragments' (200 over 12 m); of the first 0.20 reaches her, of the
+  second 0.25 (recovered data, as listed in the note
+  `unmanned-guns-fired.md` of draft PR 1899; not read again here). The port
+  joins them (`Parts::blast`, `crates/m2-engine/src/weapons.rs`): 200 over
+  12 m at 0.20. **Inferred** from those numbers and the fall-off by distance
+  (recovered code: 0x82291640), not measured: she loses less to one grenade
+  in the port. Not changed here.
 
 ## Checks
 
