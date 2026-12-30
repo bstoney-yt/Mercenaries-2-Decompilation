@@ -561,8 +561,9 @@ impl Native {
             // A game saved from the menu: its list again, which the movie
             // shows at once if its save or load screen is up
             // (`refreshSaveLoadgames`). From the 360 code: a save done in
-            // the Pause state tells the movie them all again too
-            // (0x8239BE98, 0x8239BA58, 0x8237E2F0).
+            // the Pause state, a game loaded (+0x63 at 0x83134130) and a
+            // box still up, tells the movie them all again too (0x8239BE98,
+            // 0x8239BA58, 0x8237E2F0).
             self.settings.saves.clone_from(&settings.saves);
             calls.extend(self.save_calls());
         }
@@ -722,6 +723,23 @@ impl Native {
         }
     }
 
+    /// Whether an `fscommand` is the button of the engine's own box
+    /// ([`AUTOSAVE_BOX`]), which closes it: asked before the scripts hear
+    /// the command, as theirs for `messageButton` is the Medevac box's and
+    /// would take it and do nothing. From the 360 code: the engine hears
+    /// each command first (0x82373710), closes this box on its button
+    /// (0x8237BA08) and leaves the scripts out of it. The movie closes a
+    /// one-button box itself only on its test path (from the 360's movie).
+    ///
+    /// The other [`BOXES`]' buttons still go to the scripts.
+    pub fn own_button(&mut self, command: &str) -> bool {
+        let own = command == "messageButton" && std::mem::take(&mut self.autosave_box);
+        if own {
+            self.pending.push(("onlineMessageClose", Vec::new()));
+        }
+        own
+    }
+
     /// An `fscommand` no script handles: whether it is the engine's.
     pub fn command(&mut self, command: &str, arg: &str) -> bool {
         match command {
@@ -793,16 +811,9 @@ impl Native {
                 ));
                 true
             }
-            // Its button: the movie closes a one-button box itself only on
-            // its test path, and leaves it to the engine otherwise (from
-            // the 360's movie).
-            "messageButton" if self.autosave_box => {
-                self.autosave_box = false;
-                self.pending.push(("onlineMessageClose", Vec::new()));
-                true
-            }
             _ => match BOXES.iter().find(|(name, ..)| *name == command) {
                 Some((name, title, body)) => {
+                    self.autosave_box = false;
                     // As its test path: onlineMessage(title, text, 2,
                     // yes, no, the box's name, cancel).
                     self.pending.push((
@@ -1969,7 +1980,7 @@ mod tests {
         let mut n = Native::default();
         let s = Settings::default();
         n.calls(&s);
-        assert!(!n.command("messageButton", "1"));
+        assert!(!n.own_button("messageButton"));
         assert!(n.command("messageCantOverwriteAutosave", "true"));
         let calls = n.calls(&s);
         assert_eq!(
@@ -1985,9 +1996,9 @@ mod tests {
             ]
         );
         assert_eq!(names(calls), ["onlineMessage"]);
-        assert!(n.command("messageButton", "1"));
+        assert!(n.own_button("messageButton"));
         assert_eq!(names(n.calls(&s)), ["onlineMessageClose"]);
-        assert!(!n.command("messageButton", "1"));
+        assert!(!n.own_button("messageButton"));
         assert_eq!(n.take_news(), News::default());
     }
 

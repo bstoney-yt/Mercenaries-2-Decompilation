@@ -3035,6 +3035,29 @@ fn pause_saves(hero: Hero) -> Vec<pause::SaveEntry> {
     saves_listed(hero, pause_save_path, local_time::system)
 }
 
+/// The pause menu's Save in slot `n`: `write` writes it to its `path`, and
+/// the menu's list has it at once (the HUD's next frame hands the menu
+/// `settings`).
+fn save_slot(
+    n: u32,
+    settings: &mut pause::Settings,
+    hero: Hero,
+    path: impl Fn(u32) -> PathBuf,
+    zone: local_time::Zone,
+    write: impl FnOnce(&std::path::Path),
+) {
+    write(&path(n));
+    settings.saves = saves_listed(hero, path, zone);
+}
+
+/// Writes the game to `path` ([`write_save`]) and, once written, puts the
+/// save icon up.
+fn save_with_icon(game: &mut Game, link: Option<&mission::MissionLink>, path: &std::path::Path) {
+    if write_save(game, link, path) {
+        game.save_icon = game::SAVE_ICON_SECONDS;
+    }
+}
+
 /// The saves at `path` of each slot, their times in `zone`.
 fn saves_listed(
     hero: Hero,
@@ -7630,9 +7653,7 @@ fn mission_for_screenshot(
         }
         // The saves the scripts ask for are written, as in play.
         for slot in link.take_saves() {
-            if write_save(game, Some(&link), &save::SaveGame::slot_path(&slot)) {
-                game.save_icon = game::SAVE_ICON_SECONDS;
-            }
+            save_with_icon(game, Some(&link), &save::SaveGame::slot_path(&slot));
         }
         // `--save-check-move`: she is sent away, hurt and re-armed first;
         // the save waits for it.
@@ -17786,11 +17807,15 @@ impl Running {
             self.keep_settings(&s, news.video, "pause", config);
         }
         if let Some(n) = news.save {
-            let path = pause_save_path(n);
             eprintln!("pause: the game saved in slot {n}");
-            self.save_to(&path);
-            // The menu's list has the slot at once.
-            self.hud.pause_settings.saves = pause_saves(self.game.scene.hero);
+            save_slot(
+                n,
+                &mut self.hud.pause_settings,
+                self.game.scene.hero,
+                pause_save_path,
+                local_time::system,
+                |path| save_with_icon(&mut self.game, self.mission.as_ref(), path),
+            );
         }
         if let Some(n) = news.load {
             eprintln!("pause: loading slot {n}");
@@ -17988,9 +18013,7 @@ impl Running {
     /// Writes the game to `path`, with her cash, fuel and support stock as
     /// the scripts hold them.
     fn save_to(&mut self, path: &std::path::Path) {
-        if write_save(&self.game, self.mission.as_ref(), path) {
-            self.game.save_icon = game::SAVE_ICON_SECONDS;
-        }
+        save_with_icon(&mut self.game, self.mission.as_ref(), path);
     }
 
     /// Loads the newest save: the player's own, or the scripts' autosave.
@@ -18970,33 +18993,36 @@ mod tests {
         assert_eq!(game.save_icon, 0.0);
     }
 
-    /// A save written to an empty slot is in the menu's list as soon as it
-    /// is read again, its time on the player's clock (item 82: 21:52:13 on
-    /// the 29th read 02:52:13 on the 30th).
+    /// Saved from the menu in an empty slot, the slot is in the menu's list
+    /// at once and its movie is told, with the time on the player's clock
+    /// (items 81 and 82: 21:52:13 on the 29th read 02:52:13 on the 30th).
     #[test]
-    fn a_save_is_listed_with_its_local_time() {
+    fn a_save_from_the_menu_fills_its_slot_at_once() {
         use crate::save::SaveGame;
         let dir = std::env::temp_dir().join(format!("m2-alpha-listed-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let listed = || {
-            super::saves_listed(
-                super::Hero::Jennifer,
-                |n| dir.join(format!("m2-alpha-save{n}.sav")),
-                crate::local_time::eastern_2026,
-            )
-        };
-        assert!(listed().is_empty());
-        let save =
-            SaveGame::from_record(&m2_game::save_record::SaveRecord::default().to_bytes()).unwrap();
-        let record = save.to_record(1_798_599_133).unwrap();
-        std::fs::write(dir.join("m2-alpha-save2.sav"), record).unwrap();
-        let saves = listed();
+        let mut settings = crate::pause::Settings::default();
+        let mut menu = crate::pause::Native::default();
+        menu.calls(&settings);
+        let record = m2_game::save_record::SaveRecord::default().to_bytes();
+        let save = SaveGame::from_record(&record).unwrap();
+        super::save_slot(
+            2,
+            &mut settings,
+            super::Hero::Jennifer,
+            |n| dir.join(format!("m2-alpha-save{n}.sav")),
+            crate::local_time::eastern_2026,
+            |path| std::fs::write(path, save.to_record(1_798_599_133).unwrap()).unwrap(),
+        );
         let _ = std::fs::remove_dir_all(&dir);
+        let saves = &settings.saves;
         assert_eq!(saves.len(), 1);
         assert_eq!(
             (saves[0].number, saves[0].timestamp.as_str(), saves[0].auto),
             (2, "21:52:13 | 12/29/2026", false)
         );
+        let told: Vec<_> = menu.calls(&settings).into_iter().map(|c| c.0).collect();
+        assert_eq!(told, ["clearSaveGames", "addSaveGame"]);
     }
 
     // The dock's trailers are judged by how far back along their own
