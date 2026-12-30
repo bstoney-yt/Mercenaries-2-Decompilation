@@ -12247,14 +12247,18 @@ impl People {
         self.killed = killed.into_iter().collect();
     }
 
-    /// Soldiers killed since the last call: where each fell, the layer
-    /// entity that placed them and their template.
-    pub fn take_deaths(&mut self) -> Vec<(Vec3, Option<u32>, Option<String>)> {
+    /// Those killed on foot since the last call, whoever they are and
+    /// whatever side they were on: where each fell, the layer entity that
+    /// placed them, their template, and whether they fought her (all there
+    /// is to tell a soldier by where no template is known).
+    pub fn take_deaths(&mut self) -> Vec<(Vec3, Option<u32>, Option<String>, bool)> {
         self.npcs
             .iter_mut()
             .filter_map(|n| {
-                (std::mem::take(&mut n.died) && n.soldier)
-                    .then(|| (n.character.position, n.spawn, n.template.clone()))
+                std::mem::take(&mut n.died).then(|| {
+                    let at = n.character.position;
+                    (at, n.spawn, n.template.clone(), n.soldier)
+                })
             })
             .collect()
     }
@@ -14458,7 +14462,8 @@ pub(crate) mod tests {
         assert!(people.bring_scripted(7, "VZ Heavy", Some(1), Vec3::ZERO));
         people.npcs[0].hurt(1000.0, Vec3::ZERO);
         let died = people.take_deaths();
-        assert_eq!(died, [(Vec3::ZERO, Some(7), Some("VZ Heavy".to_owned()))]);
+        let who = Some("VZ Heavy".to_owned());
+        assert_eq!(died, [(Vec3::ZERO, Some(7), who, true)]);
     }
 
     #[test]

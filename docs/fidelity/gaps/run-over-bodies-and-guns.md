@@ -25,11 +25,11 @@ jeep's crew dropped a gun. Class: Functional bug. Priority: P1. Read from the
 | When it hurts | from 6 m/s of closing, the vehicle at 1 m/s or more | recovered code, 0x8228B5F0 | unchanged |
 | Knocked down or staggered | knockdown from 2 damage, limp at once | recovered code, 0x824203F0, 0x82422480 | unchanged |
 | Killed in a seat | by the seat's `SeatDieAction` | recovered code, 0x82289F40, 0x82287EC0 | the same, below |
-| Gun dropped | on entering `Die`, `DieAnimatedRagdoll` or `Dead`, in any stance, whoever is no player drops the primary weapon | recovered code, 0x82280FF8, 0x8228F170 | the same, seated or on foot |
+| Gun dropped | on entering `Die`, `DieAnimatedRagdoll` or `Dead`, in any stance, whoever is no player drops the primary weapon | recovered code, 0x82280FF8, 0x8228F170 | the same, seated or on foot, whether or not they fight the player. Before, only those fighting her did |
 | Which gun | the `EquipmentLink` marked in use whose `Equipment` type is 0 | recovered code, 0x8228EB50 | the same. A soldier with an RPG no longer drops his pistol too |
 | Pickup by the `Soldier` script | none for one killed in a seat, else every third death | the game's script 75e8c74d | the same; those in seats now count as deaths |
-| Whose death that script counts | those whose template's `ObjectScript` is that script: 204 templates, every faction's soldiers and officers among them. `Civilian` and `Civ Casual (male)` have none, nor do `OC Executive` and the like | 360 data, `ObjectScript` | the same, on foot, in a seat and out of a wreck. Before, whoever fought counted on foot |
-| What `SpawnOnDeath` names | spawned for whoever dies, before the stance is looked at, so also for one killed in a seat | recovered code, 0x82289F40 | the same for those in seats now, whether or not a body stays; on foot unchanged |
+| Whose death that script counts | those whose template's `ObjectScript` is that script: 204 templates, every faction's soldiers and officers among them. `Civilian` and `Civ Casual (male)` have none, nor do `OC Executive` and the like | 360 data, `ObjectScript` | the same, on foot, in a seat and out of a wreck. Before, whoever fought her counted on foot, and nobody else. Port's rule: one of no known template still goes by that |
+| What `SpawnOnDeath` names | spawned for whoever dies, before the stance is looked at, so also for one killed in a seat | recovered code, 0x82289F40 | the same for those in seats now, whether or not a body stays; on foot, also for those who don't fight the player |
 | Crew of a destroyed vehicle | every rider, whatever the seat, is taken out, set at their exit and then killed | recovered code, 0x822A5D98, 0x822A1280 | the same: a body and a gun at each exit |
 | A limp body and a vehicle | the ragdoll's layer, 20, meets a vehicle's 8, 9 and 11 | recovered code, the filter's row 0x28C5BB6F, the layer set in 0x8218F980 | the same: it is pressed out of the hull and lies on it or beside it |
 | How long a body stays | the dead are listed (64 at most) and trimmed to a limit, the farthest unseen first | recovered code, 0x822089B0, 0x8220A578, 0x8220A3F8 | unchanged. The limit's value (0x83133ED8) was not found, and the port's 32 is Invented |
@@ -105,7 +105,8 @@ Tests, synthetic data only: `physics.rs`
 `a_destroyed_cars_civilians_are_no_soldiers_deaths`,
 `one_killed_in_a_seat_leaves_his_templates_pickup_too`,
 `an_emplaced_guns_gunner_drops_his_gun_as_he_falls`; `game.rs`
-`one_put_out_of_a_vehicle_drops_his_gun_and_only_that`.
+`one_put_out_of_a_vehicle_drops_his_gun_and_only_that`,
+`a_soldier_who_does_not_fight_her_leaves_his_things_too`.
 `--slow-push-check` drives her vehicle into a standing soldier at 2 and 4 m/s
 and wants him moved on, not only reached; `main.rs`
 `the_slow_push_check_wants_him_moved` runs it in a world made by hand.

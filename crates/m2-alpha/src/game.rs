@@ -4019,7 +4019,8 @@ impl Game {
         p.step(dt);
     }
 
-    /// The soldiers killed this tick, on foot or in a seat, leave what their
+    /// Those killed this tick, on foot or in a seat, whether they fought her
+    /// or not (0x8228F170 asks only that they are no player), leave what their
     /// death script picks, what their template's `SpawnOnDeath`s name that
     /// is a pickup (as a broken crate's do), and the gun in their hands
     /// ([`gun_dropped`]), where they fell: the `VZ Soldier`'s `Assault Rifle`
@@ -4031,14 +4032,14 @@ impl Game {
         let on_foot = self.scene.people.take_deaths().into_iter();
         let seated = std::mem::take(&mut self.scene.seat_deaths).into_iter();
         let deaths: Vec<_> = on_foot
-            .map(|(at, spawn, who)| (at, spawn, who, false))
-            .chain(seated.map(|(at, who, seated)| (at, None, Some(who), seated)))
+            .map(|(at, spawn, who, fought)| (at, spawn, who, false, fought))
+            .chain(seated.map(|(at, who, seated)| (at, None, Some(who), seated, true)))
             .collect();
         let Some(world) = &self.scene.world else {
             return;
         };
         let templates = &world.index.template_db;
-        for (at, spawn, who, seated) in deaths {
+        for (at, spawn, who, seated, fought) in deaths {
             // Their template, and its labels (the first contract's AT
             // defenders are heavy rocket soldiers). Their own, not the
             // layers' spawn's alone: one put out of a seat or made by the
@@ -4049,6 +4050,9 @@ impl Game {
                     .and_then(|s| s.template.as_deref())
             });
             let id = template.and_then(|t| templates.id(t));
+            if id.is_none() && !fought {
+                continue;
+            }
             let labels = id
                 .and_then(|id| templates.leavings.labels.get(&id))
                 .map_or(&[][..], Vec::as_slice);
@@ -4103,7 +4107,8 @@ impl Game {
             left.extend(guns);
             // Only a template that runs the script counts a death and leaves
             // its pickup: no car's civilian driver, in the seat or out of
-            // the wreck. One of no known template counts as a soldier.
+            // the wreck. One of no known template counts if they fought
+            // her.
             let scripted = id.is_none_or(|id| templates.leavings.soldiers.contains(&id));
             if scripted
                 && let Some(name) =
@@ -12003,6 +12008,69 @@ mod tests {
         // Once.
         game.drop_pickups();
         assert_eq!(game.scene.flights.pickups().len(), 1);
+    }
+
+    // Review: a faction's soldier who did not fight her (neutral, or fooled
+    // by her disguise) left nothing on dying on foot. The 360 asks only
+    // that he is no player (0x8228F170), and the `Soldier` script counts
+    // every death of its templates.
+    #[test]
+    fn a_soldier_who_does_not_fight_her_leaves_his_things_too() {
+        const SMALL: u32 = 8;
+        for (hostile, disguise) in [(false, None), (true, Some("Vza")), (true, None)] {
+            let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+            (game.combat.grenades, game.combat.hp) = (9, 100.0);
+            let mut index = m2_engine::WorldIndex::default();
+            let db = &mut index.template_db;
+            for (id, name) in [(1, "VZ Heavy"), (2, "Rifle"), (3, "Left"), (7, "Civilian")] {
+                db.names.insert(id, name.to_owned());
+            }
+            db.names.insert(SMALL, crate::drops::SMALL.to_owned());
+            db.primaries.insert(1, 2);
+            db.leavings.soldiers.insert(1);
+            db.leavings.spawns.insert(1, vec![3]);
+            for id in [2, 3, SMALL] {
+                let info = m2_engine::pickup::PickupInfo {
+                    kind: m2_engine::pickup::EQUIPMENT,
+                    radius: 1.5,
+                    ammo: None,
+                    rounds: 0,
+                    gives: Vec::new(),
+                    walked: Vec::new(),
+                    heals: 0,
+                    icon: None,
+                    effect: None,
+                };
+                db.leavings.pickups.insert(id, info);
+            }
+            game.scene.world = Some(World::by_hand(index).unwrap());
+            let people = &mut game.scene.people;
+            people.set_hostile(hostile.then_some("Vza").into_iter().collect());
+            people.disguised_as = disguise;
+            let fall = |game: &mut Game, who: Option<&str>| {
+                let people = &mut game.scene.people;
+                let at = Vec3::new(5.0, 0.0, 0.0);
+                assert!(people.put_out("VZ Heavy", Some(1), None, at, Vec3::ZERO));
+                let n = people.npcs.last_mut().unwrap();
+                assert_eq!(n.soldier, hostile && disguise.is_none());
+                n.template = who.map(str::to_owned);
+                n.hurt(1000.0, Vec3::ZERO);
+                let was = game.scene.flights.pickups().len();
+                game.drop_pickups();
+                (game.scene.flights.pickups()[was..].iter())
+                    .map(|p| p.what.template)
+                    .collect::<Vec<_>>()
+            };
+            // Neither a civilian nor, unless they fought her, one of no
+            // known template counts toward the third soldier's pickup.
+            assert_eq!(fall(&mut game, Some("Civilian")), []);
+            if !hostile || disguise.is_some() {
+                assert_eq!(fall(&mut game, None), []);
+            }
+            for left in [&[3, 2][..], &[3, 2], &[3, 2, SMALL]] {
+                assert_eq!(fall(&mut game, Some("VZ Heavy")), left);
+            }
+        }
     }
 
     /// The car that takes a slot is not sunk, nor a wreck smoking, because
