@@ -120,6 +120,7 @@ mod marker_models;
 mod mem_log;
 mod mines;
 mod mission;
+mod mounted_gun_check;
 mod movie;
 mod moving;
 mod multiply;
@@ -391,6 +392,9 @@ struct Options {
     /// `--crew-gun-check`: which guns of crewed vehicles fire at her
     /// ([`crew_gun_check`]).
     crew_gun_check: bool,
+    /// `--mounted-gun-check`: whether the wager's three mounted guns are
+    /// drawn and show their reticles, and hers after ([`mounted_gun_check`]).
+    mounted_gun_check: bool,
     /// `--vehicle-round-check`: how fast her vehicles' shells and rockets
     /// fly, and an AI gunner's ([`vehicle_round_check`]).
     vehicle_round_check: bool,
@@ -1233,6 +1237,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--spray-check" => o.spray_check = true,
             "--soldier-round-check" => o.soldier_round_check = true,
             "--crew-gun-check" => o.crew_gun_check = true,
+            "--mounted-gun-check" => o.mounted_gun_check = true,
             "--vehicle-round-check" => o.vehicle_round_check = true,
             "--gunner-wander-check" => o.gunner_wander_check = true,
             "--binocular-check" => o.binocular_check = true,
@@ -2590,6 +2595,13 @@ fn run(
             anyhow::bail!("--crew-gun-check needs the game (--install)");
         };
         let pass = crew_gun_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.mounted_gun_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--mounted-gun-check needs the game (--install)");
+        };
+        let pass = mounted_gun_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.vehicle_round_check {
