@@ -38,8 +38,36 @@ The guns stand at x 2759 and 2764, z -854 and -852, looking along +z
 
 So only the last one comes towards the player from the distance. The first
 goes up from behind and over the guns, and the other two cross in front from
-either side. On flat ground all four come down 45 to 65 m in front of the
-guns, 3 to 4 s after they start.
+either side. In our test, on the ground below, all four come down 45 to 75 m
+in front of the guns.
+
+## The ground they are made on
+
+Read in the 360's terrain cells (recovered data). The drawn mesh at its finest
+and the collision mesh agree within 0.15 m at every point below.
+
+| Template | Made at height | Ground there | Origin above the ground |
+|---|---|---|---|
+| `L300 (Fling Forward)` | -14.32 | -14.04 | -0.28 m |
+| `R90 (Fling Right)` | -14.03 | -14.03 | 0.0 m |
+| `R90 (Fling Left)` | -14.32 | -14.0 | -0.3 m |
+| `L300 (Fling Backward)` | -21.57 | -23.9 | 2.3 m |
+
+- The fourth is made past the lawn's edge, where the ground falls away. The
+  lawn (-14.0) reaches to about z -745; under that car's way it is at -17.1 at
+  z -730 and -20.7 at z -720. The car is 7 to 9 m over it at those points.
+  The layer's marker at its start (-16.2) stands in the air, 7.7 m up.
+- The first and third stand 0.3 m into the lawn: their wheels, and about
+  0.2 m of the L300's body (the lowest point of its collision meshes is 0.12 m
+  over its origin; the R90's was not read).
+- **Original (recovered code):** the height given is the height used.
+  `Pg.Spawn` (0x82336B70, 0x82336490, 0x82409B38) and a car's activation
+  (0x823FDB60, 0x821831B0) are not among the callers of the ground query
+  (0x82194E20), and no other correction was seen in them.
+- **So** ours lifts none either. The two in the lawn are pushed up by their
+  wheels' springs, whose push is the original's, with no cap (0x8219F510, at
+  0x8219F6CC to 0x8219F754). With their templates' springs that is 0.6 to 1.1 m
+  after 1 s in our test. Not measured in the original.
 
 ## Red barrels
 
@@ -65,16 +93,19 @@ guns, 3 to 4 s after they start.
 - **Not done:** one of the other two templates with a record is a prop with a
   slight spin (0.05 rad/s about x and z), the other is all zero. Props are not
   sent off here.
-- **Unknown:** the height of the ground where the fourth car is made. The script
-  gives -21.6; the marker the layer has at that spot is at -16.2.
+- **Unknown:** what the original's physics does with the bit of body in the
+  lawn. In ours it adds nothing to the throw.
+- **Not handled:** a car made whole under the ground falls for good here. What
+  the original does with one was not traced: none of these four is.
 - **Not compared:** how the cars land, what the landing does to them, and how
   long the first takes to come up after she reaches the guns.
 
 ## Verification
 
 - `the_wagers_cars_fly_from_where_its_script_makes_them` (`m2-alpha`
-  `mission.rs`): the four cars' places and velocities at the start and after
-  1 s, and where they come down.
+  `mission.rs`): the four cars at the script's own heights, over the ground
+  above (level across x, its slope along the fourth car's way): places and
+  velocities at the start and after 1 s, and where they come down.
 - The two tests in `m2-engine` `initial_velocity.rs`.
 - `--fling-check`: the same four templates made round her in the game, with its
   data.

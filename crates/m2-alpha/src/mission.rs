@@ -18924,7 +18924,20 @@ mod tests {
         use m2_math::glam::Quat;
         const DT: f32 = 1.0 / 60.0;
         // The nearer rifle to the first car, from the wager's layer.
-        let rifle = Vec3::new(2759.3, 0.0, -854.1);
+        let rifle = Vec3::new(2759.3, -14.0, -854.1);
+        // The ground there, read in the 360's terrain cells: a level lawn,
+        // and the slope past its edge the fourth car is made over, along
+        // that car's way. (z, height), the same all along x.
+        const LAWN: f32 = -14.04;
+        const GROUND: [(f32, f32); 7] = [
+            (-1000.0, LAWN),
+            (-745.0, LAWN),
+            (-740.0, -14.4),
+            (-730.0, -17.1),
+            (-720.0, -20.7),
+            (-710.3, -23.9),
+            (-700.0, -24.7),
+        ];
         let mut index = m2_engine::world::WorldIndex::default();
         for (i, (name, _, velocity)) in FLUNG.into_iter().enumerate() {
             let id = 0x8000_0100 + i as u32;
@@ -18939,11 +18952,16 @@ mod tests {
         let mut backend = m2_render::NullBackend::new();
         let mut scene = crate::Scene::new(&mut backend).unwrap();
         let mut world = m2_engine::World::by_hand(index).unwrap();
-        // Flat ground in place of the villa's lawn.
+        // A mesh seen from above, as a terrain cell is.
+        let across = GROUND.map(|(z, y)| [Vec3::new(2600.0, y, z), Vec3::new(2900.0, y, z)]);
+        let strips: Vec<_> = (0..GROUND.len() as u32 - 1)
+            .map(|i| 2 * i)
+            .flat_map(|i| [[i, i + 2, i + 1], [i + 1, i + 2, i + 3]])
+            .collect();
         world.physics.add_static(
             m2_engine::physics::StaticKey::Cell(1),
-            &m2_engine::physics::CollisionShape::cuboid(Vec3::new(400.0, 5.0, 400.0)),
-            Vec3::new(rifle.x, -5.0, rifle.z),
+            &m2_engine::physics::CollisionShape::mesh(across.as_flattened(), &strips).unwrap(),
+            Vec3::ZERO,
             Quat::IDENTITY,
         );
         world.physics.step(DT);
@@ -18954,9 +18972,29 @@ mod tests {
         let mut fleet = Fleet::default();
         let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
         let guids = FLUNG.map(|(name, at, _)| {
-            let guid = m.spawn(name, at.with_y(0.0).to_array()).unwrap();
+            let guid = m.spawn(name, at.to_array()).unwrap();
             let mut spec = crate::npc::tests::tank(Default::default());
             (spec.kind, spec.tracked, spec.mass) = ("car".into(), false, 1500.0);
+            // Its springs, from its template's `_CarPhysicsV2`: the first
+            // and third cars are made with their wheels in the lawn, and
+            // the springs push them up out of it.
+            let (strength, damping, stretch, squeeze, radius) = if name.starts_with("L300") {
+                ((25.0, 23.0), (1.6, 1.6), (0.07, 0.07), (0.1, 0.1), 0.32)
+            } else {
+                ((45.0, 45.0), (3.0, 3.0), (0.1, 0.1), (0.2, 0.2), 0.37)
+            };
+            spec.tuning.springs = Some(m2_engine::tuning::Springs {
+                strength,
+                damping,
+                stretch,
+                squeeze,
+                extra: if name.starts_with("L300") { 0.15 } else { 0.0 },
+                gravity_factor: if name.starts_with("L300") { 2.0 } else { 1.7 },
+                radius: (radius, radius),
+            });
+            for w in &mut spec.wheels {
+                (w.radius, w.centre.y, w.steers) = (radius, radius, w.centre.z > 0.0);
+            }
             game.scene.vehicles.push(crate::scene::ParkedVehicle {
                 spec,
                 model: crate::npc::tests::empty_model(),
@@ -18991,14 +19029,15 @@ mod tests {
         for (&id, (name, at, velocity)) in ids.iter().zip(FLUNG) {
             let physics = &game.scene.world.as_ref().unwrap().physics;
             let from = physics.vehicle_transform(id).unwrap().w_axis.truncate();
-            assert!(from.distance(at.with_y(0.0)) < 1e-2, "{name} at {from}");
+            assert!(from.distance(at) < 1e-2, "{name} at {from}");
             let v = physics.vehicle_velocity(id);
             assert!(v.distance(velocity) < 1e-3, "{name} goes off at {v}");
             // Its 15 radians a second, held to what a body may turn.
             let spin = physics.vehicle_spin(id).y;
             assert!((spin - m2_engine::physics::MAX_ANGULAR_SPEED).abs() < 1e-3);
         }
-        // A second on, each is where a thrown body would be.
+        // A second on, each is where a thrown body would be: the fourth just
+        // so, those made on or in the lawn moved a little by their wheels.
         for _ in 0..60 {
             fleet.sync(&mut game, &mut m, &[]);
             game.scene.world.as_mut().unwrap().physics.step(DT);
@@ -19006,19 +19045,20 @@ mod tests {
         for (&id, (name, at, velocity)) in ids.iter().zip(FLUNG) {
             let physics = &game.scene.world.as_ref().unwrap().physics;
             let now = physics.vehicle_transform(id).unwrap().w_axis.truncate();
-            let want = at.with_y(0.0) + velocity - Vec3::Y * (0.5 * 9.81);
+            let want = at + velocity - Vec3::Y * (0.5 * m2_engine::physics::WORLD_GRAVITY);
             println!("{name}: {now:.1} after 1 s, {want:.1} as thrown");
-            assert!(now.distance(want) < 1.5, "{name} at {now}, not {want}");
+            let off = if at.y < LAWN - 1.0 { 0.1 } else { 2.0 };
+            assert!(now.distance(want) < off, "{name} at {now}, not {want}");
         }
-        // All come down in front of the rifles, 40 to 75 m out.
+        // All come down on the lawn in front of the rifles, 40 to 80 m out.
         let mut down = [None; 4];
         for _ in 0..240 {
             let world = game.scene.world.as_mut().unwrap();
             world.physics.step(DT);
             for (&id, down) in ids.iter().zip(&mut down) {
                 let now = world.physics.vehicle_transform(id).unwrap().w_axis;
-                if now.y < 1.0 {
-                    down.get_or_insert(now.truncate().with_y(0.0) - rifle);
+                if now.y < LAWN + 1.0 {
+                    down.get_or_insert(now.truncate().with_y(rifle.y) - rifle);
                 }
             }
         }
@@ -19026,11 +19066,17 @@ mod tests {
             let ahead = down.expect("it comes down");
             println!("{name}: comes down {ahead:.1} from the rifle");
             assert!(ahead.z > ahead.x.abs(), "{name} {ahead}");
-            assert!((40.0..75.0).contains(&ahead.length()), "{name} {ahead}");
+            assert!((40.0..80.0).contains(&ahead.length()), "{name} {ahead}");
+        }
+        // And stay on it.
+        for (&id, (name, ..)) in ids.iter().zip(FLUNG) {
+            let physics = &game.scene.world.as_ref().unwrap().physics;
+            let y = physics.vehicle_transform(id).unwrap().w_axis.y;
+            assert!((LAWN - 1.0..LAWN + 4.0).contains(&y), "{name} at {y}");
         }
 
         // Moved by the scripts, one is placed there and left standing.
-        let to = Vec3::new(rifle.x + 100.0, 0.0, rifle.z);
+        let to = Vec3::new(rifle.x + 100.0, LAWN, rifle.z);
         m.lua()
             .globals()
             .set("flung", m2_game::events::guid_value(guids[0]))
