@@ -147,6 +147,7 @@ mod raised_vehicle_check;
 mod raw;
 mod reinforce;
 mod requests;
+mod restart_check;
 mod ride;
 mod ridehijack;
 mod right_tank_check;
@@ -166,6 +167,7 @@ mod sound;
 mod spans;
 mod spawn_log;
 mod spray_check;
+mod stack;
 mod startup;
 mod strikes;
 mod subtitles;
@@ -734,6 +736,10 @@ struct Options {
     launch_check: bool,
     /// `--quit-check`.
     quit_check: bool,
+    /// `--restart-check`, or `--restart-check-empty` (`restart_empty` too),
+    /// which never looks for the game's files.
+    restart_check: bool,
+    restart_empty: bool,
     /// `--save-check <slot>`: with `--screenshot --mission`, once the
     /// scripts have run [`SAVE_CHECK_AFTER`] seconds the game is saved to
     /// that pause-menu slot in the 360's record layout, read back and its
@@ -1760,6 +1766,11 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--new-game" => o.start = Some(flow::Start::NewGame),
             "--launch-check" => o.launch_check = true,
             "--quit-check" => o.quit_check = true,
+            "--restart-check" => o.restart_check = true,
+            "--restart-check-empty" => {
+                o.restart_check = true;
+                o.restart_empty = true;
+            }
             "--load-check" | "--save-check-no-world" => o.load_check = true,
             "--save-check-move" => o.save_check_move = true,
             "--save-check" => {
@@ -1853,10 +1864,19 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
     {
         o.alpha = true;
     }
+    if o.restart_check {
+        // The whole game from its front end, in the window whatever else is
+        // asked: only a window is started again.
+        if o.screenshot.take().is_some() {
+            eprintln!("restart-check: takes no picture: it plays in the window");
+        }
+        o.alpha = true;
+        o.to_front_end = true;
+    }
     if o.alpha {
         o.mission = true;
     }
-    if coop_role.is_none() && o.alpha {
+    if coop_role.is_none() && o.alpha && !o.restart_check {
         // The join page copies `m2coop:<code>` before the download: the
         // whole game, launched plain, joins it.
         coop_role = m2_sys::clipboard::text()
@@ -2329,8 +2349,15 @@ fn main() -> anyhow::Result<()> {
     keep_crash_reports();
     errlog::start();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let out = if cfg!(windows) && args.iter().any(|a| a == "--quit-limit-check") {
-        run_with_stack(&args)
+    let asked = |check: &str| args.iter().any(|a| a == check);
+    let out = if cfg!(windows) && asked("--quit-limit-check") {
+        run_with_stack(&args, 64 << 20)
+    } else if asked("--restart-check") || asked("--restart-check-empty") {
+        let out = run_with_stack(&args, restart_check::STACK);
+        if let Err(e) = &out {
+            eprintln!("restart-check: FAIL {e:#}");
+        }
+        out
     } else {
         run(&args, EventLoop::new)
     };
@@ -2350,23 +2377,41 @@ fn main() -> anyhow::Result<()> {
     out
 }
 
-/// The game on a thread with a large stack, for a check that plays it in a
-/// debug build: starting it there takes more than the 1 MB Windows gives
-/// the main thread.
-#[cfg(windows)]
-fn run_with_stack(args: &[String]) -> anyhow::Result<()> {
-    use winit::platform::windows::EventLoopBuilderExtWindows as _;
+/// The game on a thread whose stack has `size` bytes, for a check: plenty
+/// where the stack is not what it checks, or what Windows gives the main
+/// thread ([`restart_check::STACK`]).
+#[cfg(any(windows, target_os = "linux"))]
+fn run_with_stack(args: &[String], size: usize) -> anyhow::Result<()> {
     let args = args.to_vec();
     std::thread::Builder::new()
-        .stack_size(64 << 20)
-        .spawn(move || run(&args, || EventLoop::builder().with_any_thread(true).build()))?
+        .stack_size(size)
+        .spawn(move || {
+            stack::begin();
+            run(&args, any_thread_loop)
+        })?
         .join()
         .map_err(|_| anyhow::anyhow!("the game's thread panicked"))?
 }
 
-#[cfg(not(windows))]
-fn run_with_stack(args: &[String]) -> anyhow::Result<()> {
-    run(args, EventLoop::new)
+#[cfg(not(any(windows, target_os = "linux")))]
+fn run_with_stack(_: &[String], _: usize) -> anyhow::Result<()> {
+    bail!("only the main thread may have the window here, and its stack has the system's size")
+}
+
+/// An event loop for a thread that is not the main one.
+#[cfg(windows)]
+fn any_thread_loop() -> Result<EventLoop<()>, winit::error::EventLoopError> {
+    use winit::platform::windows::EventLoopBuilderExtWindows as _;
+    EventLoop::builder().with_any_thread(true).build()
+}
+
+#[cfg(target_os = "linux")]
+fn any_thread_loop() -> Result<EventLoop<()>, winit::error::EventLoopError> {
+    use winit::platform::{wayland, x11};
+    let mut builder = EventLoop::builder();
+    wayland::EventLoopBuilderExtWayland::with_any_thread(&mut builder, true);
+    x11::EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
+    builder.build()
 }
 
 /// Tells the player, in a message box, why the game stopped (Windows only;
@@ -2492,6 +2537,7 @@ fn run(
         errlog::exit(if binoculars::check() { 0 } else { 1 });
     }
     let install = match &config.install {
+        _ if options.restart_empty => None,
         Some(dir) => Some(Install::find(dir)?),
         None => match Install::detect().or_else(registry_install) {
             Some(found) => {
@@ -2507,6 +2553,9 @@ fn run(
             }
         },
     };
+    if options.restart_check && !options.restart_empty && install.is_none() {
+        bail!("--restart-check needs the game (--install)");
+    }
     if let Some(kind) = &options.camera_check {
         let Some(install) = &install else {
             anyhow::bail!("--camera-check needs the game (--install)");
@@ -2706,6 +2755,9 @@ fn run(
         launch_check: options.launch_check,
         quit_check: options.quit_check.then(QuitCheck::default),
         quit_limit_check: options.quit_limit_check,
+        restart_check: options
+            .restart_check
+            .then(restart_check::RestartCheck::default),
         state: None,
         error: None,
     };
@@ -16280,6 +16332,8 @@ struct Running {
     start_save: Option<PathBuf>,
     /// `--quit-check`, as far as it is ([`QuitCheck`]).
     quit_check: Option<QuitCheck>,
+    /// `--restart-check`, as far as it is.
+    restart_check: Option<restart_check::RestartCheck>,
     /// A menu is up and the world's sounds are held ([`m2_engine::Mixer::hold`]).
     sound_held: bool,
     /// When to load the player's own save as the pause menu does (`--load-at`):
@@ -16368,6 +16422,8 @@ struct App {
     quit_check: Option<QuitCheck>,
     /// `--quit-limit-check`, until its quit.
     quit_limit_check: Option<unload::Stuck>,
+    /// `--restart-check`, as far as it is.
+    restart_check: Option<restart_check::RestartCheck>,
     state: Option<Running>,
     error: Option<anyhow::Error>,
 }
@@ -16499,12 +16555,17 @@ impl App {
         unload.step("letting the mouse go");
         old.set_mouse_look(false);
         self.quit_check = old.quit_check;
+        self.restart_check = old.restart_check;
         self.traffic_log_kept = old.game.roads.take_log();
         let menus = old.flow.is_some();
         // The world and the GPU go first: a window has one swap chain.
         let window = old.let_go(&unload, |w| w);
         let dropped = began.elapsed();
         self.once.again(what, menus);
+        // Without the front end the save is read here.
+        if let (Some(check), Some(_)) = (&mut self.restart_check, &self.once.load) {
+            check.save_loaded();
+        }
         let started = unload.run(unload::NEW_WORLD, || self.start(window, Some(&unload)));
         unload.finish();
         match started {
@@ -16685,6 +16746,7 @@ impl App {
             unload: None,
             start_save: self.once.start_save.take(),
             quit_check: self.quit_check,
+            restart_check: self.restart_check,
             sound_held: false,
             load_at: self
                 .once
@@ -17054,6 +17116,7 @@ impl Running {
             }
         }
         self.step_quit_check();
+        self.step_restart_check();
         if let Some((check, limit)) = &self.cover_check
             && (check.done() || now >= *limit)
         {
@@ -17918,6 +17981,9 @@ impl Running {
             self.set_hero(hero);
         }
         let taken = self.mission.as_mut().is_some_and(|m| m.set_save(s));
+        if let (Some(check), true) = (&mut self.restart_check, taken) {
+            check.save_loaded();
+        }
         eprintln!(
             "front end: play starts from {}{}",
             path.display(),

@@ -616,6 +616,7 @@ pub const FALL_RUMBLE: [f64; 3] = [0.15, 0.5, 1.0];
 
 impl Game {
     pub fn new(scene: Scene, camera: FlyCamera) -> Self {
+        crate::stack::here();
         let on_foot = scene.player.is_some();
         let mut combat = Combat::default();
         if let Some(hp) = scene.hero_health() {

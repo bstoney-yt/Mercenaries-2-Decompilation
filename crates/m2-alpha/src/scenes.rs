@@ -128,6 +128,7 @@ fn own_launch(o: &Options) -> Option<&'static str> {
         (
             o.log_check
                 || o.quit_limit_check.is_some()
+                || o.restart_check
                 || o.survival_check
                 || o.ragdoll_check
                 || o.sea_check

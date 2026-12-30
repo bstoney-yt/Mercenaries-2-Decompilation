@@ -3241,6 +3241,7 @@ impl Scene {
 
     pub fn new(backend: &mut dyn RenderBackend) -> anyhow::Result<Self> {
         let mut materials = MaterialCache::new();
+        crate::stack::here();
         let ground = ground(backend, &mut materials)?;
         let effects = Effects::new(backend, &mut materials)?;
         Ok(Self {
@@ -3424,6 +3425,7 @@ impl Scene {
         spawn: Option<(f32, f32)>,
         start_name: &str,
     ) -> anyhow::Result<()> {
+        crate::stack::here();
         let started = std::time::Instant::now();
         let mut world = World::open(install, backend, &mut self.materials, settings)
             .context("indexing the island")?;
