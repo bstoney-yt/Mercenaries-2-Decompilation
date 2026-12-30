@@ -2114,8 +2114,8 @@ pub struct Npc {
     /// model's own.
     pub outfit: Vec<bool>,
     /// The grenade pause all fighters share (one global in the 360,
-    /// [`m2_engine::ai_mover::PAUSE`]): his copy, counted down, and a new
-    /// one he set this tick for [`People`] to hand to everyone.
+    /// [`m2_engine::ai_mover::PAUSE`]): what is left of it as his turn comes
+    /// ([`People::grenade_pause`]), and a new one he set in it.
     grenade_pause: f32,
     pub grenade_pause_set: Option<f32>,
     /// The smarter soldiers' settings (off: the original's).
@@ -5223,8 +5223,6 @@ impl Npc {
         let stays = self.keeps_place && self.foe_at.is_none();
         let smart = self.smart;
         let mut wanted = Vec3::ZERO;
-        // Grenades are the combat mover's (its state 14 and gate).
-        self.grenade_pause -= dt;
         // Smarter: hit, he runs for cover and stays down a while.
         if smart.enabled && smart.cover && std::mem::take(&mut self.hit) && self.cover.is_none() {
             self.cover = self
@@ -7274,6 +7272,12 @@ pub struct People {
     pub view: Option<m2_engine::Frustum>,
     /// The cover spots claimed ([`m2_engine::ai_cover::Claims`]).
     pub cover_claims: m2_engine::ai_cover::Claims,
+    /// Seconds until any soldier may start a grenade throw. From the 360
+    /// code: one global (0x83134260) for all of them, counted down once a
+    /// frame before their turns (0x822F7E28), which the grenade gate reads
+    /// (0x822C6B78) and whoever starts a throw sets in his own turn
+    /// (0x822C7208), so that the next one's gate is shut in the same frame.
+    grenade_pause: f32,
     /// Whose search the manager steps first next tick, and its tally.
     path_next: usize,
     path_stats: PathStats,
@@ -10842,8 +10846,7 @@ impl People {
             .iter()
             .map(|n| (n.shooter, n.ai.modifier.unwrap_or(human)))
             .collect();
-        // The grenade pause one soldier sets holds for all (one global).
-        let mut shared_pause = None;
+        self.grenade_pause -= dt;
         for (i, npc) in self.npcs.iter_mut().enumerate() {
             npc.smart = self.smarter;
             npc.target_armour = npc.foe_armour.unwrap_or(self.target_armour).max(1);
@@ -10910,6 +10913,7 @@ impl People {
             let seen = self
                 .view
                 .is_none_or(|v| v.sees(npc.character.position + Vec3::Y * 0.9, VIEW_SPHERE));
+            npc.grenade_pause = self.grenade_pause;
             if let Some(step) = npc.off_screen.frame(seen, dt) {
                 crate::spans::time("people: each one's update", || {
                     npc.update(physics, &mut self.rng, threat, step)
@@ -10918,7 +10922,9 @@ impl People {
             fight_time::time(fight_time::CLAIMS, || {
                 Self::renew_cover_claim(&mut self.cover_claims, i as u32, npc, dt)
             });
-            shared_pause = npc.grenade_pause_set.take().or(shared_pause);
+            if let Some(pause) = npc.grenade_pause_set.take() {
+                self.grenade_pause = pause;
+            }
 
             let p = npc.character.position;
             crate::spans::time("people: checks", || {
@@ -11037,11 +11043,6 @@ impl People {
             }
             if let (Some(l), Some(id)) = (npc.launch.take(), npc.ragdoll) {
                 physics.launch_ragdoll(id, l.velocity, l.point);
-            }
-        }
-        if let Some(pause) = shared_pause {
-            for npc in &mut self.npcs {
-                npc.grenade_pause = pause;
             }
         }
         for npc in &mut self.npcs {
@@ -17889,6 +17890,51 @@ pub(crate) mod tests {
             hid.throws = None;
         }
         assert!(throws(&mut hid, &wall, her, &mut rng).is_empty());
+    }
+
+    // One pause for all soldiers (0x83134260): the one whose throw starts
+    // shuts the gate (0x822C6B78) for those whose turn comes after his in
+    // the same frame, and for one who has just come in. ChiCon003's bot was
+    // killed by four grenades thrown in one frame (night of 2026-12-28).
+    #[test]
+    fn a_squad_throws_its_grenades_one_at_a_time() {
+        let mut physics = ground();
+        let dt = 1.0 / 60.0;
+        let her = Some(Vec3::new(0.0, 1.2, 15.0));
+        let squad = || {
+            let mut people = People::default();
+            for k in 0..4 {
+                let at = Vec3::new(k as f32 * 3.0 - 4.5, 1.0, 0.0);
+                let post = Brain::Post { facing: 0.0 };
+                let mut n = Npc::new(0, &rig(), at, 0.0, post, Some(k + 1));
+                n.ai.pursue_speed = 0.0;
+                n.ai.combat_speed = 0.0;
+                n.gun = Some(rifle());
+                n.soldier = true;
+                n.alert = true;
+                people.npcs.push(n);
+            }
+            people
+        };
+        // How many throw in each frame of `seconds`.
+        let mut throws = |people: &mut People, seconds: usize| -> Vec<usize> {
+            (0..60 * seconds)
+                .map(|_| {
+                    people.update(&mut physics, &[], Vec3::ZERO, her, dt);
+                    let thrown = people.npcs.iter_mut().filter_map(|n| n.throws.take());
+                    thrown.count()
+                })
+                .collect()
+        };
+        let mut people = squad();
+        let each = throws(&mut people, 60);
+        assert!(each.iter().sum::<usize>() >= 2, "they do throw");
+        assert_eq!(each.iter().max(), Some(&1), "never two in one frame");
+        // Four who come in while the pause runs wait for it as well.
+        let mut fresh = squad();
+        fresh.grenade_pause = 5.0;
+        assert_eq!(throws(&mut fresh, 4).iter().sum::<usize>(), 0);
+        assert!(throws(&mut fresh, 4).iter().sum::<usize>() >= 1);
     }
 
     #[test]
