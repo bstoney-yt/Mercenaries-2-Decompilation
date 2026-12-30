@@ -368,10 +368,15 @@ pub struct Clouds {
     pub wind: [f32; 2],
     /// Scale on the clouds' colour.
     pub tone: Vec3,
-    /// Light the clouds as the game's cloud shader does, by the sun alone
-    /// through a forward-scattering phase, divided by `1 + mass * this`;
+    /// Light the clouds as the game's cloud shader does, in display values:
+    /// `tone` through a forward-scattering phase, divided by
+    /// `1 + mass * this`, and by the sun with the air in front of them;
     /// `None` keeps the earlier sun-and-sky lighting.
     pub darkness: Option<f32>,
+    /// With `darkness`: the phase's g and its scale.
+    pub phase: [f32; 2],
+    /// With `darkness`: how far `tone` goes to the sun's colour.
+    pub light_blend: f32,
     /// Fade the deck out towards the horizon; off, it runs on to it, as
     /// a large enough quad would.
     pub horizon_fade: bool,
@@ -391,6 +396,8 @@ impl Default for Clouds {
             wind: [1.0, 0.0],
             tone: Vec3::ONE,
             darkness: None,
+            phase: [0.0; 2],
+            light_blend: 0.0,
             horizon_fade: true,
             opacity: 0.6,
             reach: None,
@@ -428,15 +435,10 @@ pub struct Haze {
     /// The game's haze instead: two layers of air, each `(force,
     /// 1 / limit)`, density falling linearly from `force` at height 0 to
     /// nothing at the limit, and the light it adds reckoned in display
-    /// values; `None` keeps the scale heights and `density` above.
+    /// values, what it keeps of the light behind multiplied by the sun's
+    /// colour (`Lighting::sun_color`); `None` keeps the scale heights and
+    /// `density` above.
     pub layers: Option<[f32; 4]>,
-    /// With `layers`: a display colour what the air keeps of a surface's
-    /// light is also tinted by, as the game's shaders multiply it by
-    /// `E * dirLightColor * ScatteringTermMultiplier.x`; the clouds' sun
-    /// is divided by it, so they keep their colour.
-    pub sun_tint: Option<Vec3>,
-    /// Surfaces take the sun's brightness without its hue.
-    pub grey_sun: bool,
 }
 
 impl Default for Haze {
@@ -451,8 +453,6 @@ impl Default for Haze {
             rayleigh_height: 8000.0,
             mie_height: 1200.0,
             layers: None,
-            sun_tint: None,
-            grey_sun: false,
         }
     }
 }
