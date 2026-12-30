@@ -2740,7 +2740,17 @@ impl ParkedVehicle {
             return None;
         }
         let m = self.seat_mount(seat, switch)?;
-        Some((&m.weapon, self.rounds_of(m)?))
+        Some((&m.weapon, self.coupled_rounds(m)?))
+    }
+
+    /// The rounds left in mounted weapon `m` and those coupled to fire
+    /// together with it, added up as the HUD does (0x8234D030); `None` for
+    /// one whose rounds aren't counted ([`Self::rounds_of`]).
+    pub fn coupled_rounds(&self, m: &m2_engine::weapons::Mounted) -> Option<u32> {
+        (self.spec.armed.iter())
+            .filter(|o| o.seat == m.seat && o.priority == m.priority)
+            .map(|o| self.rounds_of(o))
+            .sum()
     }
 
     /// The weapon armed seat `seat` fires with the switch at `switch`,

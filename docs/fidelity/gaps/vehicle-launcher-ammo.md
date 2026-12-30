@@ -58,11 +58,8 @@ AI crews and pilots are unchanged: they had clips and reloads already
 
 ## Not ported
 
-- **Rate of a chain.** The 360 waits the weapon's gap divided by the number of
-  weapons in a kind 1 chain (0x82283A10, 0x823FA280), so two pods fire twice
-  as fast as one. Ours waits the whole gap.
-- **Kind 0 chains** (pairs of machine guns) fire together. Ours fire in turn,
-  so the pair lasts twice as many shots as on the 360.
+- The rate of a kind 1 chain and the shared fire of a kind 0 chain: ported
+  since, [coupled-vehicle-guns.md](coupled-vehicle-guns.md).
 - A weapon's clip is the object's on the 360, whoever fires it. Ours keeps the
   AI's count and hers apart, so a vehicle taken from its crew is full.
 - A weapon is made anew when its vehicle wakes (0x823F8D90). Whether its

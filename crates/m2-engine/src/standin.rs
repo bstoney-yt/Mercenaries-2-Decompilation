@@ -30,7 +30,7 @@ use std::collections::HashSet;
 use m2_assets::name_hash;
 
 use crate::osprey;
-use crate::weapons::{Armament, Blast, Mount};
+use crate::weapons::{Armament, Blast, Coupling, Mount};
 use crate::world::Templates;
 
 /// The Osprey's templates.
@@ -115,8 +115,18 @@ fn osprey_armament(templates: &Templates) -> Option<Armament> {
     Some(Armament {
         mounts,
         couplings: vec![
-            (link("v22_missile_l"), link("v22_missile_r")),
-            (link("v22_gun_l"), link("v22_gun_r")),
+            // Invented, as this whole armament is: missiles in turn and
+            // guns together, as the game's own pairs are.
+            Coupling {
+                link: link("v22_missile_l"),
+                next: link("v22_missile_r"),
+                in_turn: true,
+            },
+            Coupling {
+                link: link("v22_gun_l"),
+                next: link("v22_gun_r"),
+                in_turn: false,
+            },
         ],
         seats: vec![(
             name_hash("seat_driver"),

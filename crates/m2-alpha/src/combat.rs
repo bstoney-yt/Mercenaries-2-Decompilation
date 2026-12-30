@@ -3235,12 +3235,12 @@ pub struct Combat {
     pub ordered: std::collections::HashMap<u32, Vec<crate::orders::Target>>,
     pub pilot_view: Option<(Vec3, Vec3)>,
     pilot_guns: std::collections::HashMap<(usize, usize), PilotGun>,
-    /// Each vehicle weapon's cone past its `ScatterMin` (by vehicle, seat
-    /// and weapon) and when it last fired, on [`Combat::clock`]: every
-    /// gun's rounds widen and settle its cone as hers do (0x82283A10,
+    /// Each vehicle weapon's cone past its `ScatterMin` (by vehicle, seat,
+    /// weapon and which of those coupled there it is) and when it last
+    /// fired, on [`Combat::clock`]: every gun's rounds widen and settle its cone as hers do (0x82283A10,
     /// 0x8227F7A8), settled here as it next fires.
     mount_blooms:
-        std::collections::HashMap<(usize, usize, usize), (m2_engine::weapons::Bloom, f32)>,
+        std::collections::HashMap<(usize, usize, usize, usize), (m2_engine::weapons::Bloom, f32)>,
     /// Seconds of fighting so far.
     clock: f32,
     /// Log every vehicle round's aim, stray, cone and impact (checks).
@@ -7967,11 +7967,11 @@ impl Combat {
     }
 
     /// Fires vehicle `i`'s weapon of `priority` for armed seat `seat`
-    /// ([`armed_seats`]' index) at `goal`, else at her crosshair: rounds
-    /// or rockets from its hardpoints in turn, by its weapon's and
-    /// ammunition's templates. The seconds until it may fire again; `None`
-    /// if that seat has no such weapon (or is a tank driver's, whose
-    /// cannon [`Combat::vehicle_fire`] fires).
+    /// ([`armed_seats`]' index) at `goal`, else at her crosshair, and with
+    /// it those coupled to fire together with it (a pair of machine guns:
+    /// 0x82283A10, [`m2_engine::weapons::mounted`]). The seconds until it
+    /// may fire again; `None` if that seat has no such weapon (or is a
+    /// tank driver's, whose cannon [`Combat::vehicle_fire`] fires).
     fn fire_mount(
         &mut self,
         f: &mut Field<'_>,
@@ -7981,26 +7981,41 @@ impl Combat {
         goal: Option<Vec3>,
     ) -> Option<f32> {
         let v = f.vehicles.get(i)?;
-        let seats = armed_seats(v);
-        let seat_ix = seat;
-        let &seat = seats.get(seat_ix)?;
-        if seat_ix == 0 && v.spec.cannon() {
+        let &name = armed_seats(v).get(seat)?;
+        if seat == 0 && v.spec.cannon() {
             return None;
         }
-        let m = v
-            .spec
-            .armed
-            .iter()
-            .find(|m| m.seat == seat && m.priority == priority)
-            .cloned()?;
-        let gap = m.weapon.gap();
+        let guns: Vec<_> = (v.spec.armed.iter())
+            .filter(|m| m.seat == name && m.priority == priority)
+            .cloned()
+            .collect();
+        let mut wait = None;
+        for (k, m) in guns.iter().enumerate() {
+            let gap = self.fire_gun(f, (i, seat, priority, k), m, goal)?;
+            wait = Some(gap.max(wait.unwrap_or(0.0)));
+        }
+        wait
+    }
+
+    /// Fires mounted weapon `m`, the `k`th of those coupled to fire
+    /// together in `mount` (vehicle, armed seat, priority, `k`): rounds or
+    /// rockets from its hardpoints in turn, by its weapon's and
+    /// ammunition's templates ([`Combat::fire_mount`]).
+    fn fire_gun(
+        &mut self,
+        f: &mut Field<'_>,
+        (i, seat_ix, priority, k): (usize, usize, usize, usize),
+        m: &m2_engine::weapons::Mounted,
+        goal: Option<Vec3>,
+    ) -> Option<f32> {
+        let gap = m.gap();
         // Her shot takes a round from its clip, and an empty clip fires
         // nothing ([`crate::scene::ParkedVehicle::take_round`]). With
         // endless ammunition that pull reloads it, and it may fire in the
         // next frame (0x8242E7A0, 0x82285548: no wait of its own).
-        if goal.is_none() && !f.vehicles.get_mut(i)?.take_round(&m) {
+        if goal.is_none() && !f.vehicles.get_mut(i)?.take_round(m) {
             if self.endless_ammo {
-                f.vehicles.get_mut(i)?.reload_mount(&m);
+                f.vehicles.get_mut(i)?.reload_mount(m);
                 return Some(0.0);
             }
             return Some(gap);
@@ -8014,11 +8029,8 @@ impl Combat {
         };
         // Its hardpoints in turn, where the model has them (on the turret,
         // turned with it); else the gun's muzzle, else its nose.
-        let node = m
-            .nodes
-            .get(self.ripple % m.nodes.len().max(1))
-            .copied()
-            .flatten();
+        let turn = self.ripple % m.nodes.len().max(1);
+        let node = m.nodes.get(turn).copied().flatten();
         self.ripple += 1;
         let (lo, hi) = v.spec.bounds;
         // Turned and tilted with its turret (her seat's aimer, or the main
@@ -8082,8 +8094,10 @@ impl Combat {
         // [`m2_engine::weapons::stray_360`]). Its trigger counts as held
         // between rounds no more than two gaps apart (inferred).
         let feel = w.feel;
-        let mount = (i, seat_ix, priority);
-        let stray = |c: &mut Self| c.mount_stray(mount, &feel, gap, aim);
+        // (Each hardpoint's weapon has a cone of its own.)
+        let mount = (i, seat_ix, priority, k + turn);
+        let own_gap = w.gap();
+        let stray = |c: &mut Self| c.mount_stray(mount, &feel, own_gap, aim);
         let one = stray(self);
         let look = (w.flight() != m2_engine::weapons::Flight::Round).then(|| {
             self.mount_launches = self.mount_launches.wrapping_add(1);
@@ -8266,13 +8280,13 @@ impl Combat {
     }
 
     /// One round's way out of vehicle weapon `mount` (vehicle, seat,
-    /// weapon) feeling as `feel`, `gap` seconds between its rounds, aimed
-    /// along `aim`: within its cone as it stands, settled since its last
+    /// weapon, which of those coupled) feeling as `feel`, `gap` seconds
+    /// between its rounds, aimed along `aim`: within its cone as it stands, settled since its last
     /// round, which the round then widens (0x82283A10, 0x822838B0,
     /// 0x8227F7A8; see [`Combat::fire_mount`]).
     fn mount_stray(
         &mut self,
-        mount: (usize, usize, usize),
+        mount: (usize, usize, usize, usize),
         feel: &Feel,
         gap: f32,
         aim: Vec3,
@@ -8398,7 +8412,7 @@ impl Combat {
             };
             let hint = m.weapon.hint;
             let (near, far) = hint.map_or((0.0, GUNNER_RANGE), |h| (h.min_range, h.range));
-            let gap = m.weapon.gap();
+            let gap = m.gap();
             let size = m2_engine::weapons::AiClip::size(m);
             let Some(at) = foes
                 .iter()
@@ -8541,7 +8555,7 @@ impl Combat {
                 let guided = m.weapon.ammo.homing;
                 let skip = v.id;
                 let (near, far) = hint.map_or((0.0, GUNNER_RANGE), |h| (h.min_range, h.range));
-                let gap = m.weapon.gap();
+                let gap = m.gap();
                 let size = m2_engine::weapons::AiClip::size(m);
                 let aim_ai = m.weapon.aim_ai;
                 let (speed, fall) = (m.weapon.ammo.velocity, m.weapon.ammo.gravity);
@@ -8938,7 +8952,7 @@ impl Combat {
             // weapon's own cone ([`Combat::mount_stray`]; 0x82283A10).
             let line = aim;
             let aim = match gun.and_then(|g| self.feels.get(&g.weapon).copied()) {
-                Some(feel) => self.mount_stray((i, usize::MAX, 0), &feel, self.reload, aim),
+                Some(feel) => self.mount_stray((i, usize::MAX, 0, 0), &feel, self.reload, aim),
                 None => {
                     self.last_stray = (0.0, 0.0);
                     aim
@@ -9060,7 +9074,7 @@ impl Combat {
             self.firing = ammo.template;
             // Its round strays as every gun's does ([`Combat::mount_stray`]).
             let line = aim;
-            let aim = self.mount_stray((i, usize::MAX, 1), &w.feel, w.gap(), aim);
+            let aim = self.mount_stray((i, usize::MAX, 1, 0), &w.feel, w.gap(), aim);
             let reach = round_reach(from, aim);
             let hit = cast_shot(f.physics, f.people, from, aim, reach, None, Some(id));
             let to = hit.map_or(from + aim * reach, |h| from + aim * h.0);
@@ -9320,7 +9334,7 @@ impl Combat {
         gun.at = Some(Vec3::ZERO);
         self.wires.insert((i, 0), Default::default());
         self.pilot_guns.insert((i, 0), Default::default());
-        self.mount_blooms.insert((i, 0, 0), Default::default());
+        self.mount_blooms.insert((i, 0, 0, 0), Default::default());
         self.ignitors.areas.push(m2_engine::fire::FireArea {
             template: 1,
             at: Vec3::ZERO,
@@ -15616,7 +15630,55 @@ pub(crate) mod tests {
         assert_eq!(v.rounds_of(&other), Some(2));
     }
 
-    /// Rockets her two pods of 8 (one a second) launch in 20 s of holding
+    // A pull fires a pair of machine guns coupled to fire together, a round
+    // out of each one's clip (0x82283A10), and the gun box adds the two up
+    // (0x8234D030). In her hands and in a crew's.
+    #[test]
+    fn a_pair_of_guns_coupled_together_both_fire_at_a_pull() {
+        let mut physics = ground();
+        let mut heli = gunship(0.0);
+        let [guns, pods] = [0, 1].map(|k| heli.spec.armed[k].clone());
+        let mut left = guns.clone();
+        let mut right = guns;
+        (left.nodes, right.nodes) = (vec![Some(0)], vec![Some(1)]);
+        let gap = left.weapon.gap();
+        heli.spec.armed = vec![left, right, pods];
+        heli.spec.rest = vec![Mat4::from_translation(Vec3::X); 2];
+        heli.id = Some(physics.add_vehicle(&heli.spec, Vec3::Y * 60.0, 0.0));
+        let mut vehicles = vec![heli];
+        let mut player = Player::new(0.0, 60.0, 0.0, None);
+        player.driving = Some(0);
+        player.seated = true;
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut combat = Combat::default();
+        let mut pull = |goal| {
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            combat.sounds.clear();
+            let wait = combat.fire_mount(&mut field, 0, 0, 0, goal);
+            let shots = (combat.sounds.iter())
+                .filter(|s| matches!(s, Sound::Shot { .. }))
+                .count();
+            let v = &vehicles[0];
+            let each = [0, 1].map(|k| v.rounds_of(&v.spec.armed[k]));
+            (wait, shots, each, v.seat_rounds(0, 0).map(|r| r.1))
+        };
+        let (one, both) = (Some(299), Some(598));
+        assert_eq!(pull(None), (Some(gap), 2, [one, one], both), "hers");
+        // (A crew's clip is its own count, not hers.)
+        let ahead = Some(Vec3::new(0.0, 60.0, 200.0));
+        assert_eq!(pull(ahead), (Some(gap), 2, [one, one], both), "a crew's");
+        assert_eq!(combat.mount_blooms.len(), 2, "a cone each");
+    }
+
+    /// Rockets her two pods of 8 (one a second each) launch in 20 s of holding
     /// the trigger, stepped at 1/30 s, and how many are then left.
     fn rockets_launched(
         vehicles: &mut [ParkedVehicle],
@@ -15684,10 +15746,10 @@ pub(crate) mod tests {
         let mut vehicles = [heli];
         let (fired, left) = rockets_launched(&mut vehicles, &mut physics, true);
         assert!(
-            (19..=20).contains(&fired),
-            "{fired} in 20 s at one a second"
+            (38..=40).contains(&fired),
+            "{fired} in 20 s from two pods of one a second each (0x823FA280)"
         );
-        assert_eq!(left, Some(32 - fired));
+        assert_eq!(left, Some(48 - fired));
     }
 
     /// An attack helicopter as her play had one (2026-12-24): a turret
@@ -15802,7 +15864,8 @@ pub(crate) mod tests {
             };
             let mut trails = std::collections::HashSet::new();
             let mut first = None;
-            // Long enough for a second rocket, a second after the first.
+            // Long enough for three rockets: each pod's fires once a second,
+            // and the two take turns (0x823FA280).
             for _ in 0..70 {
                 let mut field = Field {
                     physics: &mut physics,
@@ -15843,8 +15906,8 @@ pub(crate) mod tests {
             if gravity == 0.0 {
                 assert!(velocity.angle_between(goal - at) < 0.02);
             }
-            // Two rockets, each with a trail of its own.
-            assert_eq!(trails.len(), 2, "{trails:?}");
+            // Each has a trail of its own.
+            assert_eq!(trails.len(), 3, "{trails:?}");
         }
     }
 
