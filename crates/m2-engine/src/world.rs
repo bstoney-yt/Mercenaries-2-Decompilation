@@ -653,6 +653,20 @@ pub struct Templates {
 }
 
 impl Templates {
+    /// Each fighting template's `Ai` `Accuracy` and `Honorable`, by its
+    /// name, lower case (of twins by name, the lowest id's).
+    pub fn fighter_aims(&self) -> HashMap<String, (f32, f32)> {
+        let mut ids: Vec<u32> = self.ai.keys().copied().collect();
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        ids.into_iter()
+            .filter_map(|id| {
+                let ai = &self.ai[&id];
+                let name = self.names.get(&id)?.to_ascii_lowercase();
+                Some((name, (ai.accuracy, ai.honorable)))
+            })
+            .collect()
+    }
+
     /// The template an entity or template name (`M151 Softtop (VZ)
     /// 0x0012abcd`, `AMX30`) names, whatever its case.
     pub fn get(&self, name: &str) -> Option<&TemplateInfo> {
@@ -5082,6 +5096,29 @@ mod tests {
         assert_eq!(db.engine_for_model(1), Some(0xaa));
         assert_eq!(db.engine_for_model(2), None);
         assert_eq!(db.engine_for_model(3), None);
+    }
+
+    #[test]
+    fn a_fighters_aim_is_found_by_his_templates_name() {
+        let ai = |accuracy, honorable| AiProfile {
+            accuracy,
+            honorable,
+            ..AiProfile::default()
+        };
+        let named = |id, n: &str| (id, n.to_owned());
+        let db = Templates {
+            names: HashMap::from([
+                named(1, "Allied Soldier"),
+                named(2, "Allied Soldier"),
+                named(3, "Crate"),
+            ]),
+            ai: HashMap::from([(1, ai(0.9, 0.8)), (2, ai(0.1, 0.1)), (4, ai(0.2, 0.2))]),
+            ..Templates::default()
+        };
+        assert_eq!(
+            db.fighter_aims(),
+            HashMap::from([("allied soldier".to_owned(), (0.9, 0.8))])
+        );
     }
 
     // PirCon004's scripts spawn its organ boxes (a prop's template) onto

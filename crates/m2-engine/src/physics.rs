@@ -42,6 +42,7 @@ use crate::tuning::{
 use crate::vehicle::VehicleSpec;
 use rapier3d::prelude as r;
 
+mod cargo_bed;
 mod ground_snapshot;
 pub use ground_snapshot::GroundSnapshot;
 mod winch_cable;
@@ -180,7 +181,7 @@ struct HavokFriction<'a> {
 }
 
 impl r::PhysicsHooks for HavokFriction<'_> {
-    /// Loose pieces of one object never meet each other; any others meet
+    /// One object's own bodies never meet each other; any others meet
     /// by their groups ([`filtered_apart`]).
     fn filter_contact_pair(&self, context: &r::PairFilterContext) -> Option<r::SolverFlags> {
         let (Some(a), Some(b)) = (
@@ -317,7 +318,8 @@ fn max_speed_fade(top: f32, speed: f32) -> f32 {
     ((top - speed.abs()) / (0.1 * top).max(1e-3)).clamp(0.0, 1.0)
 }
 
-/// Whether two colliders are of one object's system group, so never meet.
+/// Whether two colliders are of one object's system group, so never meet:
+/// a broken model's pieces, a tank's hull, turret and gun.
 ///
 /// From the 360 code: the world's group filter (0x824CD1A0) refuses a
 /// pair whose filter words (system group in the top 16 bits) share a
@@ -1904,6 +1906,30 @@ impl CollisionShape {
             source: None,
             leaves: None,
         }
+    }
+
+    /// Solid convex pieces, each the hull of its points (as a vehicle's
+    /// `PHY2` hull set is); `None` if none has a hull.
+    pub fn solids(pieces: &[Vec<Vec3>]) -> Option<Self> {
+        let hulls: Vec<_> = (pieces.iter())
+            .filter_map(|p| {
+                let points: Vec<_> = p.iter().map(|&v| vector(v)).collect();
+                r::SharedShape::convex_hull(&points)
+            })
+            .map(|hull| (r::Pose::IDENTITY, hull))
+            .collect();
+        if hulls.is_empty() {
+            return None;
+        }
+        let triangles = (hulls.iter())
+            .filter_map(|(_, h)| h.as_convex_polyhedron())
+            .map(|h| h.to_trimesh().1.len())
+            .sum();
+        Some(Self {
+            shape: r::SharedShape::compound(hulls),
+            triangles,
+            ..Self::cuboid(Vec3::ONE)
+        })
     }
 
     /// A triangle mesh; `None` if it has no valid triangle.
@@ -6224,6 +6250,7 @@ impl Physics {
         self.part("physics: turrets, boats, helis, ragdolls", mark);
         let mark = std::time::Instant::now();
         self.sweep_fast_movers(dt);
+        let riding = self.goods_riding();
         self.part("physics: fast movers swept", mark);
         let mark = std::time::Instant::now();
         // Only AI pilots' helicopters and their cables (the player's flies
@@ -6252,6 +6279,7 @@ impl Physics {
             },
             &(),
         );
+        self.hold_goods_out_of_beds(&riding);
         self.weigh_fakes_again(lightened);
         self.space_cables();
         self.part("physics: rapier step", mark);
@@ -6436,9 +6464,10 @@ impl Physics {
     /// goods are pushed as Rapier solved it. Friction is left alone: a bed
     /// has none while its car is upright ([`car_hull_friction`]).
     ///
-    /// The pushes are those of `solver_manifolds`: a bed is a mesh, whose
-    /// contacts Rapier merges before it solves them, and `manifolds` then
-    /// holds none.
+    /// The pushes are those of `solver_manifolds`, which holds them for either
+    /// kind of bed. Against solid pieces it is the plain `manifolds`; against
+    /// a sheet of triangles (a model without a hull set) Rapier merges the
+    /// contacts before it solves them, and `manifolds` holds none.
     fn lighten_goods(&mut self) {
         if self.cargo_bodies.is_empty() || self.car_mass_change == 1.0 {
             return;
@@ -6749,7 +6778,7 @@ impl Physics {
         let w = &mut self.world;
         self.sweeps.retain(|&h, _| w.bodies.get(h).is_some());
         for (h, b) in w.bodies.iter_mut() {
-            if !b.is_dynamic() {
+            if !b.is_dynamic() || self.cargo_bodies.contains(&h) {
                 continue;
             }
             let sweep = match self.sweeps.get_mut(&h) {
@@ -7361,15 +7390,22 @@ impl Physics {
         {
             b.set_linvel(vector(Vec3::ZERO), false);
             b.set_angvel(vector(Vec3::ZERO), false);
-            // Without continuous collision: goods ride at the bed's speed,
-            // and Rapier's CCD, which sweeps each body's world motion, let
-            // a crate the bed's walls press on pass through them (nightly
-            // PirCon002 and its game check: the T300's rum crates went out
-            // through the tailgate, 24 of 25 in 2.5 s pulling away, and up
-            // to 20 of 25 in 30 s cruising at 11 m/s over bumps while
-            // steering; without CCD, 25 of 25 stay in both, offline with
-            // the T300's own bed and crates). Invented: the 360's bodies
-            // are Havok's, whose quality types the port doesn't model.
+            // Made without continuous collision, and from the next step given
+            // its truck's setting while it is on one ([`Physics::goods_riding`]).
+            // It must not have it on by itself: Rapier sweeps two bodies'
+            // world motions against each other when just one of them has it
+            // on, and that (inferred) let a crate the bed's walls press on
+            // through them (nightly PirCon002 and its game check: the T300's rum
+            // crates went out through the tailgate, 24 of 25 in 2.5 s pulling
+            // away, and up to 20 of 25 in 30 s cruising at 11 m/s over bumps
+            // while steering). With both on or both off they are never swept
+            // against each other, and `hold_goods_out_of_beds` keeps goods
+            // off the walls. Checked on an invented truck only, where goods
+            // swept against an unswept truck do get out
+            // (`a_load_stays_behind_its_tailgate_pulling_away_and_cruising`);
+            // that nightly run was not repeated with the T300's own bed.
+            // Invented: the 360's bodies are Havok's, whose quality types
+            // the port doesn't model.
             b.enable_ccd(false);
             b.sleep();
             // Rapier wakes a body whose colliders were just added at the
@@ -7490,7 +7526,9 @@ impl Physics {
 
     /// Puts vehicle `id`'s own collision, `shape` (its `PHY2`, model
     /// space), on it for the goods riding it to lie on ([`BED`]): a
-    /// pickup's bed floor and sides, which its hull's box doesn't have.
+    /// pickup's bed floor and sides, solid where its model has solid ones
+    /// ([`crate::vehicle::load_bed`]). No good crosses them
+    /// ([`hold_goods_out_of_beds`](Self::hold_goods_out_of_beds)).
     /// Nothing but goods meets it, and it adds nothing to the mass. Once a
     /// vehicle; false if it isn't placed.
     ///
@@ -7523,18 +7561,28 @@ impl Physics {
             } else {
                 bed.friction
             };
-            let collider = r::ColliderBuilder::new(shape.shape.clone())
-                .density(0.0)
-                .friction(friction)
-                .friction_combine_rule(r::CoefficientCombineRule::Min)
-                .restitution(bed.restitution)
-                .collision_groups(r::InteractionGroups::new(
-                    BED,
-                    CARGO,
-                    r::InteractionTestMode::And,
-                ));
+            // Solid pieces each as a collider of their own, as the chassis's
+            // are: Rapier sizes a body by its colliders' bounding spheres, so
+            // one round them all would change how an empty truck is swept.
+            let pieces = match shape.shape.as_compound() {
+                Some(all) => all.shapes().to_vec(),
+                None => vec![(r::Pose::IDENTITY, shape.shape.clone())],
+            };
             let chassis = v.controller.chassis;
-            insert_collider(&mut self.world, collider, Some(chassis));
+            for (at, piece) in pieces {
+                let collider = r::ColliderBuilder::new(piece)
+                    .position(at)
+                    .density(0.0)
+                    .friction(friction)
+                    .friction_combine_rule(r::CoefficientCombineRule::Min)
+                    .restitution(bed.restitution)
+                    .collision_groups(r::InteractionGroups::new(
+                        BED,
+                        CARGO,
+                        r::InteractionTestMode::And,
+                    ));
+                insert_collider(&mut self.world, collider, Some(chassis));
+            }
             // The bed is the 360 truck's own collision from the start, so
             // adding it here wakes nothing: Rapier wakes a body at the step
             // after a collider is added to it, and an asleep truck goes back
@@ -8575,6 +8623,25 @@ impl Physics {
                 }
             }
         }
+        // One object, one system group ([`filtered_apart`]): its turret and
+        // gun never meet its hull. From the 360 code, as there; inferred
+        // for these: that their records pick the group nearly all do (0).
+        // Before, a gun inside its hull met it, and each step
+        // [`change_masses_at_cars`](Self::change_masses_at_cars) took the
+        // gun for a loose body and pushed both the same way.
+        if let Some(h) = &hinge {
+            let system = self.new_system();
+            let parts = [Some(body), Some(h.body), h.gun.as_ref().map(|g| g.body)];
+            for b in parts.into_iter().flatten() {
+                let colliders = (self.world.bodies.get(b)).map(|b| b.colliders().to_vec());
+                for c in colliders.unwrap_or_default() {
+                    if let Some(c) = self.world.colliders.get_mut(c) {
+                        c.user_data = system;
+                        c.set_active_hooks(c.active_hooks() | r::ActiveHooks::FILTER_CONTACT_PAIRS);
+                    }
+                }
+            }
+        }
         let own = CarHandling {
             top: spec.tuning.max_speed.unwrap_or(top),
             reverse_top: match spec.tuning.engine {
@@ -9247,6 +9314,25 @@ impl Physics {
         let q = Quat::from_array(hull.position().rotation.to_array()).inverse()
             * Quat::from_array(turret.position().rotation.to_array());
         Some(2.0 * q.y.atan2(q.w))
+    }
+
+    /// How far a vehicle's turret and gun on bodies of their own are off
+    /// their hinges, the further of the two, metres; `None` for one without
+    /// (for the checks).
+    pub fn hinges_off(&self, id: VehicleId) -> Option<f32> {
+        let v = self.vehicles.get(id.0).and_then(Option::as_ref)?;
+        let h = v.hinge.as_ref()?;
+        let w = &self.world;
+        let gun = h.gun.as_ref().map(|g| (h.body, g.body));
+        let pairs = std::iter::once((v.controller.chassis, h.body)).chain(gun);
+        pairs
+            .flat_map(|(a, b)| w.impulse_joints.joints_between(a, b))
+            .filter_map(|(_, j)| {
+                let on = |h, at| Some(vec3(w.bodies.get(h)?.position().transform_point(at)));
+                let first = on(j.body1(), j.data.local_anchor1())?;
+                Some(first.distance(on(j.body2(), j.data.local_anchor2())?))
+            })
+            .reduce(f32::max)
     }
 
     /// An AI pilot's stick messages for a helicopter
@@ -10274,10 +10360,13 @@ impl Physics {
             body.set_linear_damping(m.linear_damping);
             body.set_angular_damping(m.angular_damping);
             let old: Vec<_> = body.colliders().to_vec();
-            let groups = old
+            // Its system group too ([`filtered_apart`]): an object keeps its
+            // groups through rebuilds (0x8216C428), and here its turret and
+            // gun stay on the wreck.
+            let kept = old
                 .first()
                 .and_then(|&h| self.world.colliders.get(h))
-                .map(|c| c.collision_groups());
+                .map(|c| (c.collision_groups(), c.user_data, c.active_hooks()));
             let chassis = v.controller.chassis;
             for h in old {
                 self.bumpers.remove(&h);
@@ -10295,8 +10384,11 @@ impl Physics {
                 let mut c = r::ColliderBuilder::new(shape)
                     .friction(m.friction)
                     .friction_combine_rule(r::CoefficientCombineRule::Min);
-                if let Some(g) = groups {
-                    c = c.collision_groups(g);
+                if let Some((groups, system, hooks)) = kept {
+                    c = c
+                        .collision_groups(groups)
+                        .user_data(system)
+                        .active_hooks(hooks);
                 }
                 let c = if i == 0 {
                     c.mass_properties(mass)
@@ -10506,36 +10598,73 @@ impl Physics {
         }
     }
 
-    /// Puts a vehicle at `position` facing `rotation`, at rest (for the
-    /// offscreen checks).
+    /// Puts a vehicle at `position` facing `rotation`, at rest: its hull,
+    /// and its turret and gun as they stand on it.
+    ///
+    /// From the 360 code: an object's transform set (0x82181D78, its physics
+    /// actor's +0x84) goes to its main body, and each of its other bodies is
+    /// moved by what that one was. Before, only the hull was put here.
+    /// VzaCon001's AMX30, brought 1.8 m up to a delivery's hook, was doing
+    /// 41 m/s a second later (2026-12-29); a stand-in tank brought up as far
+    /// had its gun left inside the hull and was thrown at 58 m/s. At rest is
+    /// the port's own.
     pub fn place_vehicle(&mut self, id: VehicleId, position: Vec3, rotation: Quat) {
         self.let_go_vehicle(id);
         let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
             return;
         };
-        if let Some(body) = self.world.bodies.get_mut(v.controller.chassis) {
-            body.set_position(pose(position, rotation.normalize()), true);
-            body.set_linvel(vector(Vec3::ZERO), true);
-            body.set_angvel(vector(Vec3::ZERO), true);
+        let hinge = v.hinge.as_ref();
+        let bodies = std::iter::once(v.controller.chassis)
+            .chain(hinge.map(|h| h.body))
+            .chain(hinge.and_then(|h| h.gun.as_ref()).map(|g| g.body));
+        let to = pose(position, rotation.normalize());
+        let Some(was) = (self.world.bodies.get(v.controller.chassis)).map(|b| *b.position()) else {
+            return;
+        };
+        for h in bodies {
+            if let Some(body) = self.world.bodies.get_mut(h) {
+                let on_hull = was.inv_mul(body.position());
+                body.set_position(to * on_hull, true);
+                body.set_linvel(vector(Vec3::ZERO), true);
+                body.set_angvel(vector(Vec3::ZERO), true);
+            }
         }
     }
 
-    /// Turns an overturned vehicle upright where it is.
+    /// Turns an overturned vehicle upright where it is: its hull, and its
+    /// turret and gun as they stand on it. Invented: how the original rights
+    /// one was not found.
+    ///
+    /// Inferred: that its turret and gun come along. From the 360 code, a
+    /// tank's transform set (0x82181D78, its physics actor's +0x84) takes
+    /// each of its other bodies by what its main one was moved, but nothing
+    /// was found that rights a vehicle by it. Before, they stayed 1.5 m under
+    /// its hull as they lay, and their joints threw it about.
     pub fn right_vehicle(&mut self, id: VehicleId) {
         let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
             return;
         };
-        if let Some(body) = self.world.bodies.get_mut(v.controller.chassis) {
-            let p = *body.position();
-            let forward = p.rotation * r::Vector::Z;
-            let yaw = forward.x.atan2(forward.z);
-            let t = p.translation + r::Vector::Y * 1.5;
-            body.set_position(
-                r::Pose::from_parts(t, r::Rotation::from_rotation_y(yaw)),
-                true,
-            );
-            body.set_linvel(r::Vector::ZERO, true);
-            body.set_angvel(r::Vector::ZERO, true);
+        let chassis = v.controller.chassis;
+        let hinge = v.hinge.as_ref();
+        let parts = std::iter::once(chassis)
+            .chain(hinge.map(|h| h.body))
+            .chain(hinge.and_then(|h| h.gun.as_ref()).map(|g| g.body));
+        let Some(was) = self.world.bodies.get(chassis).map(|b| *b.position()) else {
+            return;
+        };
+        let forward = was.rotation * r::Vector::Z;
+        let yaw = forward.x.atan2(forward.z);
+        let to = r::Pose::from_parts(
+            was.translation + r::Vector::Y * 1.5,
+            r::Rotation::from_rotation_y(yaw),
+        );
+        for h in parts {
+            if let Some(body) = self.world.bodies.get_mut(h) {
+                let on_hull = was.inv_mul(body.position());
+                body.set_position(to * on_hull, true);
+                body.set_linvel(r::Vector::ZERO, true);
+                body.set_angvel(r::Vector::ZERO, true);
+            }
         }
     }
 
@@ -13189,6 +13318,8 @@ mod delivery_tests;
 mod head_on_tests;
 #[cfg(test)]
 mod heli_path_tests;
+#[cfg(test)]
+mod righting_tests;
 
 #[cfg(test)]
 mod tests {
@@ -16555,18 +16686,18 @@ mod tests {
     }
 
     // The same at full speed, from three run-ups, as how many go is not
-    // steady (at 40 m none did when this was written): none is left asleep
-    // where it was loaded, and in some run some leave. The port's current
-    // behaviour, not a rule of the 360's, and no throw: most of those that
-    // leave pass through the bed's thin front wall (GAPS P10).
+    // steady: none is left asleep where it was loaded, some leave, and all of
+    // those over the bed's thin walls, not through them (GAPS P10 had most
+    // through: [`cargo_bed`]). No throw; a solid bed's figures are there.
     #[test]
     fn a_crash_at_full_speed_takes_some_goods_off_the_bed() {
-        let hits = loaded_truck_crashes(&[(100.0, 38.0), (100.0, 39.0), (100.0, 40.0)]);
+        let hits = loaded_truck_crashes(&[(100.0, 39.0), (100.0, 42.0), (100.0, 48.0)]);
         for hit in &hits {
             let at = hit.met_at.expect("it never touched the wall");
             assert!(at > 20.0, "not at full speed: {hit:?}");
             assert!(hit.jolt > 15.0, "not a hard crash: {hit:?}");
             assert!(hit.back > 30.0, "left behind: {hit:?}");
+            assert_eq!(hit.through, 0, "through the bed: {hit:?}");
         }
         assert!(hits.iter().any(|h| h.aboard < 6), "all stayed: {hits:?}");
     }

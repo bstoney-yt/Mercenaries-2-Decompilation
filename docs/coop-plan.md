@@ -76,6 +76,10 @@ the clipboard (the page copies one before the download).
 
 ## Finding the friend's install
 
+This is the Windows design. On Linux only the first step, `--install` or the
+settings' `install`, applies today: the folders and the registry value are
+Windows ones ([launcher.md](launcher.md#linux)).
+
 In order: `--install` or the settings' `install`; the usual Program Files
 folders (`EA Games`, `Origin Games`); the installer's registry value
 `HKLM\SOFTWARE\WOW6432Node\EA Games\Mercenaries 2 World in Flames\Install Dir`
@@ -98,10 +102,12 @@ Each ends with numbers from a run.
    (objectives, markers) shown on the friend's side; the friend's hits
    and vehicle use sent to the host. Snapshots of what is near either
    player, events on the reliable stream.
-4. **The beta package:** a release workflow that builds the i686 exe and
-   zips it; the join page; the in-game host and join menu (the pause
-   menu's co-op line: invite, copy the link, accept, leave); the folder
-   picker.
+4. **The beta package** (planned for Windows only; there is no Linux
+   package yet, and co-op comes after 1.0, which is for Windows and Linux:
+   [BETA_ROADMAP.md](BETA_ROADMAP.md), R4): a release workflow that
+   builds the i686 exe and zips it; the join page; the in-game host and
+   join menu (the pause menu's co-op line: invite, copy the link, accept,
+   leave); the folder picker.
 5. **Co-op play:** both heroes in vehicles (driver and gunner), the
    contract's co-op rules, reviving a downed partner (invented where the
    data doesn't decide).

@@ -1917,3 +1917,271 @@ fn lamps_light_a_wall_by_their_reach_and_eight_at_most() {
     many.extend([lamp(1.0, 0.05); 12]);
     near(lamp_lit(&mut b, &many), 0.4);
 }
+
+/// That `got` (display values) is `want`, within what bytes and the two
+/// display curves leave.
+fn near(got: [f32; 3], want: Vec3, what: &str) {
+    for (g, w) in got.iter().zip(want.to_array()) {
+        assert!((g - w).abs() < 0.02, "{what}: {got:?}, not {want}");
+    }
+}
+
+/// A white wall square to a sun of display colour `sun`, seen through the
+/// game's haze from 3 m: what it shows, as display values. The camera looks
+/// along +z, the way the light goes.
+fn seen_through_haze(b: &mut WgpuBackend, sun: Vec3, ambient: f32, haze: Haze) -> [f32; 3] {
+    let (vb, ib) = quad(b);
+    b.set_material(MaterialId(1), &MaterialDesc::default())
+        .unwrap();
+    let mut v = view();
+    v.lighting.gamma_light = true;
+    v.lighting.sun_color = sun.powf(2.2);
+    v.lighting.sun_direction = Vec3::Z;
+    v.lighting.ambient_cube = [Vec3::splat(ambient).powf(2.2); 6];
+    v.lighting.rim_color = Vec3::ZERO;
+    v.lighting.haze = haze;
+    b.begin_frame(&v).unwrap();
+    b.draw(&draw(vb, ib, 1, Mat4::IDENTITY)).unwrap();
+    b.end_frame().unwrap();
+    middle(b)
+}
+
+/// The middle of the frame, as display values.
+fn middle(b: &mut WgpuBackend) -> [f32; 3] {
+    let p = pixel(&b.read_pixels().unwrap(), 32, 32);
+    [p[0], p[1], p[2]].map(|c| f32::from(c) / 255.0)
+}
+
+/// The game's haze so thin that it takes nothing near by, and scatters
+/// nothing in.
+fn clear_air() -> Haze {
+    Haze {
+        rayleigh: Vec3::splat(1e-9),
+        extinction: 1.0,
+        inscattering: 0.0,
+        layers: Some([1.0, 1e-9, 0.0, 0.0]),
+        ..Haze::default()
+    }
+}
+
+/// As the 360's vertex and pixel shaders have it: what the air keeps of a
+/// surface's light is multiplied by the sun's own colour, each channel by
+/// its own extinction, and the sun is not held to white on the surface.
+#[test]
+fn the_air_multiplies_what_it_keeps_by_the_suns_colour_per_channel() {
+    let Some(mut b) = backend() else { return };
+    // Thin air, nothing scattered in: ambient light once by the sun's
+    // colour, sunlight twice.
+    let clear = clear_air();
+    let sun = Vec3::new(0.8, 0.6, 0.4);
+    let lit = seen_through_haze(&mut b, sun, 0.3, clear);
+    near(lit, sun * (sun + Vec3::splat(0.3)), "sun and ambient");
+    // Thick air under a white sun: each channel by its own loss,
+    // reckoned at the vertices (the corners, 11^0.5 m off) as the game does.
+    let thick = Vec3::new(0.1, 0.2, 0.4);
+    let far = seen_through_haze(
+        &mut b,
+        Vec3::ONE,
+        0.0,
+        Haze {
+            rayleigh: thick,
+            ..clear
+        },
+    );
+    near(far, (thick * -11f32.sqrt()).exp(), "each channel's own");
+    // A sun over white: 1.2 x 1.2 x 0.6 of it.
+    let bright = seen_through_haze(
+        &mut b,
+        Vec3::splat(1.2),
+        0.0,
+        Haze {
+            extinction: 0.6,
+            ..clear
+        },
+    );
+    near(bright, Vec3::splat(0.864), "over white");
+}
+
+/// The sky is what the air scatters in and no more (the 360's `PgSkyFP`):
+/// with none scattered in it is black, however bright the sun.
+#[test]
+fn the_sky_shows_only_what_the_air_scatters_in() {
+    let Some(mut b) = backend() else { return };
+    let mut v = view();
+    v.lighting.gamma_light = true;
+    v.lighting.sun_color = Vec3::ONE;
+    let mut sky = |inscattering: f32| {
+        v.lighting.haze = Haze {
+            rayleigh: Vec3::splat(1e-6),
+            extinction: 1.0,
+            inscattering,
+            layers: Some([1.0, 1e-3, 0.0, 0.0]),
+            ..Haze::default()
+        };
+        b.begin_frame(&v).unwrap();
+        b.end_frame().unwrap();
+        pixel(&b.read_pixels().unwrap(), 32, 20)
+    };
+    assert_eq!(sky(0.0)[..3], [0; 3]);
+    assert!(sky(2000.0)[0] > 20);
+}
+
+/// The sea as the 360's `PgWaterFP` has it: its body takes the sun's own
+/// colour and the ambient light, and all of it the sun's colour again with
+/// what the air keeps (`PgWaterVP`).
+#[test]
+fn the_sea_takes_the_suns_colour_as_the_land_does() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    b.set_material(
+        MaterialId(1),
+        &MaterialDesc {
+            blend: BlendMode::Translucent,
+            double_sided: true,
+            water: true,
+            water_waves: 0.0,
+            ..MaterialDesc::default()
+        },
+    )
+    .unwrap();
+    let mut v = View::perspective(
+        Vec3::new(0.0, 10.0, 0.0),
+        Vec3::new(0.0, -1.0, 0.001),
+        0.5,
+        1.0,
+        0.1,
+        100.0,
+    );
+    let sun = Vec3::new(0.8, 0.6, 0.4);
+    v.lighting.gamma_light = true;
+    v.lighting.sun_color = sun.powf(2.2);
+    v.lighting.sun_direction = Vec3::NEG_Y;
+    v.lighting.ambient_cube = [Vec3::splat(0.3).powf(2.2); 6];
+    v.lighting.water_ramp = Some([m2_math::glam::Vec4::ONE; 4]);
+    v.lighting.haze = clear_air();
+    b.begin_frame(&v).unwrap();
+    b.draw(&draw(
+        vb,
+        ib,
+        1,
+        Mat4::from_scale(Vec3::splat(20.0)) * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2),
+    ))
+    .unwrap();
+    b.end_frame().unwrap();
+    near(middle(&mut b), sun * (sun + Vec3::splat(0.3)), "sea");
+}
+
+/// A refracting surface shows the scene behind it, which has the air on it
+/// already: no air again, and no sun's colour (the 360's
+/// `PgDiffRefractNormFP`).
+#[test]
+fn a_refracting_surface_shows_the_scene_as_bright_as_it_is() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    b.set_material(
+        MaterialId(1),
+        &MaterialDesc {
+            color: [0.5, 0.5, 0.5, 1.0],
+            lit: false,
+            fog: false,
+            ..MaterialDesc::default()
+        },
+    )
+    .unwrap();
+    b.set_material(
+        MaterialId(2),
+        &MaterialDesc {
+            blend: BlendMode::Translucent,
+            emissive: Some(Emissive {
+                color: [1.0; 3],
+                map: None,
+            }),
+            refraction: 1e-4,
+            ..MaterialDesc::default()
+        },
+    )
+    .unwrap();
+    let mut v = view();
+    v.lighting.gamma_light = true;
+    v.lighting.sun_color = Vec3::splat(0.5).powf(2.2);
+    v.lighting.haze = clear_air();
+    let mut shoot = |bent: bool| {
+        b.begin_frame(&v).unwrap();
+        b.draw(&draw(vb, ib, 1, Mat4::IDENTITY)).unwrap();
+        if bent {
+            b.draw(&draw(vb, ib, 2, Mat4::from_translation(-0.5 * Vec3::Z)))
+                .unwrap();
+        }
+        b.end_frame().unwrap();
+        middle(&mut b)
+    };
+    let behind = shoot(false);
+    assert!(behind[0] > 0.6, "{behind:?}");
+    near(shoot(true), Vec3::from_array(behind), "through it");
+}
+
+/// Clouds take the sun's colour with the air in front of them, as the 360's
+/// cloud quad does: once, whole however thin the air is taken, each channel
+/// by its own loss; and once more in their tone as far as `LightBlend` has
+/// it. Without the game's haze, by itself.
+#[test]
+fn clouds_take_the_suns_colour_with_the_air() {
+    let Some(mut b) = backend() else { return };
+    let noise = b
+        .create_texture(
+            &TextureDesc {
+                width: 4,
+                height: 4,
+                format: TextureFormat::Rgba8Unorm,
+            },
+            &[&[255; 64]],
+        )
+        .unwrap();
+    let mut v = View::perspective(Vec3::ZERO, Vec3::new(0.0, 1.0, 0.001), 0.5, 1.0, 0.1, 100.0);
+    let sun = Vec3::new(0.9, 0.7, 0.5);
+    v.lighting.gamma_light = true;
+    v.lighting.sun_color = sun.powf(2.2);
+    // Level, so the way to the clouds overhead is square to it.
+    v.lighting.sun_direction = Vec3::Z;
+    let clouds = Clouds {
+        noise: Some(noise),
+        coverage: 0.8,
+        opacity: 1.0,
+        tone: Vec3::splat(1.5),
+        darkness: Some(1.0),
+        horizon_fade: false,
+        ..Clouds::default()
+    };
+    let mut shoot = |haze: Haze, clouds: Clouds| {
+        v.lighting.haze = haze;
+        v.lighting.clouds = clouds;
+        b.begin_frame(&v).unwrap();
+        b.end_frame().unwrap();
+        middle(&mut b)
+    };
+    // The tone over 1 + mass x darkness: 1.5 / 2.
+    let plain = 0.75 * sun;
+    near(shoot(clear_air(), clouds), plain, "clear air");
+    near(shoot(Haze::default(), clouds), plain, "no haze");
+    let blended = Clouds {
+        light_blend: 1.0,
+        ..clouds
+    };
+    near(shoot(clear_air(), blended), plain * sun, "tone blended");
+    // g 0 square to the sun: a phase of 0.75.
+    let phased = Clouds {
+        phase: [0.0, 0.4],
+        ..clouds
+    };
+    near(shoot(clear_air(), phased), plain * 1.3, "phase");
+    // Thick air, a quarter of it taken, as the renderer has it (fitted). It
+    // is reckoned at the far corners of a quad 64 km each way.
+    let far = (2.0 * 64_000f32.powi(2) + 1_500f32.powi(2)).sqrt();
+    let loss = Vec3::new(0.5, 1.0, 2.0);
+    let hazy = Haze {
+        rayleigh: loss / far,
+        ..clear_air()
+    };
+    let kept = Vec3::splat(0.75) + 0.25 * (-loss).exp();
+    near(shoot(hazy, clouds), plain * kept, "thick air");
+}

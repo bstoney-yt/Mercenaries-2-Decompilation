@@ -33,19 +33,16 @@ be this: the flight's start and drop type are not known.
   (0x822AFF58 → 0x822D39F0, offset from the mind's +0xB0, the winch's
   +0x1DC, 0x82198638), and the load is let go while it hangs steady
   (0x822BCDC8 flag 0x04: under 2 m off the winch across, under 4 m/s against
-  the helicopter). **Unknown:** which position 0x822AFA18 measures the
-  release's 2 m from. To settle it, find which vector the compare before
-  `Heli_PressWinch` 0x822D3238 sets against the drop point. Also to settle:
-  [support-strikes.md](../support-strikes.md) reads flag 4 of that test as
-  the cable being out.
-- **Ours:** the winch within 2 m of the point (**Invented**), the underside
+  the helicopter). Settled 2026-12-29 (recovered code): the release's 2 m in
+  0x822AFA18 are the winch's, and flag 4 is the load hanging steady, see
+  [delivery-load-lost.md](delivery-load-lost.md).
+- **Ours:** the winch within 2 m of the point (as the 360), the underside
   within the drop height and the load steady
   (`heli_pilot.rs` `hangs_steady`; speed on all three axes and the load's
   body origin are Inferred). A load on no cable counts as steady.
 - **The port's earlier rule**, the load within 2 m, came from its first
   port (2026-11-04), which took the mind's +0xB0 for the load's place;
-  +0xB0 is the winch's +0x1DC (0x82198638). That suggests the winch for the
-  release's 2 m but does not prove it.
+  +0xB0 is the winch's +0x1DC (0x82198638).
 - **Invented** (`UNSTEADY_HOLD`): once it has held an unsteady load, in
   all, 4 s with the winch within 2 m of the point and the underside within
   the drop height, it lets go anyway; the count is kept while it drifts out
@@ -62,8 +59,7 @@ be this: the flight's start and drop type are not known.
   (its load's contact with the ground or its chain's solver) is not known.
   The real UH1 and post have not been tried since the bound.
 - **Difference:** a load may rest further than 2 m from the point (one
-  VzaCon001 trial: load 2.2 m, winch 0.3 m), and the nightly's
-  `delivery-missed` check, which judges the load, flags it.
+  VzaCon001 trial: load 2.2 m, winch 0.3 m), as the 360's rule allows.
 
 The 180 s late release (`flights.rs` `INBOUND_LONGEST`, Invented) stays. The
 4 s bound counts only while the winch is within 2 m of the point and the

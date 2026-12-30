@@ -631,11 +631,9 @@ fn fs_composite(v: Screen) -> @location(0) vec4<f32> {
         // Bloom: the frame taken part of the way to the blurred image
         // times 1.2; the compression divides by the blurred image's
         // luminance, not the pixel's own (a local tone map).
-        // Invented, both: the 360's tone map (decoded from a capture of
-        // its shaders) divides by a second luminance `Lw` sampled from a
-        // texture's alpha whose source is not identified, and adds its
-        // bloom after the contrast by a term not fully traced. Ours takes
-        // the blurred image's luminance as `Lw` and blends before.
+        // Both from the 360's own tone map shader (`PgToneMappingFP`): it
+        // mixes the bloom in before the compression, and divides by the
+        // blurred image's alpha, its luminance, over the adapted one.
         var lb = -1.0;
         if post.blur.x > 0.5 {
             let b = textureSampleLevel(extra, linear, v.uv, 0.0);

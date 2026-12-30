@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -1891,6 +1891,10 @@ pub struct Scene {
     /// guid ([`m2_game::mission::Mission::crew_of`]): an entity's own
     /// riders where its template has none.
     pub mission_crews: std::collections::HashMap<u32, Vec<(String, String)>>,
+    /// Whom the scripts seated in a vehicle not theirs in play yet, by its
+    /// guid: (seat, rider template, or `None` where one got out again). They
+    /// join its crew as it comes in ([`seat_boarded`]).
+    pub boarded: std::collections::HashMap<u32, Vec<Boarded>>,
     /// The entities whose vehicle the mission scripts have (made, or took
     /// over from the layers): one vehicle per entity, so the layers don't
     /// build these again ([`scripts_find`]).
@@ -1981,7 +1985,7 @@ pub struct Scene {
     pub catalogue: Option<Catalogue>,
     pub install: Option<Install>,
     /// Vehicles loaded on request ([`Scene::load_vehicle`]).
-    requests: (Sender<Loaded>, Receiver<Loaded>),
+    requests: crate::requests::Requests<Loaded>,
     /// Sleeping vehicles whose model is being read again
     /// ([`Scene::hibernate_vehicles`]), by index.
     vehicle_wakes: HashMap<usize, Instant>,
@@ -2189,6 +2193,24 @@ impl ParkedVehicle {
             self.wrecked = true;
             self.debris_thrown = true;
         }
+    }
+}
+
+/// A seat of a vehicle not in play yet, and who the scripts have in it now
+/// ([`Scene::boarded`]).
+pub type Boarded = (String, Option<String>);
+
+/// Seats those the scripts put in a vehicle before it came into play, each
+/// in place of whoever has that seat; the rest of its crew stays. A seat
+/// somebody left again is empty. From the
+/// 360 code: a vehicle's riders are made with it (0x82408C30), and
+/// `Vehicle.Enter` (0x82347558) moves one person into one seat, putting out,
+/// of the others, only the one who sits there (0x822A03F8).
+pub fn seat_boarded(crew: &mut Vec<(String, String)>, boarded: Option<Vec<Boarded>>) {
+    let hash = |seat: &str| crate::hijack::seat_hash(seat);
+    for (seat, who) in boarded.into_iter().flatten() {
+        crew.retain(|c| hash(&c.0) != hash(&seat));
+        crew.extend(who.map(|who| (seat, who)));
     }
 }
 
@@ -3067,6 +3089,25 @@ fn load_cast(install: Install, hand: Vec<u32>, park: bool) -> Receiver<Loaded> {
 }
 
 impl Scene {
+    /// Who the scripts' vehicle `guid`, a `label`, comes into play with:
+    /// its layer's crew or its template's, and those the scripts seated in
+    /// it since ([`Scene::boarded`]).
+    pub(crate) fn mission_crew(&mut self, guid: u32, label: &str) -> Vec<(String, String)> {
+        let mut crew = match self.mission_crews.get(&guid) {
+            Some(own) if !own.is_empty() => {
+                eprintln!("mission vehicle {guid:#x}: its own crew {own:?}");
+                own.clone()
+            }
+            _ => self
+                .world
+                .as_ref()
+                .map(|w| w.index.template_db.crew(label))
+                .unwrap_or_default(),
+        };
+        seat_boarded(&mut crew, self.boarded.remove(&guid));
+        crew
+    }
+
     /// What the scene holds in memory by owner, for the memory log
     /// ([`crate::mem_log`]).
     pub fn memory(&self) -> Vec<(&'static str, Vec<Held>)> {
@@ -3212,6 +3253,7 @@ impl Scene {
             hero_face: Default::default(),
             frame: 0,
             mission_crews: Default::default(),
+            boarded: Default::default(),
             script_owned: Default::default(),
             adopt_on_load: Default::default(),
             world_loads: Default::default(),
@@ -3250,7 +3292,7 @@ impl Scene {
             vehicle_loads: None,
             catalogue: None,
             install: None,
-            requests: channel(),
+            requests: crate::requests::Requests::default(),
             vehicle_wakes: HashMap::new(),
             woken: Vec::new(),
             vehicle_sleep: Vec::new(),
@@ -3907,12 +3949,12 @@ impl Scene {
         let Some(install) = self.install.clone() else {
             return;
         };
-        let tx = self.requests.0.clone();
+        let tx = self.requests.ask();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
                 if m2_engine::osprey::is_osprey(hash) {
                     let (cpu, rest, rotors) = m2_engine::osprey::flight();
-                    let _ = tx.send(Loaded::Flight(hash, cpu, rest, rotors, None));
+                    tx.send(Loaded::Flight(hash, cpu, rest, rotors, None));
                     return Ok(());
                 }
                 let mut source = install.open_world()?;
@@ -3933,7 +3975,7 @@ impl Scene {
                     .map(|s| s.with_chassis(&model, &data.base))
                     .filter(|s| s.is_helicopter());
                 let cpu = CpuModel::build(hash, &model, 0);
-                let _ = tx.send(Loaded::Flight(hash, cpu, rest, rotors, spec));
+                tx.send(Loaded::Flight(hash, cpu, rest, rotors, spec));
                 Ok(())
             })();
             if let Err(e) = result {
@@ -3947,14 +3989,14 @@ impl Scene {
         let Some(install) = self.install.clone() else {
             return;
         };
-        let tx = self.requests.0.clone();
+        let tx = self.requests.ask();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
                 let mut source = install.open_world()?;
                 let data = source.model(hash)?;
                 let mut cpu = CpuModel::from_data(&data, 0)?;
                 cpu.decode_textures(&mut source, MODEL_TEXTURE_WIDTH);
-                let _ = tx.send(Loaded::Chunk(hash, cpu));
+                tx.send(Loaded::Chunk(hash, cpu));
                 Ok(())
             })();
             if let Err(e) = result {
@@ -3969,7 +4011,7 @@ impl Scene {
         let Some(install) = self.install.clone() else {
             return;
         };
-        let tx = self.requests.0.clone();
+        let tx = self.requests.ask();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
                 let mut source = install.open_world()?;
@@ -3983,7 +4025,7 @@ impl Scene {
                     .collect();
                 let mut cpu = CpuModel::from_data(&data, 0)?;
                 cpu.decode_textures(&mut source, MODEL_TEXTURE_WIDTH);
-                let _ = tx.send(Loaded::Marker(hash, cpu, nodes));
+                tx.send(Loaded::Marker(hash, cpu, nodes));
                 Ok(())
             })();
             if let Err(e) = result {
@@ -3998,7 +4040,7 @@ impl Scene {
         let Some(install) = self.install.clone() else {
             return;
         };
-        let tx = self.requests.0.clone();
+        let tx = self.requests.ask();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
                 let mut source = install.open_world()?;
@@ -4011,12 +4053,12 @@ impl Scene {
                     role: template.clone(),
                     soldier: false,
                 };
-                let _ = tx.send(Loaded::Person(person, cpu, skeleton, true));
+                tx.send(Loaded::Person(person, cpu, skeleton, true));
                 Ok(())
             })();
             if let Err(e) = result {
                 eprintln!("{template} ({model:08x}): {e:#}");
-                let _ = tx.send(Loaded::NoPerson(model, template));
+                tx.send(Loaded::NoPerson(model, template));
             }
         });
     }
@@ -4032,7 +4074,7 @@ impl Scene {
         let Some(install) = self.install.clone() else {
             return;
         };
-        let tx = self.requests.0.clone();
+        let tx = self.requests.ask();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
                 let mut source = install.open_world()?;
@@ -4040,7 +4082,7 @@ impl Scene {
                     // The cut Osprey has no model to read: it is built.
                     if m2_engine::osprey::is_osprey(e.model) {
                         let (spec, cpu) = m2_engine::osprey::vehicle(e);
-                        let _ = tx.send(make(spec, cpu));
+                        tx.send(make(spec, cpu));
                         return Ok(());
                     }
                     let data = source.model(e.model)?;
@@ -4050,7 +4092,7 @@ impl Scene {
                     {
                         let mut cpu = CpuModel::build(e.model, &model, 0);
                         cpu.decode_textures(&mut source, MODEL_TEXTURE_WIDTH);
-                        let _ = tx.send(make(spec, cpu));
+                        tx.send(make(spec, cpu));
                         return Ok(());
                     }
                 }
@@ -4068,7 +4110,7 @@ impl Scene {
         let Some(install) = self.install.clone() else {
             return;
         };
-        let tx = self.requests.0.clone();
+        let tx = self.requests.ask();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
                 let mut source = install.open_world()?;
@@ -4076,7 +4118,7 @@ impl Scene {
                 let model = data.parse()?;
                 let mut cpu = CpuModel::build(hash, &model, 0);
                 cpu.decode_textures_at(&mut source, MODEL_TEXTURE_WIDTH, level);
-                let _ = tx.send(Loaded::VehicleModel(index, cpu, level));
+                tx.send(Loaded::VehicleModel(index, cpu, level));
                 Ok(())
             })();
             if let Err(e) = result {
@@ -4280,16 +4322,20 @@ impl Scene {
         let viewer = self.player.as_ref().map_or(eye, |p| p.character.position);
         self.hibernate_vehicles(backend, viewer)?;
         split(0, &mut self.streamed);
-        // At most one model a frame from each: each uploads a model.
-        if let Some(rx) = &self.vehicle_loads {
-            match rx.try_recv() {
-                Ok(loaded) => self.take(backend, loaded)?,
-                Err(TryRecvError::Disconnected) => self.vehicle_loads = None,
-                Err(TryRecvError::Empty) => {}
+        // At most one model a tick from each, as each uploads a model: a
+        // tick, not a frame, so that they are in after the same game time
+        // at 10 frames a second as at 60 ([`crate::requests`]).
+        for _ in 0..self.requests.due() {
+            if let Some(rx) = &self.vehicle_loads {
+                match rx.try_recv() {
+                    Ok(loaded) => self.take(backend, loaded)?,
+                    Err(TryRecvError::Disconnected) => self.vehicle_loads = None,
+                    Err(TryRecvError::Empty) => {}
+                }
             }
-        }
-        if let Ok(loaded) = self.requests.1.try_recv() {
-            self.take(backend, loaded)?;
+            if let Some(loaded) = self.requests.take() {
+                self.take(backend, loaded)?;
+            }
         }
         for (model, template) in std::mem::take(&mut self.people.wanted) {
             self.load_character(model, template);
@@ -4488,19 +4534,11 @@ impl Scene {
             }),
             Loaded::MissionVehicle(guid, spec, _) => {
                 eprintln!("mission vehicle {guid:#x}: {}", spec.label);
-                let crew = match self.mission_crews.get(&guid) {
-                    Some(own) if !own.is_empty() => {
-                        eprintln!("mission vehicle {guid:#x}: its own crew {own:?}");
-                        own.clone()
-                    }
-                    _ => self
-                        .world
-                        .as_ref()
-                        .map(|w| w.index.template_db.crew(&spec.label))
-                        .unwrap_or_default(),
-                };
+                let label = spec.label.clone();
+                let spec = tune(spec);
+                let crew = self.mission_crew(guid, &label);
                 let vehicle = ParkedVehicle {
-                    spec: tune(spec),
+                    spec,
                     model,
                     id: None,
                     wrecked: self.ruins.contains(&guid),
@@ -4568,6 +4606,7 @@ impl Scene {
                         self.mission_crews.get(&entity),
                         self.ruins.contains(&entity),
                     );
+                    seat_boarded(&mut vehicle.crew, self.boarded.remove(&entity));
                     eprintln!(
                         "island vehicle {entity:#x}: {} is the scripts' own (asked for as it loaded)",
                         vehicle.spec.label
@@ -4720,6 +4759,23 @@ impl Scene {
     /// Vehicles and people are still being found and decoded.
     pub fn vehicles_loading(&self) -> bool {
         self.vehicle_loads.is_some()
+    }
+
+    /// How many models asked for in play are still being read, or read and
+    /// not taken in yet: the scripts' vehicles, traffic, people, chunks.
+    pub fn models_coming(&self) -> usize {
+        self.requests.waiting()
+    }
+
+    /// A tick has passed, for how many models the next frame takes in.
+    pub fn count_tick(&mut self) {
+        self.requests.tick();
+    }
+
+    /// One model more on its way, as a loading thread holds it.
+    #[cfg(test)]
+    pub(crate) fn ask_for_test(&self) -> crate::requests::Reply<Loaded> {
+        self.requests.ask()
     }
 
     /// Advances animation by `dt` seconds.

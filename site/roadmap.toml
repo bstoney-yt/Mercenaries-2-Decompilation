@@ -4,18 +4,18 @@
 #
 # state: "doing", "next", "open" (not started) or "done"
 
-updated = "2026-12-28"
+updated = "2026-12-29"
 goal = "Single-player 1.0: the whole story, playable from start to finish by a person, without skips."
 
 [[step]]
 title = "Fix the faults players report"
 state = "doing"
-detail = "62 reported in the December playtests, 9 without a merged fix. Merged is not the same as confirmed: each fix still has to be seen working in play."
+detail = "9 bugs left of 63 reported in the December playtests. Merged is not the same as confirmed: each fix still has to be seen working in play."
 
 [[step]]
 title = "Every contract can be finished"
 state = "next"
-detail = "On the night of December 28 the test bot finished 15 of the 41 contracts it is given, some of them only now and then. The other 11 of the 52 are timed races and wagers, which people have to play."
+detail = "On the night of December 29 the test bot finished 16 of the 41 contracts it is given, some of them only now and then. The other 11 of the 52 are timed races and wagers, which people have to play."
 
 [[step]]
 title = "Finish the systems that are only partly there"
@@ -35,7 +35,7 @@ detail = "The aim is 60 frames a second at 1920x1080. The last figure is from Oc
 [[step]]
 title = "Release"
 state = "open"
-detail = "A package tested on a clean computer, with a list of known issues."
+detail = "Packages for Windows and Linux, each tested on a clean computer, with a list of known issues."
 
 [[later]]
 title = "Co-op, after 1.0"

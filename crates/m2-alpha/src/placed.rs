@@ -681,6 +681,7 @@ pub fn check(game: &mut crate::game::Game, tried: &mut std::collections::HashSet
                     key: Some(StaticKey::Entity(e)),
                     round: 0.0,
                     kind: 0,
+                    hers: true,
                 }];
                 let opened = match (&mut game.scene.world, &mut game.placed) {
                     (Some(world), placed) => placed.strike(

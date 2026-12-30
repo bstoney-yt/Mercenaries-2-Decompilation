@@ -29,20 +29,32 @@ so such a run is an isolation run even when it starts from a new game.
 A run with a contract-specific `--mission-driver` satisfies neither E5 nor
 E6; it may be recorded as a diagnostic only.
 
+## Platforms
+
+1.0 is for Windows and Linux, tested equally (the owner's decision;
+BETA_ROADMAP.md, R4). This plan reads that as: each SP test is run on both,
+and a pass on one does not stand for the other. The decision does not say
+whether the bot's 2 of 3 nights are counted on each platform. The commands
+below were written for Windows; on Linux the programs have no `.exe`.
+
 ## Prerequisites
 
 - Windows 10 or 11 x64 with the game installed (the alpha finds it through
   the registry, or `--install <install>`).
+- Linux x64 with a copy of the installed game's folder, given with
+  `--install <install>`: it is not found by itself there
+  ([launcher.md](launcher.md#linux)). CI tests on Ubuntu 24.04.
 - Rust toolchain from `rust-toolchain.toml` (channel 1.97, `rustfmt`,
-  `clippy`); targets `x86_64-pc-windows-msvc` (host) and
+  `clippy`); on Windows, targets `x86_64-pc-windows-msvc` (host) and
   `i686-pc-windows-msvc` (installed by the toolchain file).
-- Visual Studio Build Tools with the C++ workload, x64 and x86 libraries:
+- On Windows, Visual Studio Build Tools with the C++ workload, x64 and x86 libraries:
   the vendored Lua in `m2-game` is compiled with the MSVC C compiler.
 - `nvidia-smi` (or the GPU vendor's equivalent) for GPU utilization in T9
   and T12.
 - For T11: a second PC (or the `coop_peer` example for the automated part).
 - For T14: a Windows user account that has never had the repository, Rust
-  or Visual Studio on its path.
+  or Visual Studio on its path, and a Linux one that has never had the
+  repository or Rust.
 
 ## Recording results
 
@@ -53,6 +65,7 @@ go into reports):
 | Field | Example |
 |---|---|
 | Candidate commit SHA | `de7ea9d` |
+| Platform | Windows 11 x64, or the Linux distribution and its version |
 | Build configuration | `release`, `x86_64-pc-windows-msvc`, `RUSTFLAGS=-D warnings`, incremental on |
 | Test name | `T6 ChiCon003` |
 | Arguments | the full command line after the exe |
@@ -81,11 +94,13 @@ cargo xtask symbols
 cargo build --release -p m2-alpha
 ```
 
-Pass: all exit 0 (E1), the CI workflow is green on the same commit (E2),
-and the Windows x64 and i686 builds and tests pass (E3; Windows is the
-supported platform). A Linux `cargo test --workspace` is best-effort: run
-it when a Linux host is available and record the result, but it does not
-decide E3. Record test totals. For E2, record each PR merged in the 7 days
+Run it on Windows and on Linux. The three `i686-pc-windows-msvc` lines are
+for Windows only.
+
+Pass: all exit 0 on both (E1), the CI workflow is green on the same commit
+(E2), and the Windows x64, Windows i686 and Linux x64 builds and tests pass
+(E3; Windows and Linux are both supported, so either one failing fails E3).
+Record test totals for each. For E2, record each PR merged in the 7 days
 before the candidate as "pass", "fail" or "skipped (paths)": a docs-only
 PR that the path filter skips is not a failure.
 
@@ -416,13 +431,21 @@ Pass (E12): every blocker is fixed or waived in writing.
 
 ## T14. Release package on a clean account (E13) — SP
 
-On a Windows account (or a clean installation) with no repository, Rust,
-Visual Studio or project folders on it, and the game installed normally:
+Once on Windows and once on Linux. There is no published Linux download
+yet (BETA_ROADMAP.md, R4), so the Linux half cannot be run until there is.
+
+On an account (or a clean installation) with no repository, Rust,
+Visual Studio or project folders on it, and the game installed normally (on
+Linux, a copy of the installed game's folder):
 
 1. Download the release archive the way a tester would and unzip it into a
    new folder.
 2. Launch with no arguments. Pass: the install is found without
-   `--install`, the front end appears.
+   `--install`, the front end appears. This is the same on Linux, where the
+   game folder is not found by itself today
+   ([launcher.md](launcher.md#linux)): until it is, record this step, and so
+   E13 on Linux, as a fail (or waived in writing). Then start the game with
+   `--install <install>` for the steps below.
 3. Configuration: change two options (resolution, volume), quit, relaunch.
    Pass: both kept; the settings file is written beside the exe (or where
    the README says).
@@ -445,14 +468,14 @@ T6c, T8, T10, T11 and T13's human parts, run once per release candidate.
 ## Release candidate checklist
 
 Fill one row per criterion with **pass**, **fail** or **waived** (reason,
-owner, date), the candidate SHA, and the result rows it rests on. A
-candidate ships only when every criterion of its target is pass or waived.
+owner, date), the candidate SHA, and the result rows it rests on, for
+Windows and for Linux. A candidate ships only when every criterion of its target is pass or waived.
 
 | Criterion | Target | Test | Result | Evidence / waiver |
 |---|---|---|---|---|
 | E1 Clean build | SP | T0 | | |
 | E2 CI green | SP | T0 | | |
-| E3 Platform support (Windows x64 and i686) | SP | T0 | | |
+| E3 Platform support (Windows x64 and i686, Linux x64) | SP | T0 | | |
 | E4 Start-up, 20 cold launches | SP | T1 | | |
 | E5 Contracts in isolation, 52 at 2 of 3, no drivers | SP | T6 | | |
 | E6 Story progression without skip | SP | T2b | | |

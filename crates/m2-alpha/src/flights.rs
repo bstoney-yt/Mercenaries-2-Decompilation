@@ -512,7 +512,9 @@ pub struct Release {
     pub pilot: u32,
     pub to: Vec3,
     pub dropped: Vec<u32>,
-    /// False for a landing whose search found no spot.
+    /// False for a landing whose search found no spot, and for a delivery
+    /// whose load came off its cable: nothing was delivered
+    /// ([`Flights::slip`]).
     pub done: bool,
 }
 
@@ -592,6 +594,9 @@ pub struct Flights {
     /// Hooked loads (guids) their winch let go of before their pilot did
     /// ([`mind_winches`](Self::mind_winches)): no cable is drawn to them.
     adrift: HashSet<u32>,
+    /// Loads (guids) whose helicopter's delivery ended by that
+    /// ([`tell_slipped`](Self::tell_slipped)).
+    slipped: Vec<u32>,
     /// Helicopters whose winch is to let its cargo go: their pilot let go
     /// over the drop point ([`take_detaches`](Self::take_detaches)).
     detach: Vec<VehicleId>,
@@ -780,6 +785,76 @@ impl Flights {
     /// guid and its helicopter's.
     pub fn take_taken(&mut self) -> Vec<(u32, u32)> {
         std::mem::take(&mut self.taken)
+    }
+
+    /// Tells the scripts which loads came off their helicopter's cable
+    /// before its pilot let go: they hang on it no longer.
+    ///
+    /// From the 360 code: every release (0x82195FF8) posts the winch's
+    /// detach message, the stretched cable's (0x82198308) as the pilot's.
+    /// From the scripts: `MrxCopterDrop` and `MrxSupportDelivery` send the
+    /// helicopter home on it (`Event.ObjectWinched`, "Detach").
+    pub fn tell_slipped(&mut self, mission: &mut m2_game::mission::Mission) {
+        for g in self.slipped.drain(..) {
+            mission.set_winched(g, None);
+        }
+    }
+
+    /// Ends the deliveries and pickups whose load came off its cable
+    /// ([`mind_winches`](Self::mind_winches)): the load falls as the body it
+    /// is, and its pilot has nothing slung.
+    ///
+    /// From the 360 code: `TaskHeliDeliver_Think` (0x822AFA18) looks first
+    /// whether its winch holds anything (its mind's +0xD0 flag 0x40, set by
+    /// 0x822BCDC8 from the winch's cargo +0x170) and with nothing flies on
+    /// ahead (0x822AF900), wherever its point is. The port's pilot flew on
+    /// to its point and "let go" of a tank 518 m away (VzaCon001, night of
+    /// 2026-12-29). A pickup is over: `TaskHeliPickup_Think` (0x822AFF88)
+    /// ends with 3, reported as done, once it has held its load (flag 8) and
+    /// its winch holds nothing.
+    ///
+    /// Its [`Release::done`]: false for a delivery, true for that pickup. The
+    /// 360's deliver task answers 2, still running, for as long as its cable
+    /// is empty (0x822AF900), never 3, done, or 4, failed. So a lost delivery
+    /// is told as neither ([`Release::tell`] would say failed): the scripts
+    /// hear only that it came off ([`tell_slipped`](Self::tell_slipped)).
+    fn slip(&mut self, physics: &mut Physics, vehicles: &mut [ParkedVehicle]) {
+        let mut lost = Vec::new();
+        for f in self.flights.iter_mut().filter(|f| !f.released) {
+            if !(f.loads.iter()).any(|l| self.adrift.contains(&l.guid)) {
+                continue;
+            }
+            if f.taking.is_none() {
+                eprintln!(
+                    "delivery: {} lost its load off its cable, itself {:.1} m across from its point",
+                    f.pilot,
+                    (f.to - f.at).with_y(0.0).length()
+                );
+            } else {
+                eprintln!(
+                    "pickup: {} lost its load off its cable at {:.1}",
+                    f.pilot, f.at
+                );
+            }
+            // A pickup still at its task, not done or failed already.
+            let done = f.taking.is_some() && f.phase == Phase::Inbound;
+            f.released = true;
+            f.phase = Phase::Leaving;
+            f.clock = 0.0;
+            self.slipped.extend(f.loads.iter().map(|l| l.guid));
+            lost.push(Release {
+                pilot: f.pilot,
+                to: f.to,
+                dropped: Vec::new(),
+                done,
+            });
+        }
+        // Only what was done is told as a goal's end.
+        (self.picked).extend(lost.iter().filter(|r| r.done).map(|r| (r.pilot, true)));
+        // Its winch let go already.
+        let detaches = self.detach.len();
+        self.let_go(&mut lost, physics, vehicles);
+        self.detach.truncate(detaches);
     }
 
     /// The pilots whose pickup has ended since the last call, and whether
@@ -1782,8 +1857,8 @@ impl Flights {
                     }
                     // How far across from its point its load is as it lets
                     // go: read by the nightly's delivery detector. A careful
-                    // drop's winch, which its pilot brings over the point
-                    // (0x822AFF58), is printed after it.
+                    // drop's winch, which the 360 measures its 2 m from
+                    // (0x822AFA18), is printed after it.
                     let off = |at: Vec3| (f.to - at).with_y(0.0).length();
                     let across = pilot.load.map_or(f32::NAN, |l| off(l.at));
                     if f.careless {
@@ -1799,8 +1874,15 @@ impl Flights {
                             (f.to - f.at).with_y(0.0).length(),
                         );
                     } else {
+                        // Unsteady: let go by the invented bound, not as
+                        // the 360 does (0x822BCDC8's flag 0x04).
+                        let steady = pilot.load.is_some_and(|l| l.under);
                         let winch = pilot.winch.map_or(String::new(), |at| {
-                            format!(", its winch {:.1} m across", off(at))
+                            format!(
+                                ", its winch {:.1} m across, its load {}",
+                                off(at),
+                                if steady { "steady" } else { "unsteady" }
+                            )
                         });
                         eprintln!(
                             "delivery: {} lets go {across:.1} m across from its point (careful, limit 2){winch}",
@@ -1924,6 +2006,7 @@ impl Flights {
                 .map(|(t, _)| top.y - t)
         };
         self.tumble(physics);
+        self.slip(physics, vehicles);
         let mut releases = Vec::new();
         for i in 0..self.flights.len() {
             // The drop point on the ground as it has loaded (the scripts'
@@ -2439,6 +2522,7 @@ pub(crate) mod tests {
             key: Some(StaticKey::Entity(5)),
             round: 0.0,
             kind: 0,
+            hers: true,
         };
         let mut physics = Physics::new();
         for (health, damage, broken) in [
@@ -2814,6 +2898,185 @@ pub(crate) mod tests {
         assert_eq!(cables(&mut flights, &physics, &winches).1, 0, "said once");
     }
 
+    // VzaCon001 (night of 2026-12-29): the tank came off its cable, and the
+    // pilot flew on to its point, hovered over it and "let go" of the tank
+    // 518 m off; only then did the scripts hear of it. The 360 looks first
+    // whether its winch holds anything and flies on ahead if not
+    // (0x822AFA18, 0x822AF900), its winch's release tells the scripts
+    // (0x82195FF8).
+    #[test]
+    fn a_pilot_whose_load_came_off_its_cable_flies_on_and_the_scripts_hear() {
+        const DT: f32 = 1.0 / 60.0;
+        let mut physics = Physics::new();
+        physics.add_static(
+            StaticKey::Cell(1),
+            &CollisionShape::cuboid(Vec3::new(900.0, 5.0, 900.0)),
+            Vec3::NEG_Y * 5.0,
+            Quat::IDENTITY,
+        );
+        physics.step(DT);
+        let mut spec = crate::npc::tests::tank(Default::default());
+        spec.kind = m2_engine::vehicle::HELICOPTER.to_owned();
+        spec.wheels.clear();
+        spec.mass = 1500.0;
+        spec.tuning.flight = Some(m2_engine::tuning::FlightTuning::DEFAULT);
+        spec.tuning.flight_ai = spec.tuning.flight;
+        let mut flights = Flights::default();
+        flights.specs.insert(1, spec);
+        let copter = Copter {
+            model: Some(1),
+            ..COPTER
+        };
+        let load = Load {
+            guid: 3,
+            model: None,
+            leaves: Vec::new(),
+            weight: None,
+            health: None,
+        };
+        let (from, to) = (Vec3::Y * 40.0, Vec3::Z * 60.0);
+        flights.start(copter, vec![load], from, to);
+        flights.step(DT, &mut physics, &mut [], Vec3::ZERO);
+        let heli = flights.flights[0].body.unwrap();
+        let mut winches = crate::winches::Winches::default();
+        let params = m2_engine::winch::WinchParams {
+            length: 5.0,
+            ..Default::default()
+        };
+        winches.add(heli, params, Vec3::ZERO);
+        winches.set_state(heli, m2_engine::winch::WinchState::Deployed);
+        winches.step(&mut physics, DT, &[]);
+        let cargo = physics.add_vehicle(&box_spec(), Vec3::Y * 30.0, 0.0);
+        let hooked = crate::winches::Cargo {
+            id: crate::winches::Load::Vehicle(cargo),
+            points: Vec::new(),
+            carriable: true,
+        };
+        assert!(winches.attach_under(&mut physics, heli, &hooked));
+        flights.cabled(3, cargo);
+        flights.winch_lengths.insert(heli, (5.0, Vec3::ZERO));
+
+        let data = m2_game::mission::GameData::default();
+        let mut mission = m2_game::mission::Mission::new(data, "Mattias", [0.0; 3]).unwrap();
+        mission.fly_deliveries();
+        mission.set_winched(3, Some(COPTER.guid));
+        let wait = r#"heard = 0
+            Event.Create(Event.ObjectWinched, { 3, 0, "Detach" },
+                function() heard = heard + 1 end, {})
+            goal = "running"
+            Ai.Goal({ AIGuid = 2, Goal = "Deliver", Location = { 0, 0, 60 },
+                Callback = function(who, how) goal = how end })"#;
+        mission.run(wait, "a delivery").unwrap();
+        mission.tick(DT.into());
+
+        // It comes off its cable on the way.
+        winches.detach(&mut physics, heli);
+        flights.set_cable_places(&physics);
+        assert_eq!(flights.mind_winches(&winches).len(), 1);
+        let mut released = Vec::new();
+        for _ in 0..40 * 60 {
+            released.extend(flights.step(DT, &mut physics, &mut [], Vec3::ZERO));
+            flights.tell_slipped(&mut mission);
+            // As the game does (`mission.rs`).
+            for (pilot, done) in flights.take_picked() {
+                mission.goal_ended(pilot, done);
+            }
+            physics.step(DT);
+        }
+        mission.tick(DT.into());
+        assert_eq!(released, Vec::new(), "it let go of what it no longer had");
+        let heard: i64 = mission.lua().globals().get("heard").unwrap();
+        assert_eq!(heard, 1, "the scripts hear it came off, once");
+        // The 360's task keeps running (2) on an empty cable (0x822AF900).
+        // `Ai.Deliver` takes no callback (0x82311C50): a goal with one shows
+        // what the game says of it.
+        let goal: String = mission.lua().globals().get("goal").unwrap();
+        assert_eq!(goal, "running", "1 done, 0 failed: a lost load is neither");
+        let past = flights.flights.first().map(|f| f.at.z - to.z);
+        assert!(past.is_none_or(|z| z > 20.0), "over its point: {past:?}");
+    }
+
+    // A pickup whose crate comes off as it rises is over and says so, once:
+    // the 360's task ends with 3, done, once it held its load and its winch
+    // holds nothing (0x822AFF88). Unsaid, its scripts wait for ever.
+    #[test]
+    fn a_pickup_whose_crate_comes_off_as_it_rises_is_over() {
+        const DT: f32 = 1.0 / 60.0;
+        const MODEL: u32 = 9;
+        let mut physics = Physics::new();
+        // Near under it: high up, the pickup would be done at once.
+        physics.add_static(
+            StaticKey::Cell(1),
+            &CollisionShape::cuboid(Vec3::new(100.0, 1.0, 100.0)),
+            Vec3::Y * 51.0,
+            Quat::IDENTITY,
+        );
+        physics.step(DT);
+        let mut spec = crate::npc::tests::tank(Default::default());
+        spec.kind = m2_engine::vehicle::HELICOPTER.to_owned();
+        spec.wheels.clear();
+        spec.mass = 1500.0;
+        spec.tuning.flight = Some(m2_engine::tuning::FlightTuning::DEFAULT);
+        spec.tuning.flight_ai = spec.tuning.flight;
+        let mut flights = Flights::default();
+        flights.specs.insert(1, spec);
+        let copter = Copter {
+            model: Some(1),
+            ..COPTER
+        };
+        let load = Load {
+            guid: 3,
+            model: Some(MODEL),
+            leaves: Vec::new(),
+            weight: None,
+            health: None,
+        };
+        let from = Vec3::Y * 60.0;
+        flights.pick_up(copter, load, from, Vec3::Y * 50.0, Quat::IDENTITY);
+        let model = FlightModel {
+            gpu: crate::npc::tests::empty_model(),
+            rest: Vec::new(),
+            rotors: Vec::new(),
+        };
+        flights.models.insert(MODEL, Some(model));
+        flights.step(DT, &mut physics, &mut [], Vec3::ZERO);
+        let heli = flights.flights[0].body.unwrap();
+        let mut winches = crate::winches::Winches::default();
+        let params = m2_engine::winch::WinchParams {
+            length: 5.0,
+            ..Default::default()
+        };
+        winches.add(heli, params, Vec3::ZERO);
+        winches.set_state(heli, m2_engine::winch::WinchState::Deployed);
+        winches.step(&mut physics, DT, &[]);
+        let half = Vec3::splat(0.5);
+        let piece = LoosePiece::block(None, Vec3::ZERO, half, 200.0);
+        let under = Mat4::from_translation(from - Vec3::Y * 6.0);
+        let body = physics.add_prop_body(&piece, under, false);
+        assert!(winches.attach_body(&mut physics, heli, body, Vec3::Y * 0.5));
+        flights.took(heli, 3, body);
+        flights.winch_lengths.insert(heli, (5.0, Vec3::ZERO));
+        flights.set_cable_places(&physics);
+        assert!(flights.mind_winches(&winches).is_empty(), "held");
+        flights.step(DT, &mut physics, &mut [], Vec3::ZERO);
+        assert_eq!(flights.take_picked(), [], "rising");
+
+        winches.detach(&mut physics, heli);
+        flights.mind_winches(&winches);
+        let mut ended = Vec::new();
+        for _ in 0..60 {
+            let released = flights.step(DT, &mut physics, &mut [], Vec3::ZERO);
+            assert_eq!(released, Vec::new(), "no delivery's release");
+            flights.mind_winches(&winches);
+            ended.extend(flights.take_picked());
+            physics.step(DT);
+        }
+        assert_eq!(ended, [(COPTER.pilot, true)]);
+        assert_eq!(flights.slipped, [3], "the scripts hear it came off");
+        assert!(flights.crates.iter().any(|c| c.guid == 3), "it falls");
+        assert!(flights.flying(COPTER.pilot), "there to be sent home");
+    }
+
     // The same for a delivery's crate, a loose body on the cable
     // (0x82195C30 takes either).
     #[test]
@@ -3069,6 +3332,7 @@ pub(crate) mod tests {
             key: Some(StaticKey::Entity(3)),
             round: 0.0,
             kind: 0,
+            hers: true,
         };
         // A round chips it; a bash breaks it open.
         assert!(flights.strike(&mut physics, &[hit(34.0)], &[]).is_empty());
@@ -3113,6 +3377,7 @@ pub(crate) mod tests {
             key: None,
             round: 0.0,
             kind: 0,
+            hers: true,
         };
         let missed = flights.strike(&mut physics, &[blow(Vec3::new(4.0, 5.0, 0.0))], &[]);
         assert!(missed.is_empty(), "a blow 4 m off");
@@ -3472,6 +3737,7 @@ pub(crate) mod tests {
             key: Some(StaticKey::Entity(3)),
             round: 0.0,
             kind: 0,
+            hers: true,
         };
         flights.strike(&mut physics, &[blow], &[]);
         let [first, lying] = flights.pickups() else {
