@@ -30,7 +30,8 @@ records, read in the 360's `vz.wad`.
 - **The gun box** adds up the clips of all coupled weapons (0x8234D030).
 
 Of the 130 vehicle templates with such records, 41 have a linked chain and 119
-an alternating one (30 have both). Some, all in the driver's seat:
+an alternating one (30 have both). No weapon of the 61 linked records is a homing one
+(`HomingWeapon`); 289 of the 476 alternating records have one. Some, all in the driver's seat:
 
 | Template | Weapons | `Type` | Each: shots a minute, clip | So together |
 |---|---|---|---|---|
@@ -52,6 +53,10 @@ an alternating one (30 have both). Some, all in the driver's seat:
 | Cone of fire | One for the whole chain | One for each weapon (`mount_blooms`) |
 | An AI rider's linked guns | A clip as large as all of them together, one round a shot | One gun's clip, which all of them use alike |
 
+Two linked guns of one template whose hardpoints a model lacks look the same;
+they are told apart by their order, so each still has its own clip
+(`ParkedVehicle::coupled`).
+
 It holds for her, her gunners, crews and AI pilots. Enemy helicopters and boats
 with such weapons therefore hit harder than before too.
 
@@ -66,6 +71,9 @@ with such weapons therefore hit harder than before too.
   twice running. The number of rockets is not changed by it.
 - Whether a waiting pod's cone settles as with the trigger held: the port still
   takes it as held up to two waits after its shot (**inferred**, as before).
+- An AI crew's lock guides one missile a pull, so of a linked pair of homing
+  launchers the second would fly unguided. No vehicle of the game's has such a
+  pair (above).
 - **Invented:** the port's own tilt-rotor has its missiles alternate and its
   guns linked, as the game's helicopters do.
 
@@ -83,6 +91,15 @@ of a vehicle's coupled guns was made or found.
 - `m2-alpha` `combat.rs`
   `a_pair_of_guns_coupled_together_both_fire_at_a_pull`: hers and a crew's, and
   a cone each.
+- `m2-alpha` `combat.rs`
+  `linked_guns_without_hardpoints_each_keep_their_own_clip`: a clip each, dry
+  and reloaded.
+- `m2-alpha` `combat.rs`
+  `ai_crews_and_her_gunners_fire_pods_in_turn_at_the_chains_rate`: an army's
+  crew and her own gunner.
+- `m2-engine` `standin.rs`
+  `the_osprey_fires_missiles_and_guns_and_takes_damage_as_the_ka29`: the
+  tilt-rotor's own two chains.
 - `m2-alpha` `gamehud.rs`
   `the_gun_box_shows_the_vehicles_weapon_aboard_and_hers_after`: a pair's clips
   added up.

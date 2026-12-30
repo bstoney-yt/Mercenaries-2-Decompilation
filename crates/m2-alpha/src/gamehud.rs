@@ -8328,7 +8328,7 @@ mod tests {
         // Three rockets fired leave 13 of the 16 (0x8234D030).
         let mut used = crate::combat::tests::gunship(0.0);
         let launcher = used.spec.armed[1].clone();
-        assert!((0..3).all(|_| used.take_round(&launcher)));
+        assert!((0..3).all(|_| used.take_round(&launcher, 0)));
         assert_eq!(seat_gun(&used, 0, 1).map(|g| g.left), Some(13));
         assert_eq!(
             shown(state(mg.clone(), true), CANNON_GUID),

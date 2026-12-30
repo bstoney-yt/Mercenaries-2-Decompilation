@@ -7985,27 +7985,27 @@ impl Combat {
         if seat == 0 && v.spec.cannon() {
             return None;
         }
-        let guns: Vec<_> = (v.spec.armed.iter())
-            .filter(|m| m.seat == name && m.priority == priority)
-            .cloned()
+        let guns: Vec<_> = (v.coupled(name, priority).into_iter())
+            .map(|(m, twin)| (m.clone(), twin))
             .collect();
         let mut wait = None;
-        for (k, m) in guns.iter().enumerate() {
-            let gap = self.fire_gun(f, (i, seat, priority, k), m, goal)?;
+        for (k, (m, twin)) in guns.iter().enumerate() {
+            let gap = self.fire_gun(f, (i, seat, priority, k), (m, *twin), goal)?;
             wait = Some(gap.max(wait.unwrap_or(0.0)));
         }
         wait
     }
 
     /// Fires mounted weapon `m`, the `k`th of those coupled to fire
-    /// together in `mount` (vehicle, armed seat, priority, `k`): rounds or
+    /// together in `mount` (vehicle, armed seat, priority, `k`), with its
+    /// twin number ([`crate::scene::ParkedVehicle::coupled`]): rounds or
     /// rockets from its hardpoints in turn, by its weapon's and
     /// ammunition's templates ([`Combat::fire_mount`]).
     fn fire_gun(
         &mut self,
         f: &mut Field<'_>,
         (i, seat_ix, priority, k): (usize, usize, usize, usize),
-        m: &m2_engine::weapons::Mounted,
+        (m, twin): (&m2_engine::weapons::Mounted, usize),
         goal: Option<Vec3>,
     ) -> Option<f32> {
         let gap = m.gap();
@@ -8013,9 +8013,9 @@ impl Combat {
         // nothing ([`crate::scene::ParkedVehicle::take_round`]). With
         // endless ammunition that pull reloads it, and it may fire in the
         // next frame (0x8242E7A0, 0x82285548: no wait of its own).
-        if goal.is_none() && !f.vehicles.get_mut(i)?.take_round(m) {
+        if goal.is_none() && !f.vehicles.get_mut(i)?.take_round(m, twin) {
             if self.endless_ammo {
-                f.vehicles.get_mut(i)?.reload_mount(m);
+                f.vehicles.get_mut(i)?.reload_mount(m, twin);
                 return Some(0.0);
             }
             return Some(gap);
@@ -15513,7 +15513,7 @@ pub(crate) mod tests {
             };
             let t = crate::game::trigger_allowed(field.player, false, false, pulled);
             combat.step(&mut field, t, dt);
-            let left = |g: usize| vehicles[0].rounds_of(&vehicles[0].spec.armed[g]);
+            let left = |g: usize| vehicles[0].rounds_of(&vehicles[0].spec.armed[g], 0);
             (left(0), left(1), combat.bombs_dropped)
         };
         let fire = Trigger {
@@ -15597,37 +15597,37 @@ pub(crate) mod tests {
         assert_eq!(v.seat_rounds(1, 1).map(|(_, n)| n), Some(3));
         v.spec.armed.push(second);
         // Three shots take its three rounds; the fourth doesn't fire.
-        assert!((0..3).all(|_| v.take_round(&mg)));
+        assert!((0..3).all(|_| v.take_round(&mg, 0)));
         assert_eq!(v.seat_rounds(1, 0).map(|(_, n)| n), Some(0));
-        assert!(!v.take_round(&mg));
+        assert!(!v.take_round(&mg, 0));
         // On a tank that gun is also the one the driver's switch fires
         // beside the cannon: one clip, whichever seat fires it.
         assert_eq!(v.machine_gun().map(|(w, n)| (w.template, n)), Some((1, 0)));
         assert_eq!(v.mg_fired, 3);
         // The launcher runs dry as the gun does.
-        assert!((0..5).all(|_| v.take_round(&launcher)));
-        assert!(!v.take_round(&launcher));
-        assert_eq!(v.rounds_of(&launcher), Some(0));
+        assert!((0..5).all(|_| v.take_round(&launcher, 0)));
+        assert!(!v.take_round(&launcher, 0));
+        assert_eq!(v.rounds_of(&launcher, 0), Some(0));
         // A second gun of the gunner's keeps its own count, and an
         // ammunition pickup fills it with the rest.
         v.spec.armed.push(mounted(gunner, 2, gun(3, 2, false)));
         let second = v.spec.armed[2].clone();
-        assert!((0..2).all(|_| v.take_round(&second)));
-        assert!(!v.take_round(&second));
+        assert!((0..2).all(|_| v.take_round(&second, 0)));
+        assert!(!v.take_round(&second, 0));
         assert_eq!(v.mg_fired, 3);
         v.fired = 1;
         v.rearm();
         assert_eq!(v.fired, 0);
-        assert_eq!(v.rounds_of(&mg), Some(3));
-        assert_eq!(v.rounds_of(&second), Some(2));
-        assert_eq!(v.rounds_of(&launcher), Some(5));
-        assert!(v.take_round(&second));
+        assert_eq!(v.rounds_of(&mg, 0), Some(3));
+        assert_eq!(v.rounds_of(&second, 0), Some(2));
+        assert_eq!(v.rounds_of(&launcher, 0), Some(5));
+        assert!(v.take_round(&second, 0));
         // The same weapon on hardpoints of its own is another object, with
         // a clip of its own.
         let mut other = second.clone();
         other.nodes = vec![Some(1)];
-        assert_eq!(v.rounds_of(&second), Some(1));
-        assert_eq!(v.rounds_of(&other), Some(2));
+        assert_eq!(v.rounds_of(&second, 0), Some(1));
+        assert_eq!(v.rounds_of(&other, 0), Some(2));
     }
 
     // A pull fires a pair of machine guns coupled to fire together, a round
@@ -15667,7 +15667,7 @@ pub(crate) mod tests {
                 .filter(|s| matches!(s, Sound::Shot { .. }))
                 .count();
             let v = &vehicles[0];
-            let each = [0, 1].map(|k| v.rounds_of(&v.spec.armed[k]));
+            let each = [0, 1].map(|k| v.rounds_of(&v.spec.armed[k], 0));
             (wait, shots, each, v.seat_rounds(0, 0).map(|r| r.1))
         };
         let (one, both) = (Some(299), Some(598));
@@ -15676,6 +15676,114 @@ pub(crate) mod tests {
         let ahead = Some(Vec3::new(0.0, 60.0, 200.0));
         assert_eq!(pull(ahead), (Some(gap), 2, [one, one], both), "a crew's");
         assert_eq!(combat.mount_blooms.len(), 2, "a cone each");
+    }
+
+    // Two linked guns the model has no hardpoints for look the same, but
+    // each has its own clip: a pull takes one round from each, and both run
+    // dry after a clip's worth of pulls, not half of it. An endless reload
+    // fills both and fires neither.
+    #[test]
+    fn linked_guns_without_hardpoints_each_keep_their_own_clip() {
+        let mut physics = ground();
+        let mut heli = gunship(0.0);
+        let mut one = heli.spec.armed[0].clone();
+        one.nodes = vec![None];
+        one.weapon.clip = 3;
+        heli.spec.armed = vec![one.clone(), one];
+        heli.id = Some(physics.add_vehicle(&heli.spec, Vec3::Y * 60.0, 0.0));
+        let mut vehicles = vec![heli];
+        let mut player = Player::new(0.0, 60.0, 0.0, None);
+        player.driving = Some(0);
+        player.seated = true;
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut combat = Combat::default();
+        let mut pull = |endless| {
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            combat.endless_ammo = endless;
+            combat.sounds.clear();
+            combat.fire_mount(&mut field, 0, 0, 0, None);
+            let shots = (combat.sounds.iter())
+                .filter(|s| matches!(s, Sound::Shot { .. }))
+                .count();
+            (shots, vehicles[0].seat_rounds(0, 0).map(|r| r.1))
+        };
+        let pulls = [false, false, false, false, true, true].map(&mut pull);
+        let left = [(2, 4), (2, 2), (2, 0), (0, 0), (0, 6), (2, 4)];
+        assert_eq!(pulls, left.map(|(shots, left)| (shots, Some(left))));
+    }
+
+    // The AI's riders fire coupled weapons at the chain's rate, as she
+    // does (0x82283A10 is everyone's): an army's crew at her, and her own
+    // gunner at a foe, with two pods of two rockets a second each, fire one
+    // every quarter of a second.
+    #[test]
+    fn ai_crews_and_her_gunners_fire_pods_in_turn_at_the_chains_rate() {
+        let dt = 1.0 / 60.0;
+        for hers in [false, true] {
+            let mut physics = ground();
+            let mut car = gunship(0.0);
+            car.spec.kind = "car".into();
+            car.spec.muzzle = None;
+            let mut pods = car.spec.armed[1].clone();
+            pods.seat = m2_assets::name_hash("seat_gunner");
+            pods.priority = 0;
+            pods.weapon.rate_of_fire = 120.0;
+            assert_eq!(pods.nodes.len(), 2);
+            car.spec.armed = vec![pods];
+            car.crew = vec![("VZ Driver".to_owned(), "VZ Soldier".to_owned())];
+            car.id = Some(physics.add_vehicle(&car.spec, Vec3::Y * 0.1, 0.0));
+            let mut vehicles = vec![car];
+            // The target 20 m ahead of its nose: she, or a soldier.
+            let mut player = Player::new(0.0, if hers { 0.0 } else { 20.0 }, 0.0, None);
+            let mut people = People::default();
+            if hers {
+                player.driving = Some(0);
+                people.rides(7);
+                people.man_guns(7);
+                let at = Vec3::new(0.0, 1.0, 20.0);
+                let post = Brain::Post { facing: 0.0 };
+                let mut foe = Npc::new(0, &rig(), at, 0.0, post, Some(1));
+                foe.faction = Some("Vza");
+                people.npcs.push(foe);
+            } else {
+                player.landed = true;
+            }
+            let arsenal = Arsenal::default();
+            let mut combat = Combat::default();
+            let mut shots = Vec::new();
+            for tick in 0..100 {
+                let mut field = Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                };
+                if hers {
+                    combat.gunners_fire(&mut field, dt);
+                } else {
+                    combat.crews_fire(&mut field, dt);
+                }
+                if !combat.projectiles.is_empty() {
+                    shots.push(tick);
+                    combat.projectiles.clear();
+                }
+            }
+            assert!(shots.len() >= 5, "hers {hers}: {shots:?}");
+            for pair in shots.windows(2) {
+                let wait = pair[1] - pair[0];
+                assert!((15..=16).contains(&wait), "hers {hers}: {shots:?}");
+            }
+        }
     }
 
     /// Rockets her two pods of 8 (one a second each) launch in 20 s of holding
