@@ -321,9 +321,6 @@ pub struct Game {
     /// She is inside an HQ, the PMC's or a faction's
     /// ([`m2_game::mission::Mission::in_hq`]).
     pub in_hq: bool,
-    /// The scripts turned her aiming off (`Player.SetAimMode`, the HQ):
-    /// no reticle until they turn it on again.
-    pub aim_off: bool,
     /// The scripts' countdown ticked since autoplay last looked (a
     /// `ui_HUD_Timer_` cue: OilCon002's 15 minutes).
     pub countdown_tick: bool,
@@ -771,7 +768,6 @@ impl Game {
             dialog_up: false,
             in_hq: false,
             cinematic: false,
-            aim_off: false,
             countdown_tick: false,
             hijack_only: HashSet::new(),
             hijack_near: None,
@@ -4574,18 +4570,14 @@ impl Game {
         });
         // What the crosshair is on: on foot, or in a vehicle with a gun.
         let crosshair = match (&self.scene.world, player) {
-            (Some(w), Some(p))
-                if self.combat.down <= 0.0
-                    && !self.dialog_up
-                    && !self.aim_off
-                    && !self.cinematic =>
-            {
+            (Some(w), Some(p)) if self.combat.down <= 0.0 && !self.dialog_up && !self.cinematic => {
                 crosshair_point(
                     &w.physics,
                     &self.scene.people,
                     &self.scene.vehicles,
                     p,
                     self.on_foot,
+                    self.combat.manned.as_ref(),
                 )
             }
             _ => None,
@@ -8844,21 +8836,35 @@ fn has_driver(crew: &[(String, String)]) -> bool {
         .any(|(seat, _)| seat.to_ascii_lowercase().contains("driver"))
 }
 
-/// The point the crosshair is on: on foot, or aboard a vehicle with a gun
-/// ([`m2_engine::VehicleSpec::has_gun`]) that is no wreck.
+/// The point the crosshair is on: aboard a vehicle with a gun
+/// ([`m2_engine::VehicleSpec::has_gun`]) that is no wreck, at the emplaced
+/// gun she mans, or on foot with her weapons in hand.
+///
+/// From the 360 code: with no weapon in hand the reticle is told the type
+/// `None` (0x8234F458), which the HUD's script hides it on;
+/// `Human.DisableWeapons` (0x823252E0) leaves her none. The scripts'
+/// `Player.SetAimMode` (0x8233FEE0) stores a flag only the on-foot input was
+/// found to read, for a movement message (0x82436030, 0x82436308).
+/// Inferred from that: it does not come into the reticle.
 fn crosshair_point(
     physics: &Physics,
     people: &crate::npc::People,
     vehicles: &[ParkedVehicle],
     p: &Player,
     on_foot: bool,
+    manned: Option<&combat::Manned>,
 ) -> Option<Vec3> {
+    if let (None, Some(m), true) = (p.driving, manned, on_foot) {
+        return Some(Combat::manned_aim_point(physics, people, p, m));
+    }
     match p.driving {
         Some(i) => vehicles
             .get(i)
             .filter(|v| v.spec.has_gun() && !v.wrecked)
             .map(|v| Combat::aim_point(physics, people, p, v.id)),
-        None if on_foot && p.landed => Some(Combat::aim_point(physics, people, p, None)),
+        None if on_foot && p.landed && !p.holstered => {
+            Some(Combat::aim_point(physics, people, p, None))
+        }
         None => None,
     }
 }
@@ -11493,7 +11499,7 @@ mod tests {
             let mut p = Player::new(0.0, 0.0, 0.0, None);
             let people = crate::npc::People::default();
             let at = |v: &[ParkedVehicle], p: &Player, on_foot| {
-                super::crosshair_point(&physics, &people, v, p, on_foot)
+                super::crosshair_point(&physics, &people, v, p, on_foot, None)
             };
             p.landed = true;
             assert!(at(&vehicles, &p, true).is_some(), "on foot");
@@ -11503,6 +11509,33 @@ mod tests {
             vehicles[0].wrecked = true;
             assert!(at(&vehicles, &p, true).is_none(), "{label} wrecked");
         }
+    }
+
+    /// The reticle at an emplaced gun is on what the gun points at, held
+    /// within its turn, also with her own weapons put away; off it, on foot,
+    /// only with a weapon in her hands.
+    #[test]
+    fn the_crosshair_follows_the_gun_she_mans_and_her_hands() {
+        let physics = m2_engine::Physics::default();
+        let people = crate::npc::People::default();
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.landed = true;
+        let gun = crate::combat::tests::gun(2, 100, false);
+        let mut m = crate::mounted_gun_check::manned(1, gun, 3);
+        m.pivot = Vec3::new(50.0, 1.0, 0.0);
+        // It turns no further than 0.1 rad off +x; she looks along +z.
+        m.facing = std::f32::consts::FRAC_PI_2;
+        m.yaw = (-0.1, 0.1);
+        let at = |p: &Player, m| super::crosshair_point(&physics, &people, &[], p, true, m);
+        let aimed = at(&p, Some(&m)).expect("a reticle at the gun");
+        let along = (aimed - m.pivot).normalize();
+        assert!(along.x > 0.9, "along the gun: {along}");
+        assert!(at(&p, None).is_some(), "her own weapon in hand");
+        p.holstered = true;
+        assert!(at(&p, None).is_none(), "nothing in her hands");
+        assert!(at(&p, Some(&m)).is_some(), "the gun's own");
+        p.holstered = false;
+        assert!(at(&p, None).is_some(), "hers again");
     }
 
     /// The log tells of a vehicle's guns the first time she takes a seat:

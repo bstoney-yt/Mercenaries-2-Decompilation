@@ -2835,6 +2835,9 @@ fn exposed_rider_hit(
 
 /// What `GuiReticleUpdate` multiplies the spread by (360 0x820F8C40).
 const RETICLE_SPREAD: f32 = 1.8;
+/// How far along a seat's weapon the reticle looks for what it is on,
+/// metres (360 code, 0x8234E060).
+const SEAT_AIM_REACH: f32 = 500.0;
 
 /// The fight's state.
 #[derive(Debug)]
@@ -4461,8 +4464,14 @@ impl Combat {
     /// +0x10, degrees) and its spread now (0x82282F98), in radians, times
     /// 1.8. The rifle's cone as it stands ([`m2_engine::weapons::Feel::cone`]);
     /// the launcher's at rest. The record's +0x10 taken as `ScatterMin`
-    /// (inferred), which the cone never falls below.
+    /// (inferred), which the cone never falls below. At an emplaced gun,
+    /// that gun's: in a seat its weapon is the drawn one (0x8228EAE8).
     pub fn reticle_spread(&self) -> Option<f32> {
+        if let Some(m) = &self.manned {
+            let feel = &m.weapon.feel;
+            let cone = feel.cone(0.0).max(feel.scatter_min());
+            return Some(cone.to_radians() * RETICLE_SPREAD);
+        }
         let cone = match self.weapon {
             Weapon::Rifle => {
                 let feel = &self.rifle.feel;
@@ -6044,6 +6053,22 @@ impl Combat {
         let reach = round_reach(eye, dir);
         let far = cast_shot(physics, people, eye, dir, reach, None, own).map_or(reach, |h| h.0);
         eye + dir * far
+    }
+
+    /// The point emplaced gun `m` is aimed at while she mans it: where a
+    /// line of [`SEAT_AIM_REACH`] from its muzzle along its aim, held
+    /// within its turn, lands. From the 360 code: in a seat the reticle is
+    /// put where a 500 m ray along the seat's weapon lands (0x8234E060).
+    pub fn manned_aim_point(
+        physics: &Physics,
+        people: &People,
+        player: &Player,
+        m: &Manned,
+    ) -> Vec3 {
+        let aim = m.clamp(Self::aim_ray(player).1);
+        let from = m.muzzle(aim);
+        let hit = cast_shot(physics, people, from, aim, SEAT_AIM_REACH, None, None);
+        from + aim * hit.map_or(SEAT_AIM_REACH, |h| h.0)
     }
 
     /// What a shot fired now would hit: the distance, and the person if

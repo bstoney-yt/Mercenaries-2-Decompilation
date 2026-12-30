@@ -11814,13 +11814,16 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             return false;
         }
         Command::AimMode(on) => {
-            if game.aim_off == *on {
-                game.aim_off = !on;
-                eprintln!(
-                    "mission: her aiming {} (no reticle while off)",
-                    if *on { "on" } else { "off" }
-                );
-            }
+            // No change to her reticle. Inferred: no reader of the flag
+            // was found in the original's HUD code, which is no proof
+            // that there is none. PmcCon031 turns it off for the whole
+            // contract, with a gun in her hands. Its movement message
+            // is not ported
+            // (docs/fidelity/gaps/mounted-gun-models-and-reticles.md).
+            eprintln!(
+                "mission: her aim mode {} (her reticle stays)",
+                if *on { "on" } else { "off" }
+            );
             return false;
         }
         Command::Cinematic(on) => {
@@ -18801,5 +18804,33 @@ mod tests {
             obey(&mut game, &mission, &mut Fleet::default(), &c);
             assert_eq!(game.scene.props.lamps_for_test(7), [(0x20, on)]);
         }
+    }
+
+    /// PmcCon031's script turns her aim mode off for the whole contract:
+    /// her carbine keeps its reticle (inferred: in the original no HUD code
+    /// was found to read the flag). Her weapons put away, as the HQ does, she has
+    /// none.
+    #[test]
+    fn the_aim_mode_leaves_her_reticle_and_empty_hands_take_it() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = crate::Scene::new(&mut backend).unwrap();
+        scene.world = Some(m2_engine::World::by_hand(Default::default()).unwrap());
+        let mut player = crate::player::Player::new(0.0, 0.0, 0.0, None);
+        player.landed = true;
+        scene.player = Some(player);
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        game.on_foot = true;
+        let mut after = |script: &str| {
+            m.run(script, "a contract").unwrap();
+            for c in m.take_commands() {
+                obey(&mut game, &m, &mut Fleet::default(), &c);
+            }
+            game.hud_info(None).crosshair.is_some()
+        };
+        let me = "Player.GetLocalCharacter()";
+        assert!(after("Player.SetAimMode(Player.GetLocalPlayer(), false)"));
+        assert!(!after(&format!("Human.DisableWeapons({me})")));
+        assert!(after(&format!("Human.EnableWeapons({me})")));
     }
 }
