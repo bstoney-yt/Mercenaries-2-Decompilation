@@ -131,6 +131,7 @@ mod padtable;
 mod paradrop_check;
 mod part_wear;
 mod particles;
+mod passers_by_check;
 mod path_hints;
 mod paths;
 mod pause;
@@ -668,6 +669,9 @@ struct Options {
     /// `--drown-check` with `--mission --skip-to OilCon020`: who dies in
     /// deep water and who swims ([`drown_check`]).
     drown_check: bool,
+    /// `--passers-by-check` with `--mission`: people walk a city street
+    /// ([`passers_by_check`]).
+    passers_by_check: bool,
     /// `--walk-check`: steps lost with the stick held ([`walk_check`]).
     walk_check: bool,
     /// `--knock-nearest <s>` with `--screenshot` on foot: that many
@@ -1712,6 +1716,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--jump-check" => o.jump_check = true,
             "--low-roof-check" => o.low_roof_check = true,
             "--drown-check" => o.drown_check = true,
+            "--passers-by-check" => o.passers_by_check = true,
             "--walk-check" => o.walk_check = true,
             "--walk-seconds" => o.walk_seconds = Some(value()?.parse()?),
             "--part-destroy-check" => {
@@ -4593,6 +4598,16 @@ fn screenshot_scene(
             game.step(intent, tick);
             i += 1;
             if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
+    } else if options.passers_by_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        passers_by_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(10) {
                 render(&mut backend, game, fov, aspect, None)?;
             }
             Ok(())
