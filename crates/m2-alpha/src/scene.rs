@@ -1956,6 +1956,13 @@ pub struct Scene {
     /// The vehicles' riders, drawn in their seats
     /// ([`crate::hijack::Rider`]).
     pub riders: Vec<crate::hijack::Rider>,
+    /// Those killed in a vehicle's seat, while their death plays there.
+    pub dying_riders: Vec<crate::hijack::DyingRider>,
+    /// A vehicle's or emplaced gun's crew killed since
+    /// [`crate::game::Game`] last saw to what they leave: where their gun
+    /// lies, their template, and whether they died in the seat (not once
+    /// out of a destroyed vehicle).
+    pub seat_deaths: Vec<(Vec3, String, bool)>,
     pub arsenal: Arsenal,
     /// Fuel tanks and barrels that blow up when hit.
     pub explosives: Vec<crate::combat::Explosive>,
@@ -3158,7 +3165,14 @@ impl Scene {
                 "each kind of person's",
                 &mut kinds.chain(people.npcs.iter().map(|n| &n.rig)),
             ),
-            clips("riders'", &mut self.riders.iter().map(|r| &r.rig)),
+            clips(
+                "riders'",
+                &mut self
+                    .riders
+                    .iter()
+                    .chain(self.dying_riders.iter().map(|d| &d.rider))
+                    .map(|r| &r.rig),
+            ),
             Held::new("blocks unpacked for play", blocks, unpacked as u64),
         ];
         out.push(("animation clips", clips));
@@ -3278,6 +3292,8 @@ impl Scene {
             park: true,
             people: People::default(),
             riders: Vec::new(),
+            dying_riders: Vec::new(),
+            seat_deaths: Vec::new(),
             arsenal: Arsenal::default(),
             explosives: Vec::new(),
             props: Props::default(),
@@ -5468,7 +5484,9 @@ impl Scene {
                 w.model.draw(queue, at);
             }
         }
-        for (i, r) in self.riders.iter().enumerate() {
+        let riders = self.riders.iter();
+        let riders = riders.chain(self.dying_riders.iter().map(|d| &d.rider));
+        for (i, r) in riders.enumerate() {
             let Some(k) = self.people.kinds.get(r.kind) else {
                 continue;
             };

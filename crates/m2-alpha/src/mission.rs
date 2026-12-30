@@ -18493,6 +18493,7 @@ mod tests {
                 ]),
                 ammo: HashMap::from([(rpg, missile), (launcher, grenade)]),
                 labels: HashMap::new(),
+                soldiers: Default::default(),
             },
             ..Templates::default()
         };
