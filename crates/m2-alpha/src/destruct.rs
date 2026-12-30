@@ -706,6 +706,11 @@ impl Destruction {
         let (e, parts, at) = match key {
             StaticKey::Entity(e) => (e, props.model_parts(e)?, props.placed_bounds(e)?.0),
             StaticKey::Object(i) => {
+                // The owner's order: these stay as they were, worn whole.
+                let name = db.names.get(&template);
+                if name.is_some_and(|n| m2_engine::durability::kept_fragile(n)) {
+                    return None;
+                }
                 let o = world.index.objects.get(i)?;
                 let at = Mat4::from_rotation_translation(o.rotation, o.position);
                 (self::key(i), world.object_model(i)?.parts.as_ref()?, at)
@@ -2314,6 +2319,12 @@ mod tests {
     /// nothing on, whose record comes before the whole's, as in the
     /// game's buildings. The rows are read from template records.
     fn structure(kind: &str) -> (World, Props) {
+        structure_named("a structure", kind, 1000.0)
+    }
+
+    /// [`structure`]: its template's name, and the health of its whole and
+    /// its body.
+    fn structure_named(name: &str, kind: &str, health: f32) -> (World, Props) {
         use m2_assets::layer::{Component, Field, Layer};
         use m2_assets::name_hash;
         use m2_engine::durability::{self, Durability};
@@ -2329,6 +2340,10 @@ mod tests {
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect();
+        let named: Vec<u8> = ([1, TEMPLATE].iter().flat_map(|w| w.to_le_bytes()))
+            .chain(name.bytes())
+            .chain([0, 0])
+            .collect();
         let field = |(name, offset)| Field {
             ty: 5,
             name_hash: name_hash(name),
@@ -2340,28 +2355,42 @@ mod tests {
         let records = Layer {
             header: [0, 0],
             enums: &[],
-            components: vec![Component {
-                name: "ModifierKey",
-                hash: name_hash("ModifierKey"),
-                version: 1,
-                count: 2,
-                flags: 0,
-                record_size: 8,
-                fields: [("Name", 0), ("ModifierKey", 4)].map(field).to_vec(),
-                data: &data,
-                grouped: true,
-            }],
+            components: vec![
+                Component {
+                    name: "ModifierKey",
+                    hash: name_hash("ModifierKey"),
+                    version: 1,
+                    count: 2,
+                    flags: 0,
+                    record_size: 8,
+                    fields: [("Name", 0), ("ModifierKey", 4)].map(field).to_vec(),
+                    data: &data,
+                    grouped: true,
+                },
+                Component {
+                    name: "Name",
+                    hash: name_hash("Name"),
+                    version: 1,
+                    count: 1,
+                    flags: 0,
+                    record_size: 0,
+                    fields: Vec::new(),
+                    data: &named,
+                    grouped: true,
+                },
+            ],
             flgt: 0,
             flags: &[],
             uniq: &[],
         };
         let mut index = m2_engine::WorldIndex::default();
         let db = &mut index.template_db;
+        db.names.insert(TEMPLATE, name.to_owned());
         db.modifiers = durability::modifier_keys(&records);
         db.part_healths = m2_engine::vehicle_damage::read(&records);
         db.damage = Some(takes_table());
         let whole = Durability {
-            health: 1000.0,
+            health,
             invincible: false,
             collapse: None,
             burn: None,
@@ -2373,7 +2402,7 @@ mod tests {
             pass_through,
             threshold: 0.0,
         };
-        let nodes = vec![node(BODY, 1000.0, 1.0), node(LAMP, 50.0, 0.0)];
+        let nodes = vec![node(BODY, health, 1.0), node(LAMP, 50.0, 0.0)];
         db.node_health.insert(TEMPLATE, nodes);
         if kind == "Building" {
             let labels = &mut db.leavings.labels;
@@ -2463,6 +2492,46 @@ mod tests {
                 assert!(!d.wear(&mut world, &mut props, None, key, round, ON_BODY));
             }
             assert_eq!(d.health_of(&world, &props, key), Some((1000.0, 1000.0)));
+        }
+    }
+
+    /// The Allied and Chinese guard towers are left as they were, by the
+    /// owner's order: 50 health for the whole and for the body, as their
+    /// records have it, gone to two rifle rounds of 25. The island's are
+    /// worn whole, so rounds on a spotlight count too; a state layer's by
+    /// part, so those break the spotlight alone. Any other `Building` of
+    /// the same make takes nothing.
+    #[test]
+    fn the_kept_guard_towers_still_fall_to_two_rifle_rounds() {
+        let round = (25.0, m2_assets::name_hash("Bullet"), 0.0);
+        let (island, layer) = (StaticKey::Object(0), StaticKey::Entity(9));
+        // What is left after each of two rounds.
+        let left = |name: &str, key, at| {
+            let (mut world, mut props) = structure_named(name, "Building", 50.0);
+            let mut d = Destruction::default();
+            [(); 2].map(|()| {
+                d.wear(&mut world, &mut props, None, key, round, at);
+                // Fallen, there may be nothing left to ask.
+                d.health_of(&world, &props, key).map_or(0.0, |h| h.1)
+            })
+        };
+        for name in [
+            "_aloutpost_bld_guardtowershort",
+            "_aloutpost_bld_guardtowertall",
+            "_chinaoutpost_bld_guardtowershort",
+            "_chinaoutpost_bld_guardtowertall",
+        ] {
+            assert_eq!(left(name, island, ON_BODY), [25.0, 0.0], "{name}");
+            assert_eq!(left(name, island, ON_LAMP), [25.0, 0.0], "{name}");
+            let [first, second] = left(name, layer, ON_BODY);
+            assert!((first - 24.5).abs() < 0.01, "{name}: {first}");
+            assert_eq!(second, 0.0, "{name}");
+            assert_eq!(left(name, layer, ON_LAMP), [50.0; 2], "{name}");
+        }
+        for key in [island, layer] {
+            for at in [ON_BODY, ON_LAMP] {
+                assert_eq!(left("_vzoutpost_bld_guardtower", key, at), [50.0; 2]);
+            }
         }
     }
 

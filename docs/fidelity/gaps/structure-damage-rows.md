@@ -45,7 +45,9 @@ tank is `Car`; a chain link fence is `Fence`.
 |---|---|---|
 | The whole's row is the record naming no node | Recovered code | `durability::modifier_keys` |
 | The cell is the original's lookup, first row and column included | Recovered code | `Destruction::cell` |
-| Buildings, and any object with a part that has a row of its own, are worn by part, on the island as in state layers | Recovered code | `Destruction::by_part`, `deal` |
+| What is worn by part: each hit goes to the struck part's health, and the whole takes the share it passes on | Recovered code (0x82289020) | `Destruction::by_part`, `deal` |
+| Which objects are: `Building`s, and those with a part that has a row of its own, on the island as in state layers. The original asks only for `NodeHealth` records | Port's own (Invented) | the condition in `Destruction::by_part` |
+| Four guard towers are left out (below) | Port's own (Invented), by order | `durability::kept_fragile` |
 | An island object stands as a prop from its first changed part on | Port's own | `Destruction::stand_as_props` |
 | A burning object's own ticks are not looked up in the table | As before, not re-examined | `Destruction::burn` |
 
@@ -65,8 +67,11 @@ so by the code above an AK does nothing to it and breaks only the lights.
 Neither game was run to see it.
 
 The order was followed: `KEPT_FRAGILE` in `durability.rs` names the four and
-gives them the row they had. That is not the original's. Emptying the list
-gives what the data says.
+gives them the row they had, and those placed on the island are worn whole, as
+they were: two rounds of 25 anywhere on one bring it down. One in a state
+layer was worn by part already and still is: two such rounds on its body bring
+it down, those on a spotlight break the spotlight. That is not the original's.
+Emptying the list gives what the data says.
 
 ## The report
 
@@ -104,6 +109,7 @@ By hand-made templates and parts, no game data.
   tower and wall, steel gate, building, bunker, fuel tank, steel container,
   wooden shed, fence; nine weapon classes; rounds and blasts; on the island
   and in a state layer; on the body and on its lamp),
+  `the_kept_guard_towers_still_fall_to_two_rifle_rounds`,
   `what_the_table_does_not_know_does_a_structure_nothing`,
   `one_of_the_islands_buildings_comes_down_a_part_at_a_time`,
   `a_barrel_with_a_row_burns_down_all_the_same`,

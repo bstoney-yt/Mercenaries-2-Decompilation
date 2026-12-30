@@ -727,14 +727,21 @@ pub fn gravity_scales(db: &Layer<'_>) -> HashMap<u32, f32> {
 /// is `Building`, which takes nothing of rifle rounds; `PropFragile` is
 /// their two spotlights'. The owner's order for playtest item 73
 /// (2026-12-30) was to leave them falling to rifle fire as they did, so
-/// they keep the row they had. Not the original's data: drop this list to
-/// have them as the data has them (docs/fidelity/gaps/structure-damage-rows.md).
+/// they keep the row they had, and the island's are worn whole as they were
+/// ([`kept_fragile`]). Not the original's data: drop this list to have
+/// them as the data has them (docs/fidelity/gaps/structure-damage-rows.md).
 const KEPT_FRAGILE: [&str; 4] = [
     "_aloutpost_bld_guardtowershort",
     "_aloutpost_bld_guardtowertall",
     "_chinaoutpost_bld_guardtowershort",
     "_chinaoutpost_bld_guardtowertall",
 ];
+
+/// Whether the template named `name` is one of [`KEPT_FRAGILE`].
+pub fn kept_fragile(name: &str) -> bool {
+    let name = name_hash(name);
+    KEPT_FRAGILE.iter().any(|k| name_hash(k) == name)
+}
 
 /// Each template's `ModifierKey` for its whole (its field of that name, a
 /// name hash: `PropFragile`, `Prop`, `Fence`, `Shack`, `Car`, `Tank`,
@@ -754,9 +761,8 @@ pub fn modifier_keys(db: &Layer<'_>) -> HashMap<u32, u32> {
         .templates()
         .filter_map(|id| Some((id, crate::tuning::whole_key(&t, id)?)))
         .collect();
-    let kept = KEPT_FRAGILE.map(name_hash);
     for (id, name) in db.names() {
-        if kept.contains(&name_hash(name))
+        if kept_fragile(name)
             && let Some(key) = keys.get_mut(&id)
         {
             *key = name_hash("PropFragile");
