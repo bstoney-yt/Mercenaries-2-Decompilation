@@ -1777,11 +1777,20 @@ impl Game {
                     eprintln!("exit prompt: taken back");
                 }
                 if intent.use_pressed && !climbing {
+                    // A gun lying within her reach, which the key takes:
+                    // what she walks over takes no key.
+                    let lying_gun = offered_gun(
+                        &world.index.template_db,
+                        &self.combat,
+                        &scene.flights,
+                        player.character.position,
+                    )
+                    .map(|l| l.at);
                     // The emplaced gun she would man, if nothing nearer
                     // takes the key.
                     let manning = (player.driving.is_none()
                         && self.combat.manned.is_none()
-                        && scene.flights.within(player.character.position).is_none())
+                        && lying_gun.is_none())
                     .then(|| {
                         self.placed.in_search(
                             &scene.props,
@@ -1874,11 +1883,7 @@ impl Game {
                     // Of a gun lying there (or else an emplaced gun) and a
                     // vehicle's entrance, the one she faces
                     // ([`crate::action_prompt::faced`], 0x82432CF0).
-                    let near = scene
-                        .flights
-                        .within(player.character.position)
-                        .map(|l| l.at)
-                        .or(manning.as_ref().map(|m| m.pivot));
+                    let near = lying_gun.or(manning.as_ref().map(|m| m.pivot));
                     let car = picked
                         .filter(|&(i, _)| i < LADDER)
                         .and_then(|(i, e)| entrance_place(physics, &scene.vehicles[i], e));
@@ -1956,12 +1961,8 @@ impl Game {
                                 scene.props.set_turned(m.entity, None);
                             }
                         }
-                        // What lies within reach before any vehicle.
-                        None if !to_car
-                            && scene.flights.within(player.character.position).is_some() =>
-                        {
-                            taking = true;
-                        }
+                        // A gun lying within reach before any vehicle.
+                        None if !to_car && lying_gun.is_some() => taking = true,
                         // An emplaced gun.
                         None if manning.is_some() => {
                             let Some(m) = manning else { unreachable!() };
@@ -3701,20 +3702,18 @@ impl Game {
                     }
                 }
             }
-            // What lies within her reach, taken as the real game takes it
-            // ([`crate::mission::offer`]): health and the small ammunition
-            // box as she walks over them, if they give her anything; an
-            // ammunition box, or a weapon she carries, with the use key for
-            // its ammunition ("Take Ammo"); a weapon she doesn't carry with
-            // the use key, taken up ("Equip").
+            // What lies within her reach ([`crate::mission::offer`]):
+            // supplies and ammunition as she walks over them; a gun with the
+            // use key, for its ammunition ("Take Ammo") where she carries one
+            // that fires it, else taken up ("Equip").
             use crate::mission::Offer;
             let templates = &world.index.template_db;
-            // What she would take comes ahead of what she would leave
-            // lying ([`crate::flights::Flights::within_by`]).
+            // What she walks over comes first, then a gun, then what she
+            // would leave lying ([`pickup_rank`]).
             let chosen = scene
                 .flights
                 .within_by(player.character.position, None, |p| {
-                    would_leave(templates, &self.combat, p)
+                    pickup_rank(templates, &self.combat, p)
                 });
             let chosen_key = chosen.map(crate::flights::Pickup::key);
             let near = chosen.map(|p| {
@@ -3784,6 +3783,7 @@ impl Game {
                     // "Equip" is: the 360 posts `PickupWeapon` (8768c3b1)
                     // to her for either before the pickup is settled
                     // (8228FE58), so she picks it up off the ground too.
+                    // Of what she walks over nothing is posted to her.
                     if near.is_some_and(|n| n.0 == Offer::TakeAmmo) {
                         player.start_pickup();
                     }
@@ -4644,26 +4644,17 @@ impl Game {
                         .and_then(|s| s.strings.get(&key).cloned())
                         .unwrap_or_else(|| english.to_owned())
                 };
-                match self
-                    .scene
-                    .flights
-                    .within_by(p.character.position, None, |l| {
-                        would_leave(db, &self.combat, l)
-                    }) {
+                match offered_gun(db, &self.combat, &self.scene.flights, p.character.position) {
                     Some(lying) => match crate::mission::offer(db, &self.combat, &lying.what) {
                         // Walked over, unworded.
                         Offer::Walk => None,
-                        Offer::TakeAmmo => {
-                            let refill = crate::mission::refill(db, &self.combat, &lying.what);
-                            self.combat.can_use(refill, lying.what.health).then(|| {
-                                (
-                                    word(TAKE_AMMO, "Take Ammo"),
-                                    Prompt::TakeAmmo,
-                                    None,
-                                    lying.at,
-                                )
-                            })
-                        }
+                        // With room for it or not, as the key takes it.
+                        Offer::TakeAmmo => Some((
+                            word(TAKE_AMMO, "Take Ammo"),
+                            Prompt::TakeAmmo,
+                            None,
+                            lying.at,
+                        )),
                         Offer::Equip => Some((
                             word(EQUIP, "Equip %s").replace(
                                 "%s",
@@ -10006,19 +9997,46 @@ fn may_take(combat: &Combat, take: bool) -> bool {
     combat.down <= 0.0 && combat.manned.is_none() && take
 }
 
+/// The rank of a gun the use key takes ([`pickup_rank`]).
+const GUN_OFFERED: u8 = 1;
+
 /// How far down the pickups she stands at `p` comes
-/// ([`crate::flights::Flights::within_by`]): 0 for what she would take
-/// (walked over or with the use key, given room for it, or a weapon to
-/// equip), 1 for what she would leave lying.
-fn would_leave(
+/// ([`crate::flights::Flights::within_by`]): 0 for what she takes walking
+/// over it, [`GUN_OFFERED`] for a gun the use key takes, 2 for what she would
+/// leave lying.
+///
+/// From the 360 code (0x82432F68): each frame the first pickup in reach that
+/// walking over takes (0x8228F5E8) is taken, and only a frame without one
+/// offers a gun (0x8228F450). So the health a dead soldier leaves is hers
+/// though his rifle came down before it.
+fn pickup_rank(
     templates: &m2_engine::Templates,
     combat: &Combat,
     p: &crate::flights::Pickup,
 ) -> u8 {
+    use crate::mission::Offer;
     let refill = crate::mission::refill(templates, combat, &p.what);
     let usable = usable_pickup(templates, &p.what, refill);
-    let offer = crate::mission::offer(templates, combat, &p.what);
-    u8::from(!usable && offer != crate::mission::Offer::Equip)
+    match crate::mission::offer(templates, combat, &p.what) {
+        Offer::Walk if usable => 0,
+        Offer::Equip => GUN_OFFERED,
+        Offer::TakeAmmo if usable => GUN_OFFERED,
+        _ => 2,
+    }
+}
+
+/// The gun lying in her reach, she at `at`, that the use key takes: the
+/// first of them (0x8228F450). What she walks over is none of the key's.
+fn offered_gun<'a>(
+    templates: &m2_engine::Templates,
+    combat: &Combat,
+    flights: &'a crate::flights::Flights,
+    at: Vec3,
+) -> Option<&'a crate::flights::Pickup> {
+    let offered = |p: &crate::flights::Pickup| pickup_rank(templates, combat, p) == GUN_OFFERED;
+    flights
+        .within_by(at, None, |p| u8::from(!offered(p)))
+        .filter(|p| offered(p))
 }
 
 /// Whether what lies there (`what`, giving `refill`) is hers to take.
@@ -12293,6 +12311,206 @@ mod tests {
         let (s, l) = cargo_drive_marks(s, Some(3), Some(Vec3::X * 1000.0), &riding, label);
         assert!(l.is_empty());
         assert_eq!(s.map(|s| s.2), Some(50.0));
+    }
+
+    /// Her on level ground among pickups of made-up templates with the
+    /// records of the 360's: health, fuel, cash, rifle rounds, grenades,
+    /// rockets, a soldier's own grenade, her own guns and one she has not.
+    const SUPPLIES: [u32; 7] = [60, 61, 62, 63, 64, 65, 66];
+    const HER_RIFLE: u32 = 40;
+    const HER_LAUNCHER: u32 = 50;
+    const OTHER_GUN: u32 = 70;
+
+    fn game_with_pickup_records() -> Game {
+        use crate::combat::{Rounds, tests::thrown_weapon};
+        use m2_engine::pickup::{AMMUNITION, CASH, EQUIPMENT, FUEL, HEALTH, PickupInfo};
+        let mut index = m2_engine::WorldIndex::default();
+        for (id, kind, ammo) in [
+            (60, HEALTH, None),
+            (61, CASH, None),
+            (62, FUEL, None),
+            (63, AMMUNITION, Some(HER_RIFLE)),
+            (64, AMMUNITION, Some(21)),
+            (65, AMMUNITION, Some(HER_LAUNCHER)),
+            (66, EQUIPMENT, Some(21)),
+            (HER_RIFLE, EQUIPMENT, Some(HER_RIFLE)),
+            (HER_LAUNCHER, EQUIPMENT, Some(HER_LAUNCHER)),
+            (OTHER_GUN, EQUIPMENT, Some(71)),
+        ] {
+            let records: Vec<_> = ammo.map(|a| (a, 2)).into_iter().collect();
+            let info = PickupInfo {
+                kind,
+                radius: 1.0,
+                ammo,
+                rounds: 2,
+                gives: records.clone(),
+                walked: records,
+                heals: if kind == HEALTH { 50 } else { 0 },
+                icon: None,
+                effect: None,
+            };
+            index.template_db.leavings.pickups.insert(id, info);
+        }
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        let mut world = m2_engine::World::by_hand(index).expect("a world");
+        world.physics = crate::npc::tests::ground();
+        game.scene.world = Some(world);
+        game.on_foot = true;
+        game.scene.player.as_mut().unwrap().landed = true;
+        let c = &mut game.combat;
+        c.set_thrown(thrown_weapon(20, "Grenade", 9, 1), None, None);
+        c.carbine_only();
+        c.rifle.template = Some(HER_RIFLE);
+        c.launcher.template = Some(HER_LAUNCHER);
+        c.second = Some(Weapon::Rpg);
+        c.launcher_rounds = Some(Rounds::default());
+        game
+    }
+
+    fn lay(game: &mut Game, template: u32, at: Vec3) {
+        let weapon = match template {
+            HER_RIFLE | OTHER_GUN => Some(Weapon::Rifle),
+            HER_LAUNCHER => Some(Weapon::Rpg),
+            _ => None,
+        };
+        let what = crate::flights::Leaves {
+            template,
+            reach: 1.0,
+            weapon,
+            health: if template == 60 { 50.0 } else { 0.0 },
+            cash: if template == 61 { 1000 } else { 0 },
+            fuel: if template == 62 { 25 } else { 0 },
+            ..Default::default()
+        };
+        game.scene.flights.leave(crate::flights::Pickup {
+            from: 0x100 + template,
+            what,
+            at,
+            yaw: 0.0,
+        });
+    }
+
+    fn lying(game: &Game) -> Vec<u32> {
+        let all = game.scene.flights.pickups().iter();
+        all.map(|p| p.what.template).collect()
+    }
+
+    /// Walks her from 2 m short of the origin to it, no key pressed.
+    fn walk_to_the_origin(game: &mut Game) {
+        let p = game.scene.player.as_mut().unwrap();
+        p.character.position = Vec3::new(0.0, 0.0, -2.0);
+        p.yaw = 0.0;
+        for _ in 0..300 {
+            let z = (game.scene.player.as_ref().unwrap().character.position).z;
+            let forward = Intent {
+                movement: if z < -0.6 { Vec2::Y } else { Vec2::ZERO },
+                walk: true,
+                ..Intent::default()
+            };
+            game.step(forward, 1.0 / 60.0);
+        }
+        let at = game.scene.player.as_ref().unwrap().character.position;
+        assert!(at.length() < 0.9, "she got to {at}");
+    }
+
+    fn fill(game: &mut Game, full: bool) {
+        let c = &mut game.combat;
+        c.hp = if full { c.max_hp } else { 10.0 };
+        c.rifle_rounds.stored = if full { c.rifle.spare } else { 0 };
+        let spare = c.launcher.spare;
+        c.launcher_rounds.as_mut().unwrap().stored = if full { spare } else { 0 };
+        c.grenades = if full { 9 } else { 0 };
+    }
+
+    /// Playtest 2026-12-29 (67, 72): each kind of ammunition and supply goes
+    /// as she walks over it, no key pressed, also with her full, as the 360
+    /// has it (0x8228F5E8); the soldier's own grenade (66) by Brendan's
+    /// decision.
+    #[test]
+    fn ammunition_and_supplies_are_taken_walking_over_them_full_or_not() {
+        for full in [false, true] {
+            for template in SUPPLIES {
+                let mut game = game_with_pickup_records();
+                fill(&mut game, full);
+                lay(&mut game, template, Vec3::ZERO);
+                walk_to_the_origin(&mut game);
+                assert_eq!(lying(&game), [], "{template}, full {full}");
+                let c = &game.combat;
+                let had = match template {
+                    60 => c.hp > 10.0,
+                    61 => game.earned == [(1000, 0)],
+                    62 => game.earned == [(0, 25)],
+                    63 => c.rifle_rounds.stored > 0,
+                    65 => c.launcher_rounds.unwrap().stored > 0,
+                    _ => c.grenades > 0,
+                };
+                assert!(had, "{template}, full {full}");
+            }
+        }
+    }
+
+    /// Rockets she has no launcher for stay lying (0x8228F5E8: a match among
+    /// her weapons), and the use key is not theirs.
+    #[test]
+    fn rockets_with_no_launcher_stay_and_take_no_key() {
+        let mut game = game_with_pickup_records();
+        game.combat.second = None;
+        lay(&mut game, 65, Vec3::ZERO);
+        walk_to_the_origin(&mut game);
+        assert_eq!(lying(&game), [65]);
+        assert_eq!(game.hud_info(None).prompt, None);
+        // A car behind her as she looks at them: the key gets her in.
+        let spec = crate::npc::tests::tank(Default::default());
+        let world = game.scene.world.as_mut().unwrap();
+        let id = world
+            .physics
+            .add_vehicle(&spec, Vec3::new(0.0, 0.1, -5.0), 0.0);
+        let car = crate::traffic::tests::parked(spec, id, 0x77);
+        game.scene.vehicles.push(car);
+        let press = Intent {
+            use_pressed: true,
+            ..Intent::default()
+        };
+        game.step(press, 1.0 / 60.0);
+        let driving = game.scene.player.as_ref().unwrap().driving;
+        assert!(driving.is_some() || game.boarding.is_some(), "no way in");
+    }
+
+    /// A gun stays with its prompt as she walks over it, one she carries
+    /// also with her full (0x82432F68 asks for no room), until the key.
+    #[test]
+    fn a_gun_keeps_its_prompt_and_the_key() {
+        for (template, worded) in [(HER_RIFLE, "Take Ammo"), (OTHER_GUN, "Equip")] {
+            for full in [false, true] {
+                let mut game = game_with_pickup_records();
+                fill(&mut game, full);
+                lay(&mut game, template, Vec3::ZERO);
+                walk_to_the_origin(&mut game);
+                assert_eq!(lying(&game), [template]);
+                let prompt = game.hud_info(None).prompt.unwrap_or_default();
+                assert!(prompt.starts_with(worded), "{prompt:?}, full {full}");
+                let press = Intent {
+                    use_pressed: true,
+                    ..Intent::default()
+                };
+                game.step(press, 1.0 / 60.0);
+                assert!(!lying(&game).contains(&template), "{worded}, full {full}");
+            }
+        }
+    }
+
+    /// A dead soldier's rifle comes down before the health he leaves: the
+    /// health is taken all the same, and the rifle then offered (0x82432F68).
+    #[test]
+    fn health_under_a_dead_soldiers_gun_is_taken() {
+        let mut game = game_with_pickup_records();
+        fill(&mut game, false);
+        lay(&mut game, OTHER_GUN, Vec3::ZERO);
+        lay(&mut game, 60, Vec3::ZERO);
+        walk_to_the_origin(&mut game);
+        assert_eq!(lying(&game), [OTHER_GUN]);
+        let prompt = game.hud_info(None).prompt.unwrap_or_default();
+        assert!(prompt.starts_with("Equip"), "{prompt:?}");
     }
 
     // The 360's pickup rule by `Type` (0x8228F5E8): a pickup with no

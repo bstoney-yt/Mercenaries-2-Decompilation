@@ -1090,6 +1090,7 @@ impl Flights {
 
     /// The first of what lies in her reach on foot, she at `at`
     /// ([`in_reach`]), in the order the pickups were placed.
+    #[cfg(test)]
     pub fn within(&self, at: Vec3) -> Option<&Pickup> {
         self.within_by(at, None, |_| 0)
     }
@@ -1100,8 +1101,8 @@ impl Flights {
     /// [`MOST_IN_REACH`] in its pickup store's order and offers the first
     /// weapon of them, not the nearest (0x82440CB8, 0x8228F450; the
     /// store's order is taken to be the order they were placed in:
-    /// inferred). `rank` is the port's: what she would take ahead of what
-    /// she would leave lying. A soldier's
+    /// inferred). In play `rank` puts what she walks over first, then a gun,
+    /// then (the port's own) what she would leave lying. A soldier's
     /// grenade, ammunition and gun fall together, and the grenade she has
     /// no room for hid the gun from her (playtest 5: the machine pistol
     /// could not be taken up at all).

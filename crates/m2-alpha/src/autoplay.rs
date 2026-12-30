@@ -4098,7 +4098,7 @@ impl Autoplay {
     }
 
     /// Taking what a supply crate left (`key`, [`Pickup::key`]): walking
-    /// onto it and, within its reach, pressing the use key; left lying if
+    /// onto it and, at a gun, pressing the use key; left lying if
     /// not taken after [`OPEN_FOR`] seconds.
     ///
     /// [`Pickup::key`]: crate::flights::Pickup::key
@@ -4156,9 +4156,16 @@ impl Autoplay {
             if press {
                 self.pressed = 0.0;
             }
+            let templates = game.scene.world.as_ref().map(|w| &w.index.template_db);
+            // Supplies and ammunition go as she walks over them: no key,
+            // which would only take a gun beside them.
+            if templates.is_some_and(|t| {
+                crate::mission::offer(t, &game.combat, &p.what) == crate::mission::Offer::Walk
+            }) {
+                return self.walk(game, p.at, p.what.reach * 0.3, dt);
+            }
             // A rifle lying there is taken for its rounds ("Take Ammo"),
             // not taken up in place of hers ([`wanted`]).
-            let templates = game.scene.world.as_ref().map(|w| &w.index.template_db);
             let equips = |q: &crate::flights::Pickup| {
                 q.what.weapon == Some(Weapon::Rifle)
                     && templates.is_none_or(|t| {
@@ -10630,6 +10637,36 @@ mod tests {
             at,
             yaw: 0.0,
         }
+    }
+
+    /// Ammunition and supplies go as she walks over them, so the bot presses
+    /// no key at them, which would take the gun beside them.
+    #[test]
+    fn the_bot_presses_no_key_at_what_is_walked_over() {
+        use m2_engine::pickup::{AMMUNITION, PickupInfo};
+        let (key, dt) = ((7, 60), 1.0 / 60.0);
+        let mut rounds = a_launcher(7, Vec3::ZERO);
+        (rounds.what.template, rounds.what.weapon) = (60, None);
+        let mut game = on_foot_among(vec![rounds]);
+        let mut index = m2_engine::WorldIndex::default();
+        let info = PickupInfo {
+            kind: AMMUNITION,
+            radius: 1.0,
+            ammo: None,
+            rounds: 0,
+            gives: Vec::new(),
+            walked: Vec::new(),
+            heals: 0,
+            icon: None,
+            effect: None,
+        };
+        index.template_db.leavings.pickups.insert(60, info);
+        game.scene.world = Some(m2_engine::World::by_hand(index).unwrap());
+        let mut auto = Autoplay {
+            pressed: f32::INFINITY,
+            ..Autoplay::default()
+        };
+        assert!(!auto.take(&mut game, key, dt).use_pressed);
     }
 
     /// A game with her on foot on made-up ground, with only her rifle, and

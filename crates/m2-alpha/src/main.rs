@@ -187,6 +187,7 @@ mod unload;
 mod vehicle_lines;
 mod vehicle_round_check;
 mod walk_check;
+mod walk_over_check;
 mod warmup;
 mod winch_check;
 mod winch_lift;
@@ -866,6 +867,8 @@ struct Options {
     /// then a helicopter set down on the sea, each held past its
     /// `Buoyancy` delay; PASS when each sinks and she is put out.
     sink_check: bool,
+    /// `--walk-over-check`: pickups walked over ([`walk_over_check`]).
+    walk_over_check: bool,
     /// `--roof-check`: a car is laid on its roof near her and left
     /// ([`roof_check`]).
     roof_check: bool,
@@ -1440,6 +1443,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--sink-check" => {
                 o.sink_check = true;
+                o.drive = true;
+            }
+            "--walk-over-check" => {
+                o.walk_over_check = true;
                 o.drive = true;
             }
             "--roof-check" => {
@@ -10642,6 +10649,10 @@ fn drive_for_screenshot(
     }
     if options.sink_check {
         sink_check(game, tick, options.sink_jennifer);
+        return Ok(());
+    }
+    if options.walk_over_check {
+        walk_over_check::run(game, tick);
         return Ok(());
     }
     if options.roof_check {
