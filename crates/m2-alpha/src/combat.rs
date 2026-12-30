@@ -2625,6 +2625,36 @@ pub struct Trigger {
 }
 
 impl Trigger {
+    /// What of it she may do in the action she is in, `may_fire` saying
+    /// whether that lets her weapons fire ([`Player::lets_fire`]): without
+    /// it nothing to fire, throw or set off. The trigger counts as up, so
+    /// running fire stops, and still held it is a new pull once she may.
+    ///
+    /// From the 360 code: the on-foot input (0x824333E0) reads the
+    /// action's third word in the human state table (+0x1E, at 0x824335A8)
+    /// each frame. Not `TRUE`, it skips the whole block of the gun's
+    /// trigger (0x824350F0, launchers too) and of the thrown weapon's
+    /// button (0x82435940: grenades, designators and the C4's detonator),
+    /// and stops a gun that is firing (0x824336D0).
+    /// The gun's block goes by the pad's held mask, so a trigger held
+    /// through a jump starts an automatic gun again on her feet; that a
+    /// semi-automatic one fires again too is inferred. The thrown
+    /// weapon's goes by the pressed mask: a press in the air is lost.
+    ///
+    /// Her aim, reload, weapon switch and bash are not in those blocks and
+    /// are left as they are.
+    fn in_action(self, may_fire: bool) -> Self {
+        if may_fire {
+            return self;
+        }
+        Self {
+            fire: false,
+            throw: false,
+            detonate: false,
+            ..self
+        }
+    }
+
     /// What of it she may do with her weapons away (swimming, or put away
     /// by the scripts): set off her C4, and the support menu and PDA,
     /// which are no weapon's; nothing to fire, aim, reload, throw, bash or
@@ -5541,6 +5571,11 @@ impl Combat {
         } else {
             trigger
         };
+        // Nor does it in a jump, a fall or a landing, nor the thrown
+        // weapon's button or the detonator: the one place this is asked
+        // ([`Trigger::in_action`]). An emplaced gun is not her on foot.
+        let may_fire = self.manned.is_some() || f.player.lets_fire();
+        let trigger = trigger.in_action(may_fire);
         self.her_vehicle_wrecked(f);
         self.her_death_exit(f, dt);
         for damage in std::mem::take(&mut self.pending_hurt) {
@@ -5825,8 +5860,9 @@ impl Combat {
                 _ => self.launcher.semi,
             };
             // A clip's `fireweapon` fires what she holds, as the trigger
-            // does (the weapon handler 0x82280930).
-            let fired_by_clip = heard("fireweapon");
+            // does (the weapon handler 0x82280930: the weapon she is
+            // firing, which entering a jump or a fall clears, 0x82282B48).
+            let fired_by_clip = may_fire && heard("fireweapon");
             if fired_by_clip {
                 eprintln!("event: fireweapon, her weapon fires");
             }
@@ -18984,6 +19020,193 @@ pub(crate) mod tests {
             explosives: &mut [],
         };
         combat.step(&mut field, trigger, 1.0 / 60.0);
+    }
+
+    /// A step of the game's: her own, then the fight's, in an empty world.
+    fn step_both(
+        combat: &mut Combat,
+        player: &mut Player,
+        intent: crate::player::Intent,
+        trigger: Trigger,
+    ) {
+        player.update(&crate::npc::tests::ground(), intent, 1.0 / 60.0);
+        step_alone(combat, player, trigger);
+    }
+
+    /// Her on her feet with a rifle or a launcher in her hands, both full.
+    fn armed(weapon: Weapon) -> (Combat, Player) {
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        // Her body: a jump is followed on its rig.
+        player.model = Some((crate::npc::tests::empty_model(), crate::npc::tests::rig()));
+        let launcher = Rifle::launcher(match weapon {
+            Weapon::Rifle => Weapon::Rpg,
+            w => w,
+        });
+        let mut combat = Combat {
+            weapon,
+            second: Some(launcher.slot()),
+            launcher_rounds: Some(Rounds { clip: 6, stored: 0 }),
+            launcher,
+            rifle_rounds: Rounds {
+                clip: 30,
+                stored: 0,
+            },
+            ..Combat::default()
+        };
+        for _ in 0..10 {
+            step_both(
+                &mut combat,
+                &mut player,
+                Default::default(),
+                Trigger::default(),
+            );
+        }
+        assert!(player.landed && player.lets_fire());
+        (combat, player)
+    }
+
+    fn shots(combat: &Combat) -> u32 {
+        combat.fired.rifle + combat.fired.rockets + combat.fired.lobbed
+    }
+
+    const HELD: Trigger = Trigger {
+        fire: true,
+        reload: false,
+        aim: false,
+        throw: false,
+        throw_held: false,
+        melee: false,
+        select: None,
+        next_explosive: false,
+        detonate: false,
+        seat: false,
+        support: false,
+        support_down: false,
+        pda: false,
+    };
+
+    /// Fire held through a jump and through a fall: running fire stops, no
+    /// shot leaves until she is on her feet, and it goes on there, at the
+    /// gun's own rate (no shots saved up in the air).
+    #[test]
+    fn a_held_trigger_fires_nothing_in_a_jump_or_a_fall_and_again_after() {
+        for weapon in [Weapon::Rifle, Weapon::Rpg, Weapon::GrenadeLauncher] {
+            for falls in [false, true] {
+                let (mut combat, mut player) = armed(weapon);
+                step_both(&mut combat, &mut player, Default::default(), HELD);
+                assert_eq!(shots(&combat), 1, "{weapon:?}");
+                // The gun is ready again: only the jump holds it.
+                combat.reload = 0.0;
+                let jump = crate::player::Intent {
+                    jump: !falls,
+                    ..Default::default()
+                };
+                if falls {
+                    player.character.position.y += 6.0;
+                    player.character.grounded = false;
+                    // Until she counts as falling, the gun still fires.
+                    while player.lets_fire() {
+                        player.update(&crate::npc::tests::ground(), jump, 1.0 / 60.0);
+                    }
+                }
+                step_both(&mut combat, &mut player, jump, HELD);
+                assert!(!player.lets_fire());
+                let mut off = 1;
+                while !player.lets_fire() {
+                    assert_eq!(shots(&combat), 1, "{weapon:?} {falls} step {off}");
+                    assert!(!player.firing);
+                    step_both(&mut combat, &mut player, Default::default(), HELD);
+                    off += 1;
+                    assert!(off < 300, "never down");
+                }
+                assert!(off > 10, "{off} steps off her feet");
+                assert_eq!(shots(&combat), 2, "{weapon:?} {falls}: one, as she may");
+            }
+        }
+    }
+
+    /// A pull in the air that is let go again there fires nothing later.
+    #[test]
+    fn a_trigger_let_go_in_the_air_fires_nothing_on_landing() {
+        let (mut combat, mut player) = armed(Weapon::Rifle);
+        let jump = crate::player::Intent {
+            jump: true,
+            ..Default::default()
+        };
+        step_both(&mut combat, &mut player, jump, HELD);
+        for _ in 0..120 {
+            step_both(
+                &mut combat,
+                &mut player,
+                Default::default(),
+                Trigger::default(),
+            );
+        }
+        assert!(player.lets_fire());
+        assert_eq!(shots(&combat), 0);
+    }
+
+    /// The thrown weapon's button and the detonator are held off with the
+    /// gun; the press is lost, and works again on her feet.
+    #[test]
+    fn no_grenade_and_no_detonator_in_a_jump() {
+        let (mut combat, mut player) = armed(Weapon::Rifle);
+        combat.grenades = 2;
+        let press = Trigger {
+            throw: true,
+            ..Trigger::default()
+        };
+        let jump = crate::player::Intent {
+            jump: true,
+            ..Default::default()
+        };
+        step_both(&mut combat, &mut player, jump, press);
+        assert!(!player.lets_fire());
+        assert_eq!(combat.fired.grenades, 0);
+        for _ in 0..120 {
+            step_both(
+                &mut combat,
+                &mut player,
+                Default::default(),
+                Trigger::default(),
+            );
+        }
+        assert_eq!(combat.fired.grenades, 0, "the press in the air is lost");
+        step_both(&mut combat, &mut player, Default::default(), press);
+        assert_eq!(combat.fired.grenades, 1);
+        // The detonator goes with it; aim, reload and bash stay hers.
+        let all = Trigger {
+            detonate: true,
+            throw: true,
+            aim: true,
+            reload: true,
+            melee: true,
+            ..HELD
+        };
+        let left = all.in_action(false);
+        assert!(!left.fire && !left.throw && !left.detonate);
+        assert!(left.aim && left.reload && left.melee);
+        let whole = all.in_action(true);
+        assert!(whole.fire && whole.throw && whole.detonate);
+    }
+
+    /// A clip's `fireweapon` fires what she holds on her feet, and nothing
+    /// in a jump (what she was firing is put away as it begins).
+    #[test]
+    fn a_clips_fire_event_in_a_jump_fires_nothing() {
+        for jump in [false, true] {
+            let (mut combat, mut player) = armed(Weapon::Rifle);
+            let intent = crate::player::Intent {
+                jump,
+                ..Default::default()
+            };
+            player.update(&crate::npc::tests::ground(), intent, 1.0 / 60.0);
+            assert_eq!(player.lets_fire(), !jump);
+            let (_, rig) = player.model.as_mut().unwrap();
+            rig.posted.push("fireweapon".to_owned());
+            step_alone(&mut combat, &mut player, Trigger::default());
+            assert_eq!(shots(&combat), u32::from(!jump));
+        }
     }
 
     /// A smoke whose throw is cut short, in the grab or in the throw, is

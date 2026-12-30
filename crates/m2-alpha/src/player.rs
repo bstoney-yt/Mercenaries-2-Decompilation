@@ -1604,6 +1604,36 @@ impl Player {
         self.leap != Leap::No
     }
 
+    /// Whether the action she is in lets her weapons fire: not a jump, a
+    /// fall or a landing. The one place it is decided; [`crate::combat`]
+    /// asks it once a step.
+    ///
+    /// From samples (the 360's own human state table): the third word is
+    /// `FALSE` in `JumpTakeoffMoving`, `JumpTakeoffStationary`, `Jump`,
+    /// `JumpLandMoving`, `JumpLandStationary`, `FallImpactLight` and
+    /// `FallImpactHeavy` (`Upright`), and in `Jump` and `Fall` (`InAir`),
+    /// as in the staggers, which play here as a landing does. It is `TRUE`
+    /// in `ExitSwim`, which plays so too. What reads it is
+    /// [`crate::combat::Trigger`]'s.
+    ///
+    /// Off a ledge the 360 is in `Fall` once her fall is faster than a
+    /// speed of the program's (0x820F9624, not read; 0x8217C4A8). Here it
+    /// is once she has been off the ground for the ledge's grace
+    /// ([`on_foot::LEDGE_GRACE`]; invented for this), so a step or a bump
+    /// does not break her fire. In a seat or in the water it is always
+    /// `true`: other handlers fire there, and what she may do in the water
+    /// is [`weapons_away`](Self::weapons_away)'s.
+    pub fn lets_fire(&self) -> bool {
+        if self.driving.is_some() || self.seated || self.swimming() {
+            return true;
+        }
+        match self.leap {
+            Leap::No => self.character.grounded || self.unsupported < on_foot::LEDGE_GRACE,
+            Leap::Land(_, clip) => Some(clip) == self.clips.swim_out,
+            Leap::Windup(..) | Leap::Air(_) => false,
+        }
+    }
+
     /// Whether she is free to bash: not throwing, bashing or in a jump.
     pub fn can_bash(&self) -> bool {
         self.throwing.is_none() && self.bashing.is_none() && self.leap == Leap::No
@@ -5233,6 +5263,42 @@ mod tests {
         }
         assert_eq!(p.jump_step(false, false, 1.0, 0.02), (None, true));
         assert!(p.human.is("Upright", "Jump"));
+    }
+
+    /// The rows whose third word is `FALSE` hold her fire: the take-off,
+    /// the air, the landing and the fall. Climbing out of the water, a
+    /// seat and the water do not.
+    #[test]
+    fn a_jump_a_fall_and_a_landing_hold_her_fire() {
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.character.grounded = true;
+        assert!(p.lets_fire());
+        for leap in [
+            Leap::Windup(0.0, 7, 0.1),
+            Leap::Air(0.0),
+            Leap::Land(0.0, 3),
+        ] {
+            p.leap = leap;
+            assert!(!p.lets_fire(), "{leap:?}");
+        }
+        // Out of the water (`ExitSwim`).
+        p.clips.swim_out = Some(3);
+        assert!(p.lets_fire());
+        // Off a bump she fires on; off a ledge she falls.
+        p.leap = Leap::No;
+        p.character.grounded = false;
+        p.unsupported = on_foot::LEDGE_GRACE * 0.5;
+        assert!(p.lets_fire());
+        p.unsupported = on_foot::LEDGE_GRACE;
+        assert!(!p.lets_fire());
+        p.swim = Some(Swim {
+            since: 0.0,
+            stand: 1.8,
+        });
+        assert!(p.lets_fire());
+        p.swim = None;
+        p.driving = Some(0);
+        assert!(p.lets_fire());
     }
 
     #[test]
