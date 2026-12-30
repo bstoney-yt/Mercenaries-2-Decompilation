@@ -340,6 +340,9 @@ struct Options {
     /// `--crawl-exit-check`: she crawls out of her car on its side and on
     /// its roof to a clear spot and gets up ([`crawl_exit_check`]).
     crawl_exit_check: bool,
+    /// `--pda-pause-check`: the world stands while she has the PDA open
+    /// ([`pda_pause_check`]).
+    pda_pause_check: bool,
     /// `--no-blast-check`: a chain cannon's round (no blast) fired at a
     /// soldier ([`no_blast_check`]).
     no_blast_check: bool,
@@ -1207,6 +1210,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.crawl_exit_check = true;
                 o.drive = true;
             }
+            "--pda-pause-check" => o.pda_pause_check = true,
             "--pipelines-check" => o.pipelines_check = true,
             "--pipeline-warm-check" => o.pipeline_warm_check = true,
             "--pipeline-cache-dir" => o.pipeline_cache_dir = Some(value()?.into()),
@@ -4467,6 +4471,8 @@ fn screenshot_scene(
         )?;
     } else if options.stagger_check && game.on_foot && game.scene.player.is_some() {
         stagger_check(&mut game);
+    } else if options.pda_pause_check && game.on_foot && game.scene.player.is_some() {
+        pda_pause_check(&mut game, tick);
     } else if options.jump_check && game.on_foot && game.scene.player.is_some() {
         let mut i = 0u32;
         jump_check::run(&mut game, tick, |game, intent| {
@@ -14875,6 +14881,65 @@ fn crawl_exit_check(game: &mut Game, install: &Install, tick: f32) {
     } else {
         eprintln!("crawl-exit-check: FAIL {fails} of 3 cases");
     }
+}
+
+/// `--pda-pause-check`: she is put 20 m over the ground, and in the air the
+/// PDA is opened for a second with its key, then shut with it. `PASS` when
+/// she hangs where she was and nobody in play moved while it was open, and
+/// she falls on once it is shut; else `FAIL`.
+fn pda_pause_check(game: &mut Game, tick: f32) {
+    use m2_math::glam::Vec3;
+    let second = (1.0 / tick) as u32;
+    let her = |game: &Game| {
+        let p = game.scene.player.as_ref();
+        p.map_or(Vec3::ZERO, |p| p.character.position)
+    };
+    let mut key = Intent::default();
+    key.trigger.pda = true;
+    for _ in 0..2 * second {
+        game.step(Intent::default(), tick);
+    }
+    let on_foot = (game.scene.player.as_mut())
+        .filter(|p| p.landed && p.driving.is_none())
+        .map(|p| p.character.position.y += 20.0);
+    if on_foot.is_none() {
+        eprintln!("pda-pause-check: FAIL she is not on foot on the ground");
+        return;
+    }
+    for _ in 0..second / 5 {
+        game.step(Intent::default(), tick);
+    }
+    game.step(key, tick);
+    let opened = game.support.pda;
+    let people = |game: &Game| -> Vec<Vec3> {
+        let npcs = &game.scene.people.npcs;
+        npcs.iter().map(|n| n.character.position).collect()
+    };
+    let (at, them) = (her(game), people(game));
+    for _ in 0..second {
+        game.step(Intent::default(), tick);
+    }
+    let fell = at.y - her(game).y;
+    let after = people(game);
+    let moved = if after.len() == them.len() {
+        let pairs = them.iter().zip(&after);
+        pairs.filter(|(a, b)| a.distance(**b) > 0.01).count()
+    } else {
+        after.len().abs_diff(them.len())
+    };
+    game.step(key, tick);
+    let shut = !game.support.pda;
+    let at = her(game);
+    for _ in 0..second / 2 {
+        game.step(Intent::default(), tick);
+    }
+    let fell_after = at.y - her(game).y;
+    let ok = opened && shut && fell.abs() < 0.01 && moved == 0 && fell_after > 0.5;
+    eprintln!(
+        "pda-pause-check: {} opened {opened}, she fell {fell:.2} m in the second it was open, {moved} of {} people moved; shut {shut}, she fell {fell_after:.2} m in the half second after",
+        if ok { "PASS" } else { "FAIL" },
+        them.len()
+    );
 }
 
 /// `--no-blast-check` (it turns on `--drive`): the `Mounted Chain
