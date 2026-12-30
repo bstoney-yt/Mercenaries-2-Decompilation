@@ -394,8 +394,11 @@ pub struct Templates {
     /// Templates' chatter tables, by lower-case name
     /// ([`crate::chatter_lines::chatter_sets`]).
     pub chatter_of: HashMap<String, u32>,
-    /// The chatter tables they name, by asset hash.
+    /// The chatter tables they and [`voices`](Self::voices) name, by asset
+    /// hash.
     pub chatter_tables: HashMap<u32, m2_assets::chatter::ChatterTable>,
+    /// Which of them a person speaks from by their looks.
+    pub voices: crate::chatter_lines::VoicesByLook,
     /// How much those with `Health` take, by id.
     pub durability: HashMap<u32, crate::durability::Durability>,
     /// The fire templates (`Ignitor`), by id ([`crate::fire`]).
@@ -1654,9 +1657,22 @@ impl Templates {
                 .filter(|k| k.kind == 5)
         });
         let chatter_of = crate::chatter_lines::chatter_sets(&db);
+        let voices = source
+            .asset(
+                crate::chatter_lines::VOICES_TABLE,
+                m2_assets::animation_table::ANIMATION_TABLE_TYPE,
+            )
+            .ok()
+            .and_then(|d| m2_assets::animation_table::AnimationTable::parse(&d).ok())
+            .and_then(|t| crate::chatter_lines::VoicesByLook::from_table(&t))
+            .unwrap_or_default();
+        if voices.is_empty() {
+            eprintln!("voice: no table of voices by looks; only a template's own is heard");
+        }
         let chatter_tables: HashMap<u32, m2_assets::chatter::ChatterTable> = chatter_of
             .values()
             .copied()
+            .chain(voices.tables())
             .collect::<HashSet<u32>>()
             .into_iter()
             .filter_map(|h| {
@@ -1784,6 +1800,7 @@ impl Templates {
             audibilities: crate::ai::audibilities(&db),
             faction_values: crate::infractions::faction_values(&db),
             chatter_tables,
+            voices,
             chatter_of,
             durability: crate::durability::read(&db),
             explosions: crate::durability::explosions(&db),

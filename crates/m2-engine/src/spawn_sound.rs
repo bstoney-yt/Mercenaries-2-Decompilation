@@ -75,9 +75,38 @@ pub const TAKEN_EVENT: u32 = 0xa639_af36;
 /// all 64 such starts and stops last as long as their cue says
 /// (`plaincuelen` example); the rest are mixed cues (the Semi's).
 pub const ENGINE_START_EVENT: u32 = 0x72b6_619e;
-/// The `Sounds` table event of the player's vehicle pulling: its throttle
-/// going from none to some (name unknown; 0x823685B8).
+/// The `Sounds` table event of a melee bash landing on something (name
+/// unknown).
+///
+/// From the 360 code: a bash's blow (0x8222B2E8, once for each thing in
+/// the bash's box, 0x8222B1A0) posts it, naming the striker, with the
+/// sound set of the weapon in their hands (no set, nothing posted) and,
+/// as its parameter, the struck thing's `SoundKey` (0x83654A5C; 0 for
+/// none). From samples: 107 rows, all for any set, one for any parameter
+/// and the rest for a `SoundKey` each (`hum_soldier`, `hum_civ` and the
+/// heroes' all name cue `a382d4f0`).
+pub const BASH_EVENT: u32 = 0x3e57_e880;
+
+/// The `Sounds` table event of a vehicle pulling: its throttle going from
+/// none to some (name unknown); and [`THROTTLE_OFF_EVENT`], of it let go.
+///
+/// From the 360 code: the gearbox the vehicle's controller runs hands its
+/// throttle (minus the brake while that is on, 0x823696E8) to 0x823685B8,
+/// which stops the one's sound and starts the other's as it comes over 0
+/// or down to 0 or below ([`crate::sound_gears::DriveSounds`]). Only for
+/// the player's own vehicle. From samples: 42 of the 58 vehicle sets have
+/// a row for the first and 33 for the second (7 and 11 of them name
+/// `ba71c11c`, no sound).
 pub const THROTTLE_ON_EVENT: u32 = 0xa99c_0571;
+pub const THROTTLE_OFF_EVENT: u32 = 0x3c4e_6551;
+
+/// The `Sounds` table event of a wheeled vehicle's tyres as it pulls away
+/// from a stand (name unknown), and the one as that ends with the throttle
+/// still on. From the 360 code: 0x82366DF8, both with the surface's class
+/// ([`crate::audio::PARAM_SURFACE`]); the player's vehicle only.
+pub const LAUNCH_LOOP_EVENT: u32 = 0x376d_e087;
+pub const LAUNCH_END_EVENT: u32 = 0xd0a4_12b0;
+
 /// The `Sounds` table event of a vehicle's horn (name unknown).
 ///
 /// From the 360 code: the player's vehicle update (0x8242E7A0) starts it

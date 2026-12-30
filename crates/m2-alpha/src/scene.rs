@@ -3490,6 +3490,7 @@ impl Scene {
         self.props.crushers = world.index.template_db.crushers.clone();
         self.props.whole_models = std::env::var_os("M2_WHOLE_PROP_MODELS").is_some();
         self.people.mixer_profiles = world.index.template_db.mixer_profiles.clone();
+        self.people.voices = world.index.template_db.voices.clone();
         self.people.carried = npc::carried(&world.index.template_db);
         self.world = Some(world);
 

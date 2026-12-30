@@ -1518,7 +1518,7 @@ pub const PARAM_BRAKE: u32 = 0xa922_b8ee;
 pub const PARAM_SURFACE: u32 = 0xb2ba_fff9;
 /// How far off the ground a wheeled vehicle counts as, 0 (a wheel down)
 /// to 1, which silences its tyres' tracks; and how far into pulling away
-/// from a stand it is.
+/// from a stand it is ([`crate::sound_gears::DriveSounds`]).
 ///
 /// From the 360 code: the wheeled controller's parameters (0x82369BE0, in
 /// its table at 0x820D9E90) send both, from its +0x64 and +0x9C.

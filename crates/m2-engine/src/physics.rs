@@ -124,6 +124,9 @@ pub const GRAVITY_360: f32 = 10.0;
 /// it a vehicle is settling, not driving
 /// ([`Physics::vehicle_rolling`]). Invented.
 pub const ROLL_REST: f32 = 0.05;
+/// How far past a wheel's contact its ground is looked for, metres
+/// ([`Physics::vehicle_ground`]). Invented.
+const WHEEL_GROUND_SLACK: f32 = 0.1;
 
 /// Puts a collider into `world` (on `parent`'s body), its contacts' friction
 /// mixed as Havok mixes it ([`HavokFriction`]).
@@ -10233,8 +10236,16 @@ impl Physics {
     }
 
     /// What the ground under a vehicle is made of: the surface word of
-    /// what a ray straight down from it meets, 0 for nothing within `max`
-    /// metres or nothing that says.
+    /// what its first wheel down touches, 0 with none down; for one
+    /// without wheels, of what a ray straight down from it meets within
+    /// `max` metres. 0 for nothing that says.
+    ///
+    /// From the 360 code: the surface its sounds go by is a wheel's
+    /// (0x8218ABE0 picks the best of them, one in contact over one not,
+    /// the first of equals). From samples: nearly every wheeled model's
+    /// origin is at its wheels' feet (the VZ jeep's 8 mm over them, the
+    /// `M35` truck's 14 mm under), so a ray from there, as this was,
+    /// starts at the road or under it and misses it.
     pub fn vehicle_ground(&self, id: VehicleId, max: f32) -> u32 {
         let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
             return 0;
@@ -10242,7 +10253,23 @@ impl Physics {
         let Some(body) = self.world.bodies.get(v.controller.chassis) else {
             return 0;
         };
-        let ray = r::Ray::new(body.translation(), vector(Vec3::NEG_Y));
+        let wheels = v.controller.wheels();
+        let (from, way, max) = if wheels.is_empty() {
+            (body.translation(), Vec3::NEG_Y, max)
+        } else {
+            let Some(w) = wheels.iter().find(|w| w.raycast_info().is_in_contact) else {
+                return 0;
+            };
+            // Its own ray again, to learn the triangle.
+            let from = w.raycast_info().hard_point_ws;
+            let reach = vec3(w.raycast_info().contact_point_ws) - vec3(from);
+            (
+                from,
+                reach.try_normalize().unwrap_or(Vec3::NEG_Y),
+                reach.length() + WHEEL_GROUND_SLACK,
+            )
+        };
+        let ray = r::Ray::new(from, vector(way));
         let filter = solid().exclude_rigid_body(v.controller.chassis);
         self.world
             .query_pipeline_with_filter(filter)
@@ -15066,6 +15093,41 @@ mod tests {
         p.remove_static(StaticKey::Cell(5));
         p.step(DT);
         assert!(down(&p, 1.0).is_none());
+    }
+
+    /// What a car stands on is what its wheels stand on, though its own
+    /// origin rests at the ground or a little into it; nothing in the air.
+    #[test]
+    fn a_car_stands_on_what_its_wheels_touch() {
+        let mut p = Physics::new();
+        let v = [
+            Vec3::new(-50.0, 0.0, -50.0),
+            Vec3::new(50.0, 0.0, -50.0),
+            Vec3::new(50.0, 0.0, 50.0),
+            Vec3::new(-50.0, 0.0, 50.0),
+        ];
+        let road = m2_assets::name_hash("TERRAIN_ASPHALT");
+        let shape = CollisionShape::mesh_of(&v, &[[0, 1, 2], [0, 2, 3]], &[road; 2]).unwrap();
+        p.add_static(StaticKey::Cell(1), &shape, Vec3::ZERO, Quat::IDENTITY);
+        // Its body's origin at its wheels' feet, as the lorries' and jeeps'
+        // stand: on its springs, at or under the road.
+        let mut low = car();
+        for w in &mut low.wheels {
+            w.centre.y += 0.25;
+        }
+        for (spec, under) in [(car(), false), (low, true)] {
+            let id = p.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+            for _ in 0..120 {
+                p.step(DT);
+            }
+            let y = p.vehicle_transform(id).unwrap().w_axis.y;
+            assert_eq!(y < 0.0, under, "its origin at {y:.3}");
+            assert_eq!(p.vehicle_ground(id, 5.0), road, "its origin at {y:.3}");
+            p.remove_vehicle(id);
+        }
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 3.0, 0.0), 0.0);
+        p.step(DT);
+        assert_eq!(p.vehicle_ground(id, 5.0), 0, "in the air");
     }
 
     /// A character standing still on ground that stays is kept where it

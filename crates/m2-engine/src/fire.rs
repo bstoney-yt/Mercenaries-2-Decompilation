@@ -24,9 +24,9 @@
 //! take its `DurationVar` (`global_particle_firelarge` 25 s +-10), any
 //! other (the `_infinite` ones) never ([`crate::particles::EffectRun`]).
 //!
-//! Not ported: the fire chatter (event 0xBB427635, once per fire, the
-//! first time it hurts something within 100 m in view) and the record
-//! 0x8322E820 a burn sends (its reader is unknown). Parts' own checks
+//! The fire chatter (event 0xBB427635, once per fire, the first time it
+//! hurts something within 100 m in view) is the caller's. Not ported: the
+//! record 0x8322E820 a burn sends (its reader is unknown). Parts' own checks
 //! (each part whose sphere reaches the fire, scaled by its own key) are
 //! the caller's.
 //!
@@ -169,6 +169,9 @@ pub struct FireArea {
     pub from: Option<(u64, u32)>,
     /// The strike of another than her lit it (kept for the port's blame).
     pub others: bool,
+    /// It has hurt something: a fire is remarked on once, as it first does
+    /// ([`crate::chatter_lines::FIRE`]).
+    pub hurt: bool,
 }
 
 /// The fires burning.
@@ -218,6 +221,7 @@ impl FireAreas {
             owner,
             from: None,
             others: false,
+            hurt: false,
         });
         let last = self.areas.len() - 1;
         &mut self.areas[last]
@@ -347,6 +351,7 @@ mod tests {
             owner: None,
             from: None,
             others: false,
+            hurt: false,
         };
         let bodies = [
             (1, Body::Human, Vec3::new(1.0, 0.0, 0.0)),
