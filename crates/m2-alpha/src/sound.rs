@@ -1276,6 +1276,52 @@ pub struct EngineInput {
     pub gain: f32,
 }
 
+impl EngineInput {
+    /// Standing, its engine running, on a surface of no class.
+    pub fn standing(bank: u32, set: u32, top: f32) -> Self {
+        Self {
+            bank,
+            set,
+            speed: 0.0,
+            top,
+            throttle: 0.0,
+            horn: false,
+            heavy: false,
+            revs: None,
+            slide: 0.0,
+            surface: 0.0,
+            braking: false,
+            load_time: None,
+            gain: 1.0,
+        }
+    }
+
+    /// What vehicle `id` of `p`, whose set has sound gearbox `gears`, does
+    /// now.
+    pub fn moved(
+        &mut self,
+        p: &m2_engine::Physics,
+        id: m2_engine::VehicleId,
+        gears: Option<&m2_engine::sound_gears::SoundGearbox>,
+    ) {
+        // Over the sound gearbox's top revs (`UpExitRPM`, 0x823696E8),
+        // else its `GearMaxRPM` default of 8000. The rpm itself is the
+        // physics gearbox's, not the 360's sound-side simulation
+        // (0x82368080, not implemented).
+        let top_rpm = gears
+            .map(|g| g.max_rpm)
+            .filter(|&r| r > 0.0)
+            .unwrap_or(8000.0);
+        self.speed = p.vehicle_rolling(id);
+        self.revs = p.vehicle_gear(id).map(|(_, rpm)| (rpm / top_rpm).min(1.0));
+        self.braking = p.vehicle_braking(id);
+        if let Some(at) = p.vehicle_transform(id) {
+            self.slide = p.vehicle_velocity(id).dot(at.x_axis.truncate());
+            self.surface = m2_engine::surface::tyre_class(p.vehicle_ground(id, 5.0));
+        }
+    }
+}
+
 /// The resident bank's horns: a car's, then a lorry's.
 type SpareHorns = [Option<SoundBuffer>; 2];
 
@@ -1742,6 +1788,42 @@ impl GameAudio {
         let mut buffer = std::mem::take(&mut self.silent_buffer);
         self.out.with(|m| m.mix(&mut buffer));
         self.silent_buffer = buffer;
+    }
+
+    /// Each sound playing, by its hash, its gain and its rate.
+    pub fn playing(&self) -> Vec<(u32, f32, f32)> {
+        self.out.with(|m| m.playing())
+    }
+
+    /// The cue set `set` has for `event`.
+    pub fn cue_of(&self, set: u32, event: u32) -> Option<u32> {
+        (set != 0)
+            .then(|| self.gun_cues.cue_of(set, event))
+            .flatten()
+    }
+
+    /// Whether the engine of bank `bank` and set `set` runs with every cue
+    /// asked for it read, or has nothing to run on.
+    pub fn engine_read(&self, bank: u32, set: u32) -> bool {
+        use m2_engine::spawn_sound as s;
+        if self.engine.is_none()
+            && self.silent.contains(&bank)
+            && self.cue_of(set, s::ENGINE_LOOP_EVENT).is_none()
+        {
+            return true;
+        }
+        let asked = [
+            s::ENGINE_LOOP_EVENT,
+            s::TYRE_LOOP_EVENT,
+            s::THROTTLE_ON_EVENT,
+        ];
+        self.engine.as_ref().is_some_and(|e| e.set == set)
+            && asked.iter().all(|&event| {
+                self.cue_of(set, event).is_none_or(|key| {
+                    self.engine_cues.contains_key(&key)
+                        || !self.key_asked.contains(&(key ^ ENGINE_CUE_ASKED))
+                })
+            })
     }
 
     fn start_with(out: AudioOut, install: Option<&Install>) -> Self {

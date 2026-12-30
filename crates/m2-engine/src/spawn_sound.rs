@@ -75,6 +75,9 @@ pub const TAKEN_EVENT: u32 = 0xa639_af36;
 /// all 64 such starts and stops last as long as their cue says
 /// (`plaincuelen` example); the rest are mixed cues (the Semi's).
 pub const ENGINE_START_EVENT: u32 = 0x72b6_619e;
+/// The `Sounds` table event of the player's vehicle pulling: its throttle
+/// going from none to some (name unknown; 0x823685B8).
+pub const THROTTLE_ON_EVENT: u32 = 0xa99c_0571;
 /// The `Sounds` table event of a vehicle's horn (name unknown).
 ///
 /// From the 360 code: the player's vehicle update (0x8242E7A0) starts it

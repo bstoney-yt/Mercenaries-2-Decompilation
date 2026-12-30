@@ -877,6 +877,14 @@ impl Mixer {
         self.volumes[category.index()]
     }
 
+    /// Each sound playing, by its hash, and the gain and rate it is set to.
+    pub fn playing(&self) -> Vec<(u32, f32, f32)> {
+        let voices = self.voices.iter().filter(|v| v.let_go.is_none());
+        voices
+            .map(|v| (v.play.buffer.hash, v.play.gain, v.play.pitch))
+            .collect()
+    }
+
     /// The sounds its voices play, for the memory log ([`crate::memory`]).
     pub fn buffers(&self) -> impl Iterator<Item = &SoundBuffer> {
         self.voices.iter().map(|v| &v.play.buffer)
@@ -1508,6 +1516,17 @@ pub const PARAM_REVS: u32 = 0x8834_a6b4;
 pub const PARAM_SLIDE: u32 = 0x79a9_e4cc;
 pub const PARAM_BRAKE: u32 = 0xa922_b8ee;
 pub const PARAM_SURFACE: u32 = 0xb2ba_fff9;
+/// How far off the ground a wheeled vehicle counts as, 0 (a wheel down)
+/// to 1, which silences its tyres' tracks; and how far into pulling away
+/// from a stand it is.
+///
+/// From the 360 code: the wheeled controller's parameters (0x82369BE0, in
+/// its table at 0x820D9E90) send both, from its +0x64 and +0x9C.
+pub const PARAM_AIR: u32 = 0x04e8_f707;
+pub const PARAM_LAUNCH: u32 = 0x62ab_37e2;
+/// The gear, counted from 0, over how many there are (the wheeled
+/// controller's +0x28): 0 on every vehicle's set, which has one gear.
+pub const PARAM_GEAR: u32 = 0xb003_734c;
 /// How much of a person is under water, 0 (dry) to 1, which crossfades
 /// their footsteps' dry and wet tracks.
 ///
@@ -1517,8 +1536,8 @@ pub const PARAM_SURFACE: u32 = 0xb2ba_fff9;
 /// other clip sound sends 0.
 pub const PARAM_WATER: u32 = 0x4dfa_b0f8;
 
-/// A looping mixed cue played track by track, each moved by its curves
-/// (an engine: idle, low and high loops crossfaded as the data says).
+/// A cue played track by track, each moved by its curves (an engine:
+/// idle, low and high loops crossfaded as the data says).
 #[derive(Clone, Debug)]
 pub struct EngineCue {
     pub tracks: Vec<EngineTrack>,
@@ -1528,11 +1547,74 @@ pub struct EngineCue {
 #[derive(Clone, Debug)]
 pub struct EngineTrack {
     pub sound: SoundBuffer,
+    /// Its record's variants, each with its weight ([`Self::take`]).
+    pub takes: Vec<(SoundBuffer, f32)>,
+    /// Seconds from the cue's start.
+    pub start: f32,
+    /// Whether it plays until it is stopped, as its record says.
+    pub loops: bool,
+    /// The level and pitch a start is drawn at, about `volume`
+    /// ([`Self::started`]).
+    pub draw: m2_assets::voice::StartDraw,
     /// Its record's level.
     pub volume: f32,
     /// How far it carries, as its record says.
     pub falloff: Option<Falloff>,
     pub curves: Vec<m2_assets::voice::Curve>,
+}
+
+impl EngineTrack {
+    /// A record's track, from the cue's start and with no curves; `None`
+    /// where its first variant's sound is not there.
+    fn of(
+        record: &m2_assets::voice::Record,
+        banks: &mut impl FnMut(&[u32]) -> SoundLibrary,
+    ) -> Option<Self> {
+        let library = banks(&banks_of([record]));
+        let sound = |bank: u32, index: u32| {
+            let (_, list) = library.bank_hash(bank)?;
+            list.get(index as usize).cloned()
+        };
+        let &(bank, index, _) = record.variants.first()?;
+        Some(Self {
+            sound: sound(bank, index)?,
+            takes: record
+                .variants
+                .iter()
+                .filter_map(|&(b, i, w)| Some((sound(b, i)?, w.max(0.0))))
+                .collect(),
+            start: 0.0,
+            loops: record.loops,
+            draw: record.start,
+            volume: if record.volume > 0.0 {
+                record.volume
+            } else {
+                1.0
+            },
+            falloff: Falloff::of(record),
+            curves: Vec::new(),
+        })
+    }
+
+    /// The variant a start plays, `draw` (0 to 1) choosing by weight.
+    pub fn take(&self, draw: f32) -> &SoundBuffer {
+        let mut left = draw.clamp(0.0, 1.0) * self.takes.iter().map(|t| t.1).sum::<f32>();
+        for (s, w) in &self.takes {
+            if left < *w {
+                return s;
+            }
+            left -= w;
+        }
+        &self.sound
+    }
+
+    /// What a start scales its gain and its rate by, for draws of 0 to 1:
+    /// its record's level and pitch, each drawn between two ends as a
+    /// sound starts ([`m2_assets::voice::StartDraw`], 0x82838320; the
+    /// tyres' squeals, 2 semitones down to 1 up).
+    pub fn started(&self, level: f32, pitch: f32) -> (f32, f32) {
+        (self.draw.level_scale(level), self.draw.rate(pitch))
+    }
 }
 
 impl EngineCue {
@@ -1543,31 +1625,66 @@ impl EngineCue {
         tables: &[CueTable],
         cue: u32,
     ) -> Option<Self> {
+        Self::looping(tables, cue, |b| SoundLibrary::load_banks(source, b))
+    }
+
+    /// [`read`](Self::read) with the banks `banks` loads.
+    pub fn looping(
+        tables: &[CueTable],
+        cue: u32,
+        banks: impl FnMut(&[u32]) -> SoundLibrary,
+    ) -> Option<Self> {
         let mix = tables.iter().find_map(|t| t.mix(cue))?;
         if mix.seconds >= 0.0 {
             return None;
         }
-        let mut tracks = Vec::new();
-        for (t, curves) in mix.tracks.iter().zip(&mix.curves) {
-            let table = tables.iter().find(|c| c.hash == t.table)?;
-            let record = table.records.get(t.record as usize)?;
-            let &(bank, index, _) = record.variants.first()?;
-            let library = SoundLibrary::load_banks(source, &[bank]);
-            let (_, list) = library.bank_hash(bank)?;
-            let sound = list.get(index as usize)?.clone();
-            let volume = if record.volume > 0.0 {
-                record.volume
-            } else {
-                1.0
-            };
-            tracks.push(EngineTrack {
-                sound,
-                volume: volume * t.level,
-                falloff: Falloff::of(record),
-                curves: curves.clone(),
-            });
+        let read = Self::of(tables, cue, banks)?;
+        (read.tracks.len() == mix.tracks.len()).then_some(read)
+    }
+
+    /// Cue `cue` of the `tables`, plain or mixed, looping or not, whose
+    /// parameters move it as it plays (an engine pulling); its tracks
+    /// that find sounds. `None` for none.
+    pub fn read_any<R: Read + Seek>(
+        source: &mut AssetSource<R>,
+        tables: &[CueTable],
+        cue: u32,
+    ) -> Option<Self> {
+        Self::of(tables, cue, |b| SoundLibrary::load_banks(source, b))
+    }
+
+    /// [`read_any`](Self::read_any) with the banks `banks` loads.
+    pub fn of(
+        tables: &[CueTable],
+        cue: u32,
+        mut banks: impl FnMut(&[u32]) -> SoundLibrary,
+    ) -> Option<Self> {
+        if let Some(mix) = tables.iter().find_map(|t| t.mix(cue)) {
+            let tracks: Vec<EngineTrack> = mix
+                .tracks
+                .iter()
+                .zip(&mix.curves)
+                .filter_map(|(t, curves)| {
+                    let record = tables
+                        .iter()
+                        .find(|c| c.hash == t.table)?
+                        .records
+                        .get(t.record as usize)?;
+                    let mut track = EngineTrack::of(record, &mut banks)?;
+                    track.start = t.start;
+                    track.volume *= t.level;
+                    track.curves = curves.clone();
+                    Some(track)
+                })
+                .collect();
+            return (!tracks.is_empty()).then_some(Self { tracks });
         }
-        (!tracks.is_empty()).then_some(Self { tracks })
+        let (table, record) = tables.iter().find_map(|t| Some((t, t.cue_record(cue)?)))?;
+        let mut track = EngineTrack::of(record, &mut banks)?;
+        track.loops |= table.plain_cue(cue).is_some_and(|c| c.seconds < 0.0);
+        Some(Self {
+            tracks: vec![track],
+        })
     }
 
     /// How far it carries: its farthest track's record's distance.
@@ -3285,10 +3402,19 @@ mod tests {
             rate: 44100,
             samples: vec![0; 8].into(),
         };
+        let track = EngineTrack {
+            sound,
+            takes: Vec::new(),
+            start: 0.0,
+            loops: true,
+            draw: m2_assets::voice::StartDraw::FLAT,
+            volume: 1.0,
+            falloff: None,
+            curves: Vec::new(),
+        };
         EngineCue {
             tracks: vec![
                 EngineTrack {
-                    sound: sound.clone(),
                     volume: 1.0,
                     falloff: None,
                     curves: vec![Curve {
@@ -3296,9 +3422,9 @@ mod tests {
                         param: PARAM_SPEED,
                         points: vec![(0.0, 0.6), (0.2, 0.0), (1.0, 0.0)],
                     }],
+                    ..track.clone()
                 },
                 EngineTrack {
-                    sound,
                     volume: 0.5,
                     falloff: None,
                     curves: vec![
@@ -3313,6 +3439,7 @@ mod tests {
                             points: vec![(0.0, -12.0), (1.0, 0.0)],
                         },
                     ],
+                    ..track
                 },
             ],
         }

@@ -5032,42 +5032,23 @@ impl Game {
             .as_ref()
             .and_then(|w| w.index.template_db.sound_gearbox_for_model(v.spec.model));
         let id = v.id;
-        let (mut revs, mut slide, mut surface, mut braking) = (None, 0.0, 0.0, false);
-        if let (Some(p), Some(id)) = (physics, id) {
-            // Over the sound gearbox's top revs (`UpExitRPM`, 0x823696E8),
-            // else its `GearMaxRPM` default of 8000. The rpm itself is the
-            // physics gearbox's, not the 360's sound-side simulation
-            // (0x82368080, not implemented).
-            let top_rpm = gears
-                .map(|g| g.max_rpm)
-                .filter(|&r| r > 0.0)
-                .unwrap_or(8000.0);
-            revs = p.vehicle_gear(id).map(|(_, rpm)| (rpm / top_rpm).min(1.0));
-            braking = p.vehicle_braking(id);
-            if let Some(at) = p.vehicle_transform(id) {
-                slide = p.vehicle_velocity(id).dot(at.x_axis.truncate());
-                surface = m2_engine::surface::tyre_class(p.vehicle_ground(id, 5.0));
-            }
-        }
-        Some(crate::sound::EngineInput {
-            bank,
-            set,
-            speed,
-            top: self.engine_top(v),
+        let mut input = crate::sound::EngineInput {
             throttle: self.throttle,
             horn: self.honking,
             heavy: heavy_horn(&v.spec.kind, &v.spec.label, v.spec.tracked),
-            revs,
-            slide,
-            surface,
-            braking,
             load_time: gears.map(|g| g.load_transition_time),
             gain: self
                 .scene
                 .world
                 .as_ref()
                 .map_or(1.0, |w| self.engine_gain(v, &w.index.template_db)),
-        })
+            ..crate::sound::EngineInput::standing(bank, set, self.engine_top(v))
+        };
+        if let (Some(p), Some(id)) = (physics, id) {
+            input.moved(p, id, gears);
+        }
+        input.speed = speed;
+        Some(input)
     }
 
     /// Vehicle `v`'s engine gain over its cue's: [`Game::semi_gain`] for
