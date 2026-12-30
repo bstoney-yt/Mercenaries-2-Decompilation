@@ -96,6 +96,7 @@ mod gamehud;
 mod gps;
 mod gps_check;
 mod grapple;
+mod gunner_wander_check;
 mod gunships;
 mod halt;
 mod hands;
@@ -142,6 +143,7 @@ mod prompt_row;
 mod props;
 mod puppet;
 mod pursuers;
+mod raised_vehicle_check;
 mod raw;
 mod reinforce;
 mod requests;
@@ -389,6 +391,9 @@ struct Options {
     /// `--vehicle-round-check`: how fast her vehicles' shells and rockets
     /// fly, and an AI gunner's ([`vehicle_round_check`]).
     vehicle_round_check: bool,
+    /// `--gunner-wander-check`: how far apart a crewed gun truck's rounds
+    /// at her go ([`gunner_wander_check`]).
+    gunner_wander_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -813,6 +818,9 @@ struct Options {
     /// `--cargo-check`: Xenia's El Grande drive with its crates aboard
     /// ([`cargo_check`]): each crate's shift, phase by phase.
     cargo_check: bool,
+    /// `--raised-vehicle-check`: AllCon003's tank authored over the ground
+    /// comes into play ([`raised_vehicle_check`]).
+    raised_vehicle_check: bool,
     /// `--cargo-settle-check`: the contract's loaded truck left parked
     /// ([`cargo_settle_check`]).
     cargo_settle_check: bool,
@@ -1219,6 +1227,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--soldier-round-check" => o.soldier_round_check = true,
             "--crew-gun-check" => o.crew_gun_check = true,
             "--vehicle-round-check" => o.vehicle_round_check = true,
+            "--gunner-wander-check" => o.gunner_wander_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
@@ -1376,6 +1385,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--cargo-check" => {
                 o.cargo_check = true;
+                o.mission = true;
+            }
+            "--raised-vehicle-check" => {
+                o.raised_vehicle_check = true;
                 o.mission = true;
             }
             "--cargo-settle-check" => {
@@ -2534,6 +2547,13 @@ fn run(
             anyhow::bail!("--vehicle-round-check needs the game (--install)");
         };
         let pass = vehicle_round_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.gunner_wander_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--gunner-wander-check needs the game (--install)");
+        };
+        let pass = gunner_wander_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.fanfare_check {
@@ -6873,6 +6893,7 @@ fn mission_for_screenshot(
     let mut props_ready = 0.0;
     let mut cargo_wait =
         (options.cargo_check || options.cargo_settle_check).then(CargoWait::default);
+    let mut raised = (options.raised_vehicle_check).then(raised_vehicle_check::Check::default);
     let mut parked_sleep = options.parked_car_sleeps_check.then(ParkedSleep::default);
     let mut shop_check = options.shop_check.clone().map(shopcheck::ShopCheck::new);
     let mut cheat_check = options.cheat_check.then(cheats::Check::default);
@@ -7683,6 +7704,16 @@ fn mission_for_screenshot(
             } else {
                 cargo_check(game, tick);
             }
+            break;
+        }
+        // With --raised-vehicle-check, she is put by the contract's tank.
+        if let Some(c) = &mut raised
+            && c.tick(
+                game,
+                link.place_named(raised_vehicle_check::TANK_NAME),
+                tick,
+            )
+        {
             break;
         }
         // With --parked-car-sleeps-check, the layers' parked cars and tanks

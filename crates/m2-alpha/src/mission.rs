@@ -49,12 +49,12 @@ use m2_game::hud::ObjectiveMessage;
 use m2_game::layers::LayerOp;
 use m2_game::mission::{GameData, Mission, PLAYER};
 use m2_game::vehicle_state::VehicleCommand;
-use m2_math::glam::{Quat, Vec3};
+use m2_math::glam::{Quat, Vec3, Vec3Swizzles};
 
 use crate::combat::{self, Weapon};
 use crate::config::Config;
 use crate::flights::{Copter, Leaves, Load, Seated, exit_point};
-use crate::game::{Game, Put, get_out, place};
+use crate::game::{Game, Put, RAISED_AFTER, RAISED_NEAR, get_out, place};
 use crate::gamehud::{HudCall, Plain, RadarRegion};
 use crate::hero::Hero;
 use crate::ridehijack::{self, RideHijack};
@@ -1740,6 +1740,10 @@ pub(crate) struct Fleet {
     /// player: an outpost counts her among its rushers), and where it is:
     /// her goal is done once she stands within [`GOAL_REACH`] of it.
     player_goal: Option<(u32, Vec3)>,
+    /// Vehicles waiting for a floor under them with her near and nothing
+    /// still loading, by the scripts' time since when
+    /// ([`crate::game::RAISED_AFTER`]).
+    floorless: HashMap<u32, f64>,
 }
 
 impl std::fmt::Debug for MissionLink {
@@ -7699,6 +7703,17 @@ fn radar_views(
         .collect()
 }
 
+/// Whether `guid`, waiting for a floor under it, is to be put without one:
+/// it has had her `near` with nothing still loading for [`RAISED_AFTER`]
+/// ([`Put::Raised`]). `since` keeps from when; `now` is the scripts' time.
+fn no_floor_comes(since: &mut HashMap<u32, f64>, guid: u32, near: bool, now: f64) -> bool {
+    if !near {
+        since.remove(&guid);
+        return false;
+    }
+    now - *since.entry(guid).or_insert(now) >= RAISED_AFTER
+}
+
 impl Fleet {
     /// The vehicles' seats the scripts sat someone in ([`Game::script_seats`]).
     fn script_seats(&self) -> HashSet<(u32, u32)> {
@@ -7745,6 +7760,9 @@ impl Fleet {
     /// near the player, places them where the scripts say, tells the
     /// scripts where they went, which one she is in, and which are wrecked.
     fn sync(&mut self, game: &mut Game, mission: &mut Mission, quarry: &[u32]) {
+        let (focus, now) = (game.focus(), mission.now());
+        let waits = |v: &crate::scene::ParkedVehicle| v.id.is_none() && v.guid.is_some();
+        let loaded = game.scene.vehicles.iter().any(waits) && !game.place_loading();
         let Some(world) = &mut game.scene.world else {
             return;
         };
@@ -7784,6 +7802,16 @@ impl Fleet {
                             let flown = v.spec.is_helicopter() && game.gunships.owns(g);
                             let put = match turn {
                                 Some(q) if flown => Put::Flown(q),
+                                Some(q)
+                                    if no_floor_comes(
+                                        &mut self.floorless,
+                                        g,
+                                        loaded && at.xz().distance(focus.xz()) <= RAISED_NEAR,
+                                        now,
+                                    ) =>
+                                {
+                                    Put::Raised(q)
+                                }
                                 Some(q) => Put::Authored(q),
                                 None => Put::Given,
                             };
@@ -7793,6 +7821,7 @@ impl Fleet {
                             {
                                 return false;
                             }
+                            self.floorless.remove(&g);
                             // For `--parked-settle-check`.
                             if !v.spec.is_boat() && !flown {
                                 let given = turn.is_none();
@@ -14344,6 +14373,115 @@ mod tests {
             obey(&mut game, &m, &mut fleet, &Command::Remove(77));
             assert!(game.combat.thrown.is_empty());
         }
+    }
+
+    /// AllCon003's third anti-air tank, on made-up data: its layer has it
+    /// tilted 5 m over the ground, nothing else under it. Once she is by it
+    /// it comes into play, and falls onto the ground.
+    #[test]
+    fn a_tank_its_layer_has_over_the_ground_comes_into_play() {
+        const TANK: u32 = 0x70;
+        const DT: f32 = 1.0 / 60.0;
+        let start = Vec3::new(10.0, 5.0, 20.0);
+        let turn = Quat::from_rotation_x(0.39);
+        let mut data = GameData::default();
+        let tank = m2_game::mission::Entity {
+            guid: TANK,
+            name: "The_Tank".into(),
+            at: start.to_array(),
+            yaw: 0.0,
+            rotation: turn.to_array(),
+            region: None,
+            labels: Vec::new(),
+            script: None,
+            script_data: None,
+            faction: None,
+            path: Vec::new(),
+            template: Some("A Tank".into()),
+            crew: Vec::new(),
+            alarm: false,
+            association: None,
+            skirmish: None,
+            localized: None,
+        };
+        data.layers.insert("a_layer".into(), vec![tank]);
+        let mut m = Mission::new(data, "Mattias", [0.0; 3]).unwrap();
+        m.run(r#"Pg.LoadLayer("a_layer", function() end, {})"#, "a layer")
+            .unwrap();
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = crate::Scene::new(&mut backend).unwrap();
+        let mut world = m2_engine::World::by_hand(Default::default()).unwrap();
+        world.physics.add_static(
+            m2_engine::physics::StaticKey::Cell(1),
+            &m2_engine::physics::CollisionShape::cuboid(Vec3::new(900.0, 5.0, 900.0)),
+            Vec3::new(0.0, -5.0, 0.0),
+            Quat::IDENTITY,
+        );
+        world.physics.step(DT);
+        scene.world = Some(world);
+        scene.catalogue = Some(Default::default());
+        // Her, at first too far off to know that no floor is coming.
+        scene.player = Some(crate::player::Player::new(0.0, -200.0, 0.0, None));
+        scene.vehicles.push(crate::scene::ParkedVehicle {
+            spec: crate::npc::tests::tank(Default::default()),
+            model: crate::npc::tests::empty_model(),
+            id: None,
+            wrecked: false,
+            guid: Some(TANK),
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            mount_fired: Vec::new(),
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            gone: false,
+        });
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        game.on_foot = true;
+        let mut fleet = Fleet::default();
+        let steps = |s: f32, game: &mut Game, m: &mut Mission, fleet: &mut Fleet| {
+            for _ in 0..(s / DT) as usize {
+                m.tick(f64::from(DT));
+                fleet.sync(game, m, &[]);
+                game.scene.world.as_mut().unwrap().physics.step(DT);
+            }
+        };
+        steps(3.0, &mut game, &mut m, &mut fleet);
+        assert!(game.scene.vehicles[0].id.is_none(), "placed with her far");
+        let her = &mut game.scene.player.as_mut().unwrap().character;
+        her.position = Vec3::new(10.0, 0.0, -20.0);
+        steps(0.5, &mut game, &mut m, &mut fleet);
+        assert!(game.scene.vehicles[0].id.is_none(), "it did not wait");
+        steps(6.0, &mut game, &mut m, &mut fleet);
+        let id = game.scene.vehicles[0].id.expect("it never comes into play");
+        let physics = &game.scene.world.as_ref().unwrap().physics;
+        let at = physics.vehicle_transform(id).unwrap();
+        assert!((-0.5..2.0).contains(&at.w_axis.y), "it is not down: {at}");
+        assert!(at.y_axis.y > 0.9, "it is not upright: {at}");
+    }
+
+    #[test]
+    fn only_her_near_with_nothing_loading_says_no_floor_comes() {
+        let mut since = HashMap::new();
+        let mut comes = |near, now| super::no_floor_comes(&mut since, 7, near, now);
+        assert!(!comes(true, 100.0));
+        assert!(!comes(true, 100.9));
+        // Something loads, or she goes: from the start again.
+        assert!(!comes(false, 101.5));
+        assert!(!comes(true, 102.0));
+        assert!(!comes(true, 102.9));
+        assert!(comes(true, 103.0));
     }
 
     /// JetCon001's attack, on made-up data: a layer with a helicopter, its

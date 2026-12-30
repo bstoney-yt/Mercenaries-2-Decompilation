@@ -18,24 +18,45 @@ every later item's "done" depends on a build that CI can check.
 
 ## Current direction (2026-12-18)
 
-The owner's instructions of 2026-12-17 set the priorities. Where they
+The owner's instructions of 2026-12-17 set the priorities, and the owner's
+later decision on 1.0 (recorded here 2026-12-29) sets the goal. Where they
 differ from the release targets in this document, they win:
 
-- **Target: a human-playable single-player 1.0.** Multiplayer (co-op and
+- **The goal, 1.0:** you finish the story in one save, no reported bugs stay
+  open, and the bot finishes each of its 41 contracts on 2 of 3 nights.
+- **Platforms: 1.0 is for Windows and Linux, tested equally.** This replaces
+  the Windows-only decision of 2026-10-26 (R4, which has the state of each).
+- **1.0 is a human-playable single-player game.** Multiplayer (co-op and
   online) comes after 1.0, so the co-op beta target, E11 and R24 wait until
   then.
 - **Real game bugs come before autoplayer polish.** The nightly autoplay is
   for finding game bugs. The game is not changed to suit the bot, and a
   nightly failure is a bot's result, not a playtest.
-- **1.0 may ship with a known-issues list and a follow-up roadmap.** The
-  known-bugs issue #698 is the seed of that list.
+- **A known-issues list does not excuse an open bug.** The instruction of
+  2026-12-17 let 1.0 ship with such a list, seeded by the known-bugs issue
+  #698, and a follow-up roadmap. The goal above is stricter: no reported
+  bug stays open.
 - **Every change** passes `cargo fmt --check`, Clippy with warnings denied
   and the relevant tests. A change that could break a gameplay contract
   also gets an in-game check with its pass condition written before the
   run.
 
+Where the goal stands, from what the repository records:
+
+- **Story in one save:** no such run is on record
+  (`site/roadmap.toml`, 2026-12-28).
+- **Reported bugs:** of 62 reported in the December playtests, 9 had no
+  merged fix on 2026-12-28, and merged fixes still have to be seen working
+  in play (`site/roadmap.toml`).
+- **The bot:** it finished 15 of its 41 contracts on the night of
+  2026-12-28 (`site/nights.json`). The other 11 of the 52 story contracts
+  are timed races and wagers, which people play
+  ([nightly-autoplay.md](nightly-autoplay.md), "Not tested by the bot").
+  E5's 52 contracts at 2 of 3 runs is the older beta criterion.
+
 The tiers below are the plan of 2026-10-26, kept as history. Their
-statuses have not been rechecked, except where the state below says so.
+statuses have not been rechecked, except where the state above or an item
+says so.
 
 ### Snapshot of 2026-12-18 (historical)
 
@@ -109,10 +130,27 @@ blocker for the co-op beta only.
   and #153, #157, #158, #159, #160, #162 landed with no CI result. Once R1
   and R2 are in, a green `main` run covers them; any further failure is a
   must-fix. Status: still open.
-- **R4. Windows-only beta** (SP; E3; T0). Decided 2026-10-26: the beta
-  supports Windows (x64 and the i686 build CI tests). Linux stays a
-  best-effort developer build until Linux CI and clean-package testing are
-  reliable. Remaining work: say so in the README and the release notes.
+- **R4. Windows and Linux, tested equally** (SP; E3; T0, T14). The owner's
+  decision for 1.0. It replaces the one of 2026-10-26, a Windows-only beta
+  with Linux as a best-effort developer build. State on `main` at
+  `c02867c6`:
+  - **CI** lints and tests both: Windows x64 and Linux (`ubuntu-24.04`,
+    with software Vulkan) run Clippy and the workspace's tests; i686 Windows
+    is also built, linted and has `m2-game`'s tests run
+    (`.github/workflows/ci.yml`).
+  - **Downloads are for Windows only. There is no published Linux download
+    yet.** The release workflow builds and publishes `m2-alpha.exe` and
+    `m2-launcher.exe` for `x86_64-pc-windows-msvc` and nothing for Linux
+    (`.github/workflows/release.yml`). The beta workflow packs a Windows zip
+    and publishes nothing (`.github/workflows/beta.yml`). On Linux the game
+    is built from source ([launcher.md](launcher.md#linux)).
+  - **Play:** the native Linux build was playtested on 2026-12-24, on one
+    laptop, and the nightly bot has run on a Linux machine since 2026-12-23
+    (`site/milestones.toml`).
+
+  Remaining work: a published Linux build, the package check on both (R26),
+  and what the launcher still lacks on Linux
+  ([launcher.md](launcher.md#linux)).
 
 ### Contracts in isolation (E5)
 
@@ -197,7 +235,8 @@ blocker for the co-op beta only.
 ### Release (E13)
 
 - **R26. Release package check** (SP; E13; T14). Build the release archive
-  the way the beta workflow does and run T14 on a clean Windows account.
+  the way the beta workflow does and run T14 on a clean Windows account and
+  on a clean Linux one. No workflow builds a Linux archive yet (R4).
   (Numbered with Tier 2's items so earlier references stay stable.)
 
 ## Tier 2: should fix during beta preparation
@@ -253,7 +292,7 @@ beta and becomes a blocker for the co-op beta.
 - R31. Vehicle gunners firing, bike records, crash damage to parts, handling
   from the template database instead of invented tuning.
 - R32. Advanced video options, 4:3, slider mappings.
-- R33. Android (#135 is on `main`; no CI) and the Linux build if R4 drops it.
+- R33. Android (#135 is on `main`; no CI). Linux is part of 1.0 (R4).
 - R34. Mod support (`m2-modapi` is empty).
 - R35. Cut content (Osprey) and achievements.
 - R36. The game's own save format (beta keeps the TOML save).

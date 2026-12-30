@@ -636,27 +636,26 @@ struct FrameUniforms {
     cloud_tone: [f32; 4],
     /// The game's haze layers, `(force, 1 / limit)` each (all 0: off).
     haze_layers: [f32; 4],
-    /// x: the cloud deck's reach for the air in front of it (0: none).
+    /// x: the cloud deck's reach for the air in front of it (0: none), y
+    /// and z: the clouds' phase g and scale, w: how far their tone goes to
+    /// the sun's colour.
     deck: [f32; 4],
-    /// x: surfaces take the sun's brightness without its hue, w: scale on
-    /// the air in front of the clouds.
+    /// y: scale on searchlight beams' alpha, z: ground summed in linear
+    /// light, w: scale on the air in front of the clouds.
     surface: [f32; 4],
     /// x: the least cloud cover anywhere in the sky (`M2_CLOUD_FILL`),
     /// y: a sky stage to paint alone (`M2_SKY_DEBUG`), z: the sea mirrors
-    /// the cloud deck too (`M2_SEA_SKY=deck`), w: the sea's glint keeps
-    /// the sun's hue (`M2_GLINT_HUE=off`: 0).
+    /// the cloud deck too (`M2_SEA_SKY=deck`).
     sky_fit: [f32; 4],
     /// Trial scales on the sea's sun glint: x on its strength
     /// (`M2_GLINT_GAIN`), y its power in place of the material's
     /// (`M2_GLINT_POWER`, 0: the dusk power), z the least share of each
     /// wave kept however far (`M2_WAVE_KEEP`), w the night ramp's alpha.
     glint_fit: [f32; 4],
-    /// x: the cloud deck takes the sun's colour twice, as the game's
-    /// (`M2_DECK=old`: 0), y: its Tone scales display values
-    /// (`M2_DECK=full`: 1), z: half the width of the cloud quad the sky's
-    /// haze is taken at the corners of ([`SKY_QUAD`]; `M2_SKY_QUAD=<m>`,
-    /// `=off`: 0, along each ray as before), w: the clouds take that haze
-    /// too (`M2_SKY_QUAD_CLOUDS=off`: 0).
+    /// z: half the width of the cloud quad the sky's haze is taken at the
+    /// corners of ([`SKY_QUAD`]; `M2_SKY_QUAD=<m>`, `=off`: 0, along each
+    /// ray as before), w: the clouds take that haze too
+    /// (`M2_SKY_QUAD_CLOUDS=off`: 0).
     deck_fit: [f32; 4],
     /// Water mirroring the scene drawn before it: x 1 to mirror it
     /// (`M2_SEA_MIRROR=off`: 0), y scale on what it mirrors
@@ -3035,12 +3034,14 @@ impl WgpuBackend {
             ],
             cloud_tone: l.clouds.tone.extend(l.clouds.opacity).to_array(),
             haze_layers: l.haze.layers.unwrap_or([0.0; 4]),
-            deck: {
-                let tint = l.haze.sun_tint.unwrap_or(Vec3::splat(-1.0));
-                [l.clouds.reach.unwrap_or(0.0), tint.x, tint.y, tint.z]
-            },
+            deck: [
+                l.clouds.reach.unwrap_or(0.0),
+                l.clouds.phase[0],
+                l.clouds.phase[1],
+                l.clouds.light_blend,
+            ],
             surface: [
-                if l.haze.grey_sun { 1.0 } else { 0.0 },
+                0.0,
                 l.beam_gain,
                 if std::env::var("M2_GROUND_SPACE").is_ok_and(|v| v == "linear") {
                     1.0
@@ -3076,15 +3077,7 @@ impl WgpuBackend {
                 } else {
                     0.0
                 },
-                // The sea's glint takes the sun's hue even where surfaces
-                // take its brightness alone (round DS: the dusk glare's
-                // B/R 1.10 to .98, PC .79; night unchanged), so warmer, as
-                // the PC clip's gold glare; `M2_GLINT_HUE=off` greys it.
-                if std::env::var("M2_GLINT_HUE").is_ok_and(|v| v == "off") {
-                    0.0
-                } else {
-                    1.0
-                },
+                0.0,
             ],
             glint_fit: [
                 env_f32("M2_GLINT_GAIN").unwrap_or(1.0),
@@ -3093,10 +3086,9 @@ impl WgpuBackend {
                 l.monochrome.map_or(0.0, |m| m.w),
             ],
             deck_fit: {
-                let mode = std::env::var("M2_DECK").unwrap_or_default();
                 [
-                    if mode == "old" { 0.0 } else { 1.0 },
-                    if mode == "full" { 1.0 } else { 0.0 },
+                    0.0,
+                    0.0,
                     match std::env::var("M2_SKY_QUAD").ok().as_deref() {
                         Some("off") => 0.0,
                         Some(v) => v.parse::<f32>().map_or(SKY_QUAD, |m| m.max(0.0)),
