@@ -571,6 +571,13 @@ end
 /// callback directly), so its hide, passed on as a `GuiManager` call, left
 /// the HUD's count at 1 and the HUD asleep once the contract's fanfare
 /// closed (VzaCon001's end, as she comes out at the PMC's hut).
+///
+/// `Pda:SetSuppressed` does nothing inside such a call for the same reason:
+/// `CommenceFanfare` suppresses the PDA and `_DeleteFanfareWidget` lets it
+/// go (`vz_da6af53d`, lines 648 to 650 and 1007 to 1008; recovered data).
+/// The HUD's copy does both to the HUD's PDA. Here only the first ran, and
+/// after one fanfare [`pda_refused`] held for good: the PDA never paused
+/// the game again. `MrxState` and `MrxBriefing` make theirs outside.
 const HUD_CALLS: &str = r#"
 __m2_hud_calls = {}
 __m2_hud_call_count = 0
@@ -697,6 +704,13 @@ for group, names in pairs(methods) do
                 return r
             end
         end
+    end
+end
+if type(Pda) == "table" and type(Pda.SetSuppressed) == "function" then
+    local suppress = Pda.SetSuppressed
+    Pda.SetSuppressed = function(...)
+        if __m2_in_hud_call then return end
+        return suppress(...)
     end
 end
 "#;

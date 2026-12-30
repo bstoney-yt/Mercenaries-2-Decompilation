@@ -7708,9 +7708,17 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         };
         values([Value::String(lua.create_string(format!("0x{g:08X}"))?)])
     })?;
-    add(&sys, "RequestGameState", |w, _, a| {
+    add(&sys, "RequestGameState", |w, lua, a| {
         if let Some(Value::String(s)) = a.first() {
             let state = s.to_string_lossy();
+            // Only the PDA's closing ends it (`SetPlayerPDAWidget`): the
+            // pause menu over it asks for `ingame` as it shuts, and ours
+            // has the PDA up still (approximated: the 360 has one state).
+            if state.eq_ignore_ascii_case("PDA")
+                && let Some(screen) = crate::gui_runtime::screen(lua)
+            {
+                screen.borrow_mut().pda_state = true;
+            }
             w.enter_state(&state);
             w.commands.push(Command::GameState(state));
         }

@@ -429,6 +429,11 @@ pub struct Screen {
     /// `SetPlayerPDAWidget`: the Flash widget that is the player's PDA
     /// while it is open, with the player it was given for.
     pub pda_widget: Option<(u32, u32)>,
+    /// The scripts asked for the game state `PDA`, which stops play, and
+    /// have not left it: by `SetPlayerPDAWidget` with a widget, or by
+    /// `Sys.RequestGameState("PDA")`, as `MrxGuiPda`'s `Open` does after
+    /// naming no widget when her place on the map is scripted (in an HQ).
+    pub pda_state: bool,
     /// `RegisterForPdaUpdate`: the widgets that asked for the PDA's
     /// updates.
     pub pda_updates: BTreeSet<u32>,
@@ -2635,8 +2640,10 @@ natives! {
         let id = a.id(1);
         if id == 0 {
             s.pda_widget = None;
+            s.pda_state = false;
         } else if s.widgets.get(&id).is_some_and(|w| w.kind == Kind::Flash) {
             s.pda_widget = Some((player, id));
+            s.pda_state = true;
         }
         Ok(MultiValue::new())
     },

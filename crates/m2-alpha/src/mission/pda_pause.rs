@@ -242,3 +242,51 @@ fn the_world_runs_until_the_huds_pda_is_open() {
     play.run(1.0);
     assert_eq!(play.reporter(), reported);
 }
+
+/// A fanfare suppresses the PDA as it starts and lets it go as its widget
+/// is taken down (`CommenceFanfare`, `_DeleteFanfareWidget`). The mission's
+/// copy is never taken down, so the HUD's alone counts: once the fanfare
+/// is over the PDA stops the world again. The scripts' own suppression
+/// (`MrxState`'s) still keeps the PDA from stopping it.
+#[test]
+fn the_pda_stops_the_world_after_a_fanfare() {
+    let mut play = Play::new();
+    let lua = |play: &Play, code: &str| {
+        let State::Running(m) = &play.link.state else {
+            unreachable!()
+        };
+        m.lua().load(code).exec().unwrap();
+    };
+    lua(
+        &play,
+        r#"
+        widget = { CustomData = { nSuppressedCount = 0 } }
+        MrxGui = { GetWidgetByNameAndOwner = function(name)
+            return name == "PDA" and widget or nil
+        end }
+        Pda = { SetSuppressed = function(self, t)
+            local d = widget.CustomData
+            d.nSuppressedCount = d.nSuppressedCount + (t.bSuppress and 1 or -1)
+        end }
+        Hud = { Fanfare = { Commence = function()
+            started = true
+            Pda:SetSuppressed({ bSuppress = true })
+        end } }
+        "#,
+    );
+    lua(&play, super::HUD_CALLS);
+    lua(
+        &play,
+        "Hud.Fanfare:Commence({ fCallback = function() end }) if not started then error(1) end",
+    );
+    play.press(KeyCode::F1);
+    assert!(play.game.support.pda);
+    let reported = play.reporter();
+    play.run(1.0);
+    assert_eq!(play.reporter(), reported, "the world stands");
+    lua(&play, "Pda:SetSuppressed({ bSuppress = true })");
+    play.run(0.1);
+    let reported = play.reporter();
+    play.run(1.0);
+    assert!(play.reporter() > reported + 0.9, "suppressed");
+}

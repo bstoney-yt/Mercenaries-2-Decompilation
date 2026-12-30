@@ -12,7 +12,8 @@ closed, until a later pan ended.
 | | Original | Level | Ours |
 |---|---|---|---|
 | What stops the time | `SetPlayerPDAWidget` (0x82321D40) asks for the state `PDA`, whose enter (0x82213070) sets 0x83133EEB and whose exit (0x822130A8) clears it. The frame clock (0x82217EB0, 0x82258F98) then gives the game no time; the real clock (0x82B7C730) runs | Recovered code | `Game::pda_pauses`, from the step after the one that opens it |
-| When it is asked for | `MrxGuiPda`'s `Open` makes that call, and gives up before it while `MrxState` is locked, the PDA is suppressed, a system dialog box is up or something else holds the controls. `SetSuppressed`, which `MrxState` calls as it fades out and in, also closes an open PDA. With her place on the map given by the scripts (`SetFakePlayerLocation`, as `MrxHq` does) the call names no widget, which asks for no pause | Recovered data; what no widget does, recovered code (0x82321D40) | The key opens our PDA. The world stands once the HUD's own `MrxGuiPda` has made the call, and not while the mission's scripts lock (only until it is open) or suppress it (`pda_refused`) |
+| When it is asked for | `MrxGuiPda`'s `Open` makes that call, and gives up before it while `MrxState` is locked, the PDA is suppressed, a system dialog box is up or something else holds the controls. `SetSuppressed`, which `MrxState` calls as it fades out and in, also closes an open PDA. With her place on the map given by the scripts (`SetFakePlayerLocation`, as `MrxHq` does inside) `Open` names no widget and then asks for the state `PDA` itself (`Sys.RequestGameState`), so the game stops there too. No widget alone asks for `InGame`, and only from the state `PDA`: that is how `Close` ends it, in an HQ as outside | Recovered data; what no widget does, recovered code (0x82321D40) | The key opens our PDA. The world stands once the HUD's own `MrxGuiPda` has asked for the state, either way (`Screen::pda_state`), and not while the mission's scripts lock (only until it is open) or suppress it (`pda_refused`) |
+| A fanfare | `CommenceFanfare` suppresses the PDA, and `_DeleteFanfareWidget` ends that as the fanfare's widget is taken down | Recovered data | The HUD's scripts do both to the HUD's PDA. The mission's scripts, in a Lua state of their own, run only the first, so inside a call that goes to the HUD their `Pda:SetSuppressed` does nothing |
 | Online | The clock runs on under the PDA while 0x82DE698D is set. `Net.IsActive` (0x823283B8) answers with that flag | Recovered code. Who sets the flag was not found | A co-op session, hosted or joined, is not paused while it is on. A join that failed or whose host has gone, and a host that could not start, are over, and the PDA pauses again. That ours is such a session, also while a host waits alone, is **Inferred** |
 | The scripts | `Event.TimerRelative` goes by the game's time unless asked for the real one; `GuiGameTimer` is given the game's time, `GuiUpdate` the real one ([script events](../script-events.md), [HUD](../hud.md)) | Recovered code | The same, in the contracts' scripts and in the HUD's. Posted events and the PDA's own screen run on |
 | The sounds | The enter also arms the sound pause (0x82C4CB0A). With no game time passing, the sound update (0x8235CD20) pauses every sound playing and the music (0x8282E5E8), and until it runs again starts only the scripts' cues and voice lines (kinds 2, 4 and 5, 0x8235ED50) | Recovered code | World sounds, people's chatter, voice lines and music playing wait, new world sounds and chatter wait, and a line said in the PDA is heard |
@@ -35,6 +36,10 @@ Ours alone:
 - **Approximated:** while the scripts refuse the PDA, ours is still up over the
   running game, where the 360 shows none, or shuts it. If they stop refusing
   with ours still up, the world stands then; the 360 needs the key again.
+- **Approximated:** only the PDA's closing ends its state. The 360 has one
+  state at a time, so another one asked for with the PDA up would end it. Ours
+  has the pause menu over an open PDA, which asks for `ingame` as it shuts;
+  the world then still stands for the PDA.
 - **Approximated:** the HUD's PDA can open up to half a second after its key,
   and play runs on until it has.
 - **Invented:** with no such HUD (the old one, or its scripts not running) the
@@ -45,7 +50,8 @@ Ours alone:
   in the streaming wait. Which clock the 360 gives them was not read.
 
 The saving notice counts down in `Game::step` before the pause is looked at, so
-it runs on with the PDA open.
+it runs on with the PDA open. (Under the pause menu that step does not run;
+that is another fix, pull request 1925.)
 
 ## The pan sound
 
@@ -85,6 +91,9 @@ here (the 360's movie has none):
 - Whether the scripts' lock and suppression come and go in our play as on the
   360 was tried only with made-up scripts. The log says "PDA: the scripts would
   not have it open now" where they refuse.
-- Play check: open the PDA while being shot at, and in a timed contract. Pan
+- The fanfare and the HQ were tried with made-up scripts too, which make the
+  calls the original's make. The original's own scripts were read, not run.
+- Play check: finish or start a contract, then open the PDA while being shot at.
+  Open it in an HQ, and in a timed contract. Pan
   with the left button, let go inside and outside the window, change to another
   window with the button down, and close the PDA in the middle of a pan.

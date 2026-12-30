@@ -1659,8 +1659,8 @@ struct PauseOut {
     available: bool,
     store: bool,
     fanfare: bool,
-    /// The PDA's script has it open: its movie is given to
-    /// `SetPlayerPDAWidget`.
+    /// The PDA's script has it open and asked for the state `PDA`
+    /// ([`gui_runtime::Screen::pda_state`]).
     pda_open: bool,
 }
 
@@ -3659,7 +3659,7 @@ impl Thread {
                 store: self.store_up(),
                 fanfare: self.fanfare_up(),
                 pda_open: gui_runtime::screen(self.mission.lua())
-                    .is_some_and(|s| s.borrow().pda_widget.is_some()),
+                    .is_some_and(|s| s.borrow().pda_state),
             }),
         }
     }
@@ -8485,7 +8485,9 @@ mod tests {
     }
 
     /// 0x82321D40: the PDA's script says it is open by giving its movie,
-    /// and closed by giving none; its key alone says neither.
+    /// and closed by giving none; its key alone says neither. With her
+    /// place scripted, as in an HQ, it gives none and asks for the state
+    /// itself.
     #[test]
     fn the_pda_is_open_when_its_script_says_so() {
         let mut hud = hud_with_a_pda(true);
@@ -8498,6 +8500,11 @@ mod tests {
         };
         assert!(!open(""));
         assert!(open("_GuiInternal.SetPlayerPDAWidget(1, pda)"));
+        assert!(!open("_GuiInternal.SetPlayerPDAWidget(1, 0)"));
+        assert!(open(
+            "_GuiInternal.SetPlayerPDAWidget(1, 0) Sys.RequestGameState('PDA')"
+        ));
+        assert!(open(""), "it stays so");
         assert!(!open("_GuiInternal.SetPlayerPDAWidget(1, 0)"));
     }
 
