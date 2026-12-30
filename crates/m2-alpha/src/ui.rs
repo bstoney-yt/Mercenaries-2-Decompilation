@@ -586,6 +586,32 @@ impl Hud {
         unload.run("the loading screen", || drop(self.loading.take()));
     }
 
+    /// How strong a red (its alpha, 0 to 255) the frame laid out has over
+    /// most of the screen, 0 for none (`--low-health-check`).
+    pub fn red_over_all(&self) -> u8 {
+        let Some((shapes, _, _)) = &self.frame else {
+            return 0;
+        };
+        let mut most = 0;
+        for shape in shapes {
+            let egui::epaint::Primitive::Mesh(mesh) = &shape.primitive else {
+                continue;
+            };
+            let screen = shape.clip_rect.area();
+            for t in mesh.indices.chunks_exact(3) {
+                let v = [t[0], t[1], t[2]].map(|i| mesh.vertices[i as usize]);
+                let red = |c: Color32| c.r() > 0 && c.g() == 0 && c.b() == 0;
+                let (a, b) = (v[1].pos - v[0].pos, v[2].pos - v[0].pos);
+                // One of the two halves of a cover, or near it.
+                let half = (a.x * b.y - a.y * b.x).abs() / 2.0 > 0.45 * screen;
+                if half && v.iter().all(|v| red(v.color)) {
+                    most = most.max(v[0].color.a());
+                }
+            }
+        }
+        most
+    }
+
     /// Paints what [`build`](Self::build) laid out.
     pub fn paint(&mut self, t: OverlayTarget<'_>) {
         let Some((shapes, mut delta, ppp)) = self.frame.take() else {

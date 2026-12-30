@@ -114,6 +114,7 @@ mod keytable;
 mod knockdown_check;
 mod ladders;
 mod loading;
+mod low_health_check;
 mod low_roof_check;
 mod marker_models;
 mod mem_log;
@@ -656,6 +657,9 @@ struct Options {
     walk_seconds: Option<f32>,
     /// `--jump-check`: her feet at take-off ([`jump_check`]).
     jump_check: bool,
+    /// `--low-health-check`: the scripts' red as her health falls under 10
+    /// ([`low_health_check`]).
+    low_health_check: bool,
     /// `--low-roof-check`: swum in under a quay ([`low_roof_check`]).
     low_roof_check: bool,
     /// `--drown-check` with `--mission --skip-to OilCon020`: who dies in
@@ -1698,6 +1702,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--gates" => o.gates = true,
             "--marker-test" => o.marker_test = true,
             "--jump-check" => o.jump_check = true,
+            "--low-health-check" => {
+                o.low_health_check = true;
+                o.mission = true;
+            }
             "--low-roof-check" => o.low_roof_check = true,
             "--drown-check" => o.drown_check = true,
             "--walk-check" => o.walk_check = true,
@@ -6767,6 +6775,11 @@ fn mission_for_screenshot(
     } else {
         seconds
     };
+    let seconds = if options.low_health_check {
+        seconds.max(low_health_check::SECONDS)
+    } else {
+        seconds
+    };
     // `--record`: on long enough for its last frame, at `to` itself (the
     // loop's last tick is one short of `seconds`).
     let seconds = options
@@ -6888,6 +6901,10 @@ fn mission_for_screenshot(
     let mut action_since: Option<u32> = None;
     let mut placed_tried = std::collections::HashSet::new();
     let mut pickup_check = options.pickup_event_check.then(PickupEventCheck::default);
+    let mut low_health = (options.low_health_check).then(|| {
+        let hud = game_hud(Some(install), &Mode::Island(None), false, game);
+        low_health_check::Check::new(hud)
+    });
     let mut death_check = options.death_check.then(DeathCheck::default);
     // Seconds she has been where --props-check hits the props.
     let mut props_ready = 0.0;
@@ -7120,6 +7137,11 @@ fn mission_for_screenshot(
         lap.mark(AUTOPLAY_LAP);
         if let Some(c) = &mut pickup_check {
             c.tick(game, &link, tick);
+        }
+        if let Some(c) = &mut low_health {
+            let mut info = hud_info(game, Some(&link), fov, aspect);
+            info.game = Some(gamehud::HudState::of(game));
+            c.tick(game, &link, info, tick);
         }
         if let Some(hp) = options.hurt
             && i == (HURT_AT / tick).round() as u32
@@ -8838,6 +8860,9 @@ fn mission_for_screenshot(
     }
     if let Some(c) = &pickup_check {
         c.finish(game);
+    }
+    if let Some(c) = &mut low_health {
+        c.end();
     }
     if let Some(line) = support_press.as_mut().and_then(|p| p.finish()) {
         eprintln!("{line}");

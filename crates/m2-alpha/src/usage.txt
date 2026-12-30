@@ -402,6 +402,10 @@ m2-alpha [options]
                          clips: a blast behind her staggers her standing,
                          not aimed in, not while invincible; a bash aimed
                          in does; PASS/FAIL
+  --low-health-check     check: (runs the mission) she is hurt to under 10
+                         health, and the red over the screen comes up, holds
+                         and goes as the scripts have it, over the game's
+                         HUD, and at once if she dies
   --low-roof-check       check: (on foot, --spawn 1918.5,1567.5) swum in under
                          GurCon005's quay, she can get out again; PASS/FAIL
   --walk-check           check: (on foot) the stick held 10 s walking, running
