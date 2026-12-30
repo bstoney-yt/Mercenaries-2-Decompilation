@@ -877,6 +877,8 @@ pub struct HudState {
     pub right_stick: [f32; 2],
     /// Seconds since the last state.
     pub dt: f64,
+    /// The open PDA has the world stand ([`Game::pda_pauses`]).
+    pub world_waits: bool,
     /// Health, 0..=100: hers, or the vehicle's she is in.
     pub hp: f32,
     pub in_vehicle: bool,
@@ -1094,6 +1096,9 @@ pub struct HudState {
 /// The pointer (`at`, screen points) and the left button's presses (true)
 /// and releases among `events`, for the menu movies
 /// ([`HudState::pointer`]).
+///
+/// The window losing the focus lets the button go: the system sends no
+/// release then (invented: what the PC game does was not read).
 pub fn pointer_input(
     events: &[egui::Event],
     at: Option<egui::Pos2>,
@@ -1106,6 +1111,7 @@ pub fn pointer_input(
                 pressed,
                 ..
             } => Some(*pressed),
+            egui::Event::WindowFocused(false) => Some(false),
             _ => None,
         })
         .collect();
@@ -1278,6 +1284,7 @@ impl HudState {
             .collect();
         let vehicle_health = vehicle.map(|v| v.health_record());
         Self {
+            world_waits: game.pda_paused,
             hp: vehicle.map_or(game.combat.hp_percent(), |v| v.health()),
             in_vehicle: vehicle.is_some(),
             at_gun: vehicle.is_none() && game.combat.manned.is_some(),
@@ -1678,6 +1685,9 @@ struct PauseOut {
     available: bool,
     store: bool,
     fanfare: bool,
+    /// The PDA's script has it open and asked for the state `PDA`
+    /// ([`gui_runtime::Screen::pda_state`]).
+    pda_open: bool,
 }
 
 /// What the front end ([`GameHud::start_shell`]) asks of the game.
@@ -1768,6 +1778,8 @@ pub struct GameHud {
     /// The shop's store screen is up, as last drawn.
     store_up: bool,
     fanfare_up: bool,
+    /// As the last frame had it ([`Self::pda_open`]).
+    pda_open: bool,
     log: Option<BufWriter<File>>,
 }
 
@@ -1837,6 +1849,7 @@ impl GameHud {
             pause_available: false,
             store_up: false,
             fanfare_up: false,
+            pda_open: false,
             log,
         }
     }
@@ -1883,6 +1896,12 @@ impl GameHud {
             .iter()
             .filter(|p| p.texture == path && p.colour == colour)
             .count()
+    }
+
+    /// Whether the PDA's script has it open, which stops play
+    /// ([`Game::pda_pauses`]); none while the HUD's scripts don't run.
+    pub fn pda_open(&self) -> Option<bool> {
+        self.ready().then_some(self.pda_open)
     }
 
     /// A fanfare's panel is up (for `--fanfare-check`).
@@ -2090,6 +2109,7 @@ impl GameHud {
                 self.pause_available = pause.available;
                 self.store_up = pause.store;
                 self.fanfare_up = pause.fanfare;
+                self.pda_open = pause.pda_open;
                 // Handed over already (a frame queued before it in this
                 // drain broke): a later frame does not take it back.
                 if self.failed() {
@@ -2758,6 +2778,9 @@ struct Thread {
     /// they last pushed its map with.
     pda_held: HashSet<i32>,
     pda_stick: [f32; 4],
+    /// The menu movie the left button was pressed on, until it hears the
+    /// release.
+    mouse_held: Option<&'static str>,
     /// HUD updates since the PDA's movie loaded (`None`: not yet), and
     /// since `TogglePDA` was last sent.
     pda_ready: Option<u32>,
@@ -2967,6 +2990,7 @@ impl Thread {
             options_told: None,
             pda_held: HashSet::new(),
             pda_stick: [0.0; 4],
+            mouse_held: None,
             pda_ready: None,
             since_toggle: u32::MAX,
             pda_scripted: None,
@@ -3110,7 +3134,10 @@ impl Thread {
                 Err(e) => log.push(format!("pause: game state Pause {phase}: {e}")),
             }
         }
-        self.mission.set_game_paused(state.pause);
+        // The PDA stops the game's time too, but not its own screen's
+        // ([`Game::pda_pauses`]).
+        self.mission
+            .set_game_paused(state.pause || state.world_waits);
         let dt = state.dt.min(MAX_STEP);
         // The measurement log: each kind the HUD's scripts were told, how
         // often, and what it passed first and last.
@@ -3187,13 +3214,24 @@ impl Thread {
             self.pause_native.captured(c);
         }
         self.pause_calls(state, &mut log);
-        if self.pause_up() {
-            self.mouse(PAUSE_MOVIE, state, &mut log);
-        } else if self.pda_shown {
-            // The PC's PDA is a mouse screen too: its tabs and its
-            // buttons (Detail, Browser, Beacon) are the movies' own
-            // (`topbar`'s `onMove`/`onDown`, the map's on `_level1`).
-            self.mouse(PDA_MOVIES[0], state, &mut log);
+        // The PC's PDA is a mouse screen too: its tabs and its buttons
+        // (Detail, Browser, Beacon) are the movies' own (`topbar`'s
+        // `onMove`/`onDown`, the map's on `_level1`).
+        let over = if self.pause_up() {
+            Some(PAUSE_MOVIE)
+        } else {
+            self.pda_shown.then_some(PDA_MOVIES[0])
+        };
+        // A movie the mouse has left with the button down hears it let go:
+        // the release goes to another, or to none.
+        if let Some(held) = self.mouse_held.filter(|&h| over != Some(h)) {
+            self.mouse_held = None;
+            if let Some(m) = self.flash.values_mut().find(|m| m.swf == held) {
+                m.rt.mouse_up();
+            }
+        }
+        if let Some(swf) = over {
+            self.mouse(swf, state, &mut log);
         }
         if let Some(d) = state.gps_dest.filter(|d| self.gps.dest() != Some(*d)) {
             self.gps.set(Some(d));
@@ -3652,6 +3690,8 @@ impl Thread {
                 available: names.values().any(|n| n == PAUSE_LAYOUT),
                 store: self.store_up(),
                 fanfare: self.fanfare_up(),
+                pda_open: gui_runtime::screen(self.mission.lua())
+                    .is_some_and(|s| s.borrow().pda_state),
             }),
         }
     }
@@ -3908,18 +3948,20 @@ impl Thread {
     /// The mouse, to the menu movie `swf` (as Scaleform passes it on):
     /// the pointer from the screen to its stage, through the box it was
     /// last drawn in, then the left button's presses and releases.
-    fn mouse(&mut self, swf: &str, state: &HudState, log: &mut Vec<String>) {
+    fn mouse(&mut self, swf: &'static str, state: &HudState, log: &mut Vec<String>) {
         let Some(m) = self.flash.values_mut().find(|m| m.swf == swf) else {
             return;
         };
-        let Some(r) = m.drawn.get() else {
+        let [w, h] = m.rt.player.lib.size;
+        let drawn = m.drawn.get().filter(|r| r[2] > r[0] && r[3] > r[1]);
+        let Some(r) = drawn else {
+            // Not on the screen, it takes no press, but still a release.
+            if state.clicks.contains(&false) && self.mouse_held.take() == Some(swf) {
+                m.rt.mouse_up();
+            }
             return;
         };
-        let [w, h] = m.rt.player.lib.size;
         let (bw, bh) = (r[2] - r[0], r[3] - r[1]);
-        if bw <= 0.0 || bh <= 0.0 {
-            return;
-        }
         if let Some(p) = state.pointer {
             let at = [(p[0] - r[0]) * w / bw, (p[1] - r[1]) * h / bh];
             m.rt.mouse_move(at);
@@ -3949,6 +3991,12 @@ impl Thread {
         for &down in &state.clicks {
             if row_press {
                 break;
+            }
+            // A release whose press it never had is not its own.
+            if down {
+                self.mouse_held = Some(swf);
+            } else if self.mouse_held.take() != Some(swf) {
+                continue;
             }
             let at = m.rt.avm.mouse;
             log.push(format!(
@@ -4095,6 +4143,54 @@ impl Thread {
                     .then_some((id, (swf, w.flash_restarts, w.flash_paused)))
             })
             .collect();
+        // The engine hands the movies their text looked up
+        // (`"[VzaCon001.Title]"` as its words), as it does for text
+        // widgets.
+        let given = |args: Vec<FlashArg>| -> Vec<avm1::Value> {
+            args.into_iter()
+                .map(|a| match a {
+                    FlashArg::Nil => avm1::Value::Undefined,
+                    FlashArg::Bool(b) => avm1::Value::Bool(b),
+                    FlashArg::Number(n) => avm1::Value::Number(n),
+                    FlashArg::Text(t) if t.contains('[') => {
+                        avm1::Value::Str(screen.borrow().display_text(&t).into())
+                    }
+                    FlashArg::Text(t) => avm1::Value::Str(t.into()),
+                })
+                .collect()
+        };
+        let mut calls = screen.borrow_mut().take_flash_calls();
+        let mut commands = Vec::new();
+        // The movies whose widget is gone hear what was called of them
+        // before it went, as the 360 calls them at once: closing the PDA
+        // calls `requestClose`, on which its map stops its sounds
+        // (#1640), and deletes the widget in one go. Of what they say
+        // then only the sounds are heard, their scripts being gone.
+        for (&id, m) in &mut self.flash {
+            let kept = wanted
+                .get(&id)
+                .is_some_and(|(swf, restarts, _)| *swf == m.swf && *restarts == m.restarts);
+            if kept {
+                continue;
+            }
+            if !wanted.contains_key(&id) {
+                for (_, name, args) in calls.extract_if(.., |c| c.0 == id) {
+                    log.push(format!("flash {}: {name} as it goes", m.swf));
+                    m.rt.call(&name, &given(args));
+                }
+            }
+            let mut said = m.rt.take_commands();
+            said.retain(|(command, _)| is_sound_command(command));
+            // A loop it leaves on stops with it, one started again too
+            // (invented: the 360 has no such step that was read).
+            loops_left(&mut m.loops, &said);
+            said.extend(
+                std::mem::take(&mut m.loops)
+                    .into_iter()
+                    .map(|cue| ("Sound.Stop".to_owned(), cue)),
+            );
+            commands.extend(said.into_iter().map(|c| (id, c)));
+        }
         self.flash.retain(|id, m| {
             wanted
                 .get(id)
@@ -4142,6 +4238,8 @@ impl Thread {
                     seen: None,
                     since_status: f64::INFINITY,
                     pda: crate::pda_map::PdaMap::default(),
+                    loops: std::collections::BTreeSet::new(),
+                    rest: ([0.0; 2], 0.0),
                     drawn: std::cell::Cell::new(None),
                 },
             );
@@ -4150,26 +4248,11 @@ impl Thread {
             let summary = self.movies.borrow_mut().fonts().summary();
             log.push(format!("fonts: {summary}"));
         }
-        let calls = screen.borrow_mut().take_flash_calls();
         for (id, name, args) in calls {
             let Some(m) = self.flash.get_mut(&id) else {
                 continue;
             };
-            // The engine hands the movies their text looked up
-            // (`"[VzaCon001.Title]"` as its words), as it does for text
-            // widgets.
-            let args: Vec<avm1::Value> = args
-                .into_iter()
-                .map(|a| match a {
-                    FlashArg::Nil => avm1::Value::Undefined,
-                    FlashArg::Bool(b) => avm1::Value::Bool(b),
-                    FlashArg::Number(n) => avm1::Value::Number(n),
-                    FlashArg::Text(t) if t.contains('[') => {
-                        avm1::Value::Str(screen.borrow().display_text(&t).into())
-                    }
-                    FlashArg::Text(t) => avm1::Value::Str(t.into()),
-                })
-                .collect();
+            let args = given(args);
             // The engine keeps the PDA map's blips itself, and the movie
             // hears only some of their moves.
             if m.swf == PDA_MOVIES[0] && !m.pda.hears(&name, &args) {
@@ -4239,7 +4322,8 @@ impl Thread {
                 }
             }
         }
-        let mut commands = Vec::new();
+        // Nothing pushes the PDA's map: no stick, no key, no button.
+        let let_go = self.pda_stick == [0.0; 4] && self.mouse_held.is_none();
         let mut status = Vec::new();
         for (&id, m) in &mut self.flash {
             let paused = wanted.get(&id).is_some_and(|w| w.2);
@@ -4248,6 +4332,24 @@ impl Thread {
             }
             if m.swf == PDA_MOVIES[0] {
                 m.pda.frame(&mut m.rt);
+                // Its pan sound runs while the map moves: the movie starts
+                // it with a pan and stops it at the pan's end. Left on with
+                // the map at rest, the map is told as when the stick lets
+                // go. This watch is ours (invented): the PC movie's own
+                // mouse code could not be read (#1640).
+                let place = m.pda.place(&mut m.rt).unwrap_or_default();
+                if place != m.rest.0 || !let_go || !m.loops.contains(PAN_LOOP) {
+                    m.rest = (place, 0.0);
+                } else {
+                    m.rest.1 += dt;
+                    if m.rest.1 >= PAN_REST {
+                        m.rest.1 = 0.0;
+                        log.push("pda: the map is at rest, its pan sound stops".into());
+                        if let Some(map) = m.rt.level(1) {
+                            m.rt.call_on(&map, "soundPanStop", &[]);
+                        }
+                    }
+                }
             }
             m.since_status += dt;
             if m.since_status >= 1.0 {
@@ -4268,7 +4370,9 @@ impl Thread {
             for line in m.rt.avm.log.drain(..) {
                 log.push(format!("flash {}: {line}", m.swf));
             }
-            commands.extend(m.rt.take_commands().into_iter().map(|c| (id, c)));
+            let said = m.rt.take_commands();
+            loops_left(&mut m.loops, &said);
+            commands.extend(said.into_iter().map(|c| (id, c)));
             if m.swf == PDA_MOVIES[0] {
                 commands.extend(self.map_commands.drain(..).map(|c| (id, c)));
             }
@@ -6234,6 +6338,31 @@ impl Movies {
     }
 }
 
+/// The PDA map's sound while it pans, looped (the map movie's
+/// `soundPanLoop`).
+const PAN_LOOP: &str = "ui_pda_map_pan_lp";
+/// How long the PDA's map lies still with nothing pushing it before a pan
+/// sound still on is stopped, in seconds. Invented: longer than the
+/// movie's frames, too short to be noticed.
+const PAN_REST: f64 = 0.25;
+
+/// Keeps `loops`, the looped sounds a movie has on (in lower case), by the
+/// commands it `said`.
+fn loops_left(loops: &mut std::collections::BTreeSet<String>, said: &[(String, String)]) {
+    for (command, cue) in said {
+        let cue = cue.to_ascii_lowercase();
+        match command.as_str() {
+            "Sound.Loop" => {
+                loops.insert(cue);
+            }
+            "Sound.Stop" => {
+                loops.remove(&cue);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A movie a Flash widget plays.
 struct FlashMovie {
     swf: String,
@@ -6247,6 +6376,11 @@ struct FlashMovie {
     since_status: f64,
     /// For the PDA's movie, its map's icons, which the engine places.
     pda: crate::pda_map::PdaMap,
+    /// The looped sounds it started and has not stopped
+    /// ([`loops_left`]).
+    loops: std::collections::BTreeSet<String>,
+    /// The PDA map's place, and for how many seconds it has been there.
+    rest: ([f64; 2], f64),
     /// The box its stage was last drawn in (screen points): where the
     /// mouse is on it ([`GameHud::mouse`]).
     drawn: std::cell::Cell<Option<[f32; 4]>>,
@@ -8270,6 +8404,239 @@ mod tests {
         assert_eq!(heard(), 2);
     }
 
+    /// The PDA's cues its map loops, as the made-up movie below says them.
+    const PAN: &str = "ui_PDA_Map_Pan_lp";
+
+    /// A HUD whose PDA is open: a made-up movie that pans while the left
+    /// button is down, starts and stops its sound with it, and stops it as
+    /// it is told to close. `lets_go`: it hears the release.
+    fn hud_with_a_pda(lets_go: bool) -> Thread {
+        use flash::avm1::{Avm, Native, ObjKind, Object, Value};
+        use flash::player::Player;
+        let loops: Native = |a: &mut Avm, _: &mut Player, _: &Value, _: &[Value]| {
+            a.commands.push(("Sound.Loop".into(), PAN.into()));
+            Value::Undefined
+        };
+        let stops: Native = |a: &mut Avm, _: &mut Player, _: &Value, _: &[Value]| {
+            a.commands.push(("Sound.Stop".into(), PAN.into()));
+            Value::Undefined
+        };
+        let mut hud = bare_hud();
+        let mut lib = flash::Library::default();
+        (lib.size, lib.frame_rate) = ([1280.0, 720.0], 30.0);
+        lib.root = Rc::new(flash::player::Timeline {
+            frames: vec![Vec::new()],
+            ..flash::player::Timeline::default()
+        });
+        let lib = Rc::new(lib);
+        let mut movies = hud.movies.borrow_mut();
+        movies.libraries.insert("topbar".into(), Some(lib.clone()));
+        drop(movies);
+        let lua = hud.mission.lua();
+        lua.load(
+            r#"
+            local G = _GuiInternal
+            pda = G.CreateFlashWidget()
+            G.SetFlashSwfFile(pda, "topbar")
+            G.SetWidgetLocation(pda, 0, 0, 640, 480)
+            G.ActivateWidget(pda, true)
+            "#,
+        )
+        .exec()
+        .unwrap();
+        for _ in 0..3 {
+            hud.frame(&open_pda(&[]));
+        }
+        assert!(hud.pda_shown, "its movie is drawn");
+        let m = hud.flash.values_mut().next().unwrap();
+        // Where the app draws it: over the whole screen.
+        m.drawn.set(Some([0.0, 0.0, 1280.0, 720.0]));
+        let native = |f| Value::Object(Object::new(ObjKind::Native(f), None));
+        let mouse = m.rt.avm.object();
+        let press = native(loops);
+        let stop = native(stops);
+        mouse.borrow_mut().set("onMouseDown", press);
+        if lets_go {
+            mouse.borrow_mut().set("onMouseUp", stop.clone());
+        }
+        m.rt.avm.mouse_listeners.push(Value::Object(mouse));
+        m.rt.set_variable("requestClose", stop.clone());
+        let map = m.rt.player.load_level(1, lib);
+        let map = m.rt.avm.clip_object(map);
+        map.borrow_mut().set("soundPanStop", stop);
+        hud
+    }
+
+    /// The HUD's state with the PDA open, from the window's `events` as the
+    /// app hands them on.
+    fn open_pda(events: &[egui::Event]) -> HudState {
+        let at = events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerMoved(p) => Some(*p),
+            _ => None,
+        });
+        let (pointer, clicks) = pointer_input(events, at);
+        let mut state = HudState {
+            size: [1280.0, 720.0],
+            dt: 1.0 / 60.0,
+            pointer,
+            clicks,
+            ..HudState::default()
+        };
+        state.support.pda = true;
+        state
+    }
+
+    /// One frame of `hud` on `state`; `on` is the interface's loops playing,
+    /// kept as the app keeps them: the stops first, then the starts.
+    fn hear(hud: &mut Thread, on: &mut Vec<String>, state: &HudState) {
+        let Output::Frame { pause, .. } = hud.frame(state) else {
+            panic!("the HUD failed");
+        };
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        on.retain(|c| !pause.news.stops.iter().any(|s| same(s, c)));
+        on.extend(pause.news.sounds);
+    }
+
+    fn button(at: [f32; 2], pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: at.into(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// The PDA with the button pressed on its map: it pans, and is heard.
+    fn panning(lets_go: bool) -> (Thread, Vec<String>) {
+        let (mut hud, mut on) = (hud_with_a_pda(lets_go), Vec::new());
+        let at = [600.0, 300.0];
+        let press = [egui::Event::PointerMoved(at.into()), button(at, true)];
+        hear(&mut hud, &mut on, &open_pda(&press));
+        assert_eq!(on, [PAN], "the pan is heard");
+        for _ in 0..60 {
+            hear(&mut hud, &mut on, &open_pda(&[]));
+        }
+        assert_eq!(on, [PAN], "while the button is down");
+        (hud, on)
+    }
+
+    /// #1640: the pan sound ends with the button, let go on the map, off
+    /// the window, or by the window losing the focus, which sends none.
+    #[test]
+    fn the_pan_sound_stops_as_the_button_is_let_go() {
+        let outside = [-300.0, 900.0];
+        for events in [
+            vec![button([600.0, 300.0], false)],
+            vec![
+                egui::Event::PointerGone,
+                egui::Event::PointerMoved(outside.into()),
+                button(outside, false),
+            ],
+            vec![egui::Event::WindowFocused(false)],
+        ] {
+            let (mut hud, mut on) = panning(true);
+            hear(&mut hud, &mut on, &open_pda(&events));
+            assert!(on.is_empty(), "{events:?}: {on:?}");
+        }
+    }
+
+    /// #1640: `MrxGuiPda` tells the map's movie to close and deletes its
+    /// widget in one go. The movie hears it all the same, and no loop of
+    /// its is left on, also when it was told nothing.
+    #[test]
+    fn closing_the_pda_with_the_button_down_stops_the_pan_sound() {
+        for close in [
+            "_GuiInternal.CallFlashScriptFunction(pda, 'requestClose', true)
+             _GuiInternal.DeleteWidget(pda)",
+            "_GuiInternal.DeleteWidget(pda)",
+            "_GuiInternal.RestartFlash(pda)",
+        ] {
+            let (mut hud, mut on) = panning(true);
+            hud.mission.lua().load(close).exec().unwrap();
+            let mut shut = open_pda(&[]);
+            shut.support.pda = false;
+            hear(&mut hud, &mut on, &shut);
+            assert!(on.is_empty(), "{close}: {on:?}");
+            // Its button is let go after: nothing starts again.
+            for _ in 0..30 {
+                hear(&mut hud, &mut on, &shut);
+            }
+            assert!(on.is_empty(), "{close}: {on:?}");
+        }
+    }
+
+    /// A movie that leaves its pan sound on after the button is let go is
+    /// told to stop it once the map has lain still.
+    #[test]
+    fn a_pan_sound_left_on_stops_once_the_map_is_at_rest() {
+        let (mut hud, mut on) = panning(false);
+        hear(
+            &mut hud,
+            &mut on,
+            &open_pda(&[button([600.0, 300.0], false)]),
+        );
+        assert_eq!(on, [PAN]);
+        for _ in 0..20 {
+            hear(&mut hud, &mut on, &open_pda(&[]));
+        }
+        assert!(on.is_empty(), "{on:?}");
+    }
+
+    /// 0x82321D40: the PDA's script says it is open by giving its movie,
+    /// and closed by giving none; its key alone says neither. With her
+    /// place scripted, as in an HQ, it gives none and asks for the state
+    /// itself.
+    #[test]
+    fn the_pda_is_open_when_its_script_says_so() {
+        let mut hud = hud_with_a_pda(true);
+        let mut open = |lua: &str| {
+            hud.mission.lua().load(lua).exec().unwrap();
+            let Output::Frame { pause, .. } = hud.frame(&open_pda(&[])) else {
+                panic!("the HUD failed");
+            };
+            pause.pda_open
+        };
+        assert!(!open(""));
+        assert!(open("_GuiInternal.SetPlayerPDAWidget(1, pda)"));
+        assert!(!open("_GuiInternal.SetPlayerPDAWidget(1, 0)"));
+        assert!(open(
+            "_GuiInternal.SetPlayerPDAWidget(1, 0) Sys.RequestGameState('PDA')"
+        ));
+        assert!(open(""), "it stays so");
+        assert!(!open("_GuiInternal.SetPlayerPDAWidget(1, 0)"));
+    }
+
+    /// The contract's time shown stands with the PDA open (`GuiGameTimer`
+    /// is given none), while its own screen's time (`GuiUpdate`) runs.
+    #[test]
+    fn the_shown_game_time_stands_while_the_pda_pauses() {
+        let mut hud = bare_hud();
+        let lua = hud.mission.lua();
+        lua.load(
+            "game, screen = 0, 0
+             Event.CreatePersistent(Event.GuiGameTimer, {}, function(t) game = game + t end)
+             Event.CreatePersistent(Event.GuiUpdate, {}, function(t) screen = screen + t end)",
+        )
+        .exec()
+        .unwrap();
+        let mut state = open_pda(&[]);
+        let mut second = |waits: bool| -> [f64; 2] {
+            state.world_waits = waits;
+            let read = |h: &Thread| {
+                ["game", "screen"].map(|n| h.mission.lua().globals().get::<f64>(n).unwrap())
+            };
+            let before = read(&hud);
+            for _ in 0..60 {
+                hud.frame(&state);
+            }
+            let after = read(&hud);
+            [0, 1].map(|i| ((after[i] - before[i]) * 10.0).round() / 10.0)
+        };
+        assert_eq!(second(false), [1.0, 1.0]);
+        assert_eq!(second(true), [0.0, 1.0]);
+        assert_eq!(second(false), [1.0, 1.0]);
+    }
+
     /// The log's account of the minimap's disc names a second minimap and a
     /// backdrop over it, and nothing beside it.
     #[test]
@@ -9387,6 +9754,7 @@ mod paint_tests {
             pause_available: false,
             store_up: false,
             fanfare_up: false,
+            pda_open: false,
             log: None,
         }
     }

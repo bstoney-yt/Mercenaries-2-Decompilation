@@ -16470,8 +16470,8 @@ struct Running {
     quit_check: Option<QuitCheck>,
     /// `--restart-check`, as far as it is.
     restart_check: Option<restart_check::RestartCheck>,
-    /// A menu is up and the world's sounds are held ([`m2_engine::Mixer::hold`]).
-    sound_held: bool,
+    /// What has the world's sounds held ([`m2_engine::Mixer::hold`]).
+    sound_held: SoundHold,
     /// When to load the player's own save as the pause menu does (`--load-at`):
     /// a test of loading in play.
     load_at: Option<Instant>,
@@ -16924,7 +16924,7 @@ impl App {
             start_save: self.once.start_save.take(),
             quit_check: self.quit_check,
             restart_check: self.restart_check,
-            sound_held: false,
+            sound_held: SoundHold::None,
             load_at: self
                 .once
                 .load_at
@@ -17457,6 +17457,7 @@ impl Running {
         {
             self.pause_news(news, config, event_loop);
         }
+        self.game.pda_open = self.hud.game.as_ref().and_then(gamehud::GameHud::pda_open);
         // The mission's callbacks the game's HUD called (the contract
         // fanfare closing), back to the mission's scripts.
         if let (Some(g), Some(m)) = (&mut self.hud.game, &mut self.mission) {
@@ -18463,20 +18464,16 @@ impl Running {
         if (self.input.take_pressed(Action::Cheats) || typed) && !self.hud.menu {
             self.show_cheats();
         }
-        let hold = self.hud.menu || self.game.photo.is_some();
+        let hold = if self.hud.menu || self.game.photo.is_some() {
+            SoundHold::Menu
+        } else if self.game.pda_pauses() {
+            SoundHold::Pda
+        } else {
+            SoundHold::None
+        };
         if hold != self.sound_held {
-            // Paused (or in photo mode), the world's sounds, the dialogue
-            // and the music playing wait with the world; the menu's own
-            // sounds and music play.
+            self.audio.out.with(|m| hold.follow(self.sound_held, m));
             self.sound_held = hold;
-            self.audio.out.with(|m| {
-                if self.sound_held {
-                    use m2_engine::Category::{Chatter, Music, Vo, World};
-                    m.hold(&[World, Chatter, Vo, Music], &[World, Chatter, Vo]);
-                } else {
-                    m.release();
-                }
-            });
         }
         if self.hud.menu {
             // Paused: the world waits.
@@ -18570,20 +18567,26 @@ impl Running {
                 if self.culling { "on" } else { "off" }
             );
         }
-        spans::time("hijacks", || {
-            ridehijack::tick_hijacks(
-                self.mission.as_mut(),
-                self.hijacks.as_mut(),
-                &mut self.game,
-                &mut self.input,
-                TICK.as_secs_f32(),
-            );
-        });
+        // With the PDA open the world stands, a hijack and a grapple too.
+        let stands = self.game.pda_pauses();
+        if !stands {
+            spans::time("hijacks", || {
+                ridehijack::tick_hijacks(
+                    self.mission.as_mut(),
+                    self.hijacks.as_mut(),
+                    &mut self.game,
+                    &mut self.input,
+                    TICK.as_secs_f32(),
+                );
+            });
+        }
         // The grappling hook: on once the scripts allow it (or with
         // `--grapple`); the use key fires it at the helicopter in her
         // sights, or lets go of the line.
         let allowed = self.grapple || self.mission.as_ref().is_some_and(|m| m.grapple_enabled());
-        grapple_keys(&mut self.game, &mut self.input, allowed);
+        if !stands {
+            grapple_keys(&mut self.game, &mut self.input, allowed);
+        }
         if let Some(m) = &mut self.mission {
             m.set_grappling(self.game.grapple.grappling());
         }
@@ -18602,7 +18605,7 @@ impl Running {
         if let Some(c) = &mut self.coop {
             c.tick(&mut self.game, &mut *self.backend, TICK.as_secs_f32());
         }
-        if let Some(h) = &mut self.hijacks {
+        if let Some(h) = self.hijacks.as_mut().filter(|_| !stands) {
             h.place(&mut self.game, TICK.as_secs_f32());
             h.seat(&mut self.game, TICK.as_secs_f32());
         }
@@ -18633,7 +18636,7 @@ impl Running {
             &mut self.audio,
             &mut self.game,
             &mut self.was_driving,
-            TICK.as_secs_f32(),
+            if stands { 0.0 } else { TICK.as_secs_f32() },
         );
     }
 }
@@ -18644,6 +18647,41 @@ fn waiting_tick(game: &mut Game, audio: &mut sound::GameAudio) {
     game.count_save_icon(TICK.as_secs_f32());
     let (ear, facing) = game.listener();
     audio.update(ear, facing);
+}
+
+/// What has the world's sounds waiting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SoundHold {
+    #[default]
+    None,
+    /// The pause menu or photo mode: the world's sounds, the dialogue and
+    /// the music playing wait with the world; the menu's own sounds and
+    /// music play.
+    Menu,
+    /// The PDA ([`Game::pda_pauses`]). From the 360 code: its enter
+    /// (0x82213070) arms the pause at 0x82C4CB0A, and the sound update
+    /// (0x8235CD20), with no game time passing, pauses the sounds playing
+    /// and the music; until time runs again it starts only the scripts' own
+    /// cues and voice lines (kinds 2, 4 and 5, 0x8235ED50). Ours starts
+    /// those too, but keeps an interface sound already playing on.
+    Pda,
+}
+
+impl SoundHold {
+    /// Goes from what `was` held to this.
+    fn follow(self, was: Self, mixer: &mut m2_engine::Mixer) {
+        use m2_engine::Category::{Chatter, Music, Vo, World};
+        // From one hold to the other: the first ends, so new sounds wait
+        // only as this one has them.
+        if was != Self::None {
+            mixer.release();
+        }
+        match self {
+            Self::None => {}
+            Self::Menu => mixer.hold(&[World, Chatter, Vo, Music], &[World, Chatter, Vo]),
+            Self::Pda => mixer.hold(&[World, Chatter, Vo, Music], &[World, Chatter]),
+        }
+    }
 }
 
 /// Hands the sound what the scripts asked for since the last tick: voice
@@ -19236,6 +19274,46 @@ mod tests {
         );
         let told: Vec<_> = menu.calls(&settings).into_iter().map(|c| c.0).collect();
         assert_eq!(told, ["clearSaveGames", "addSaveGame"]);
+    }
+
+    // 0x8235CD20 and 0x8235ED50: with the PDA open the sounds playing wait
+    // and a voice line said since plays; the pause menu over it holds that
+    // too, and closing it all lets every one go on.
+    #[test]
+    fn the_pda_holds_the_worlds_sounds_but_not_a_line_said_in_it() {
+        use super::SoundHold::{self, Menu, Pda};
+        use m2_engine::{Category, Mixer, Play, SoundBuffer};
+        // Ten seconds each, at 100 samples a second.
+        let play = |m: &mut Mixer, category| {
+            m.play(
+                Play::flat(SoundBuffer {
+                    hash: 1,
+                    channels: 1,
+                    rate: 100,
+                    samples: vec![1000; 1000].into(),
+                })
+                .category(category),
+            )
+        };
+        let hear = |m: &mut Mixer, seconds: usize| m.mix(&mut vec![0.0; seconds * 100 * 2]);
+        let all = [Category::World, Category::Vo, Category::Music];
+        let mut m = Mixer::new(100);
+        let before = all.map(|c| play(&mut m, c));
+        hear(&mut m, 1);
+        Pda.follow(SoundHold::None, &mut m);
+        let [world, line] = [Category::World, Category::Vo].map(|c| play(&mut m, c));
+        hear(&mut m, 5);
+        Menu.follow(Pda, &mut m);
+        hear(&mut m, 20);
+        assert!(m.is_playing(line), "it waits under the menu");
+        SoundHold::None.follow(Menu, &mut m);
+        hear(&mut m, 6);
+        assert!(!m.is_playing(line), "5 s of it were heard in the PDA");
+        for id in before.into_iter().chain([world]) {
+            assert!(m.is_playing(id), "{id:?} waited");
+        }
+        hear(&mut m, 5);
+        assert!(before.iter().all(|&id| !m.is_playing(id)), "and went on");
     }
 
     // The dock's trailers are judged by how far back along their own

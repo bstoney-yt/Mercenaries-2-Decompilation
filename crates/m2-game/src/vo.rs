@@ -88,6 +88,8 @@ struct Line {
     callback: Option<Function>,
     /// Game time it started, set on the first tick after the cue.
     started: Option<f64>,
+    /// It was being said as the PDA opened, and waits for it to close.
+    waits: bool,
     seconds: Option<f64>,
 }
 
@@ -226,6 +228,7 @@ impl Lines {
             priority,
             callback,
             started: None,
+            waits: false,
             seconds: None,
         });
         Command::Say { id, speaker, cue }
@@ -318,6 +321,25 @@ impl Lines {
     pub fn set_length(&mut self, id: u32, seconds: f64) {
         if let Some(l) = self.playing.iter_mut().find(|l| l.id == id) {
             l.seconds = Some(seconds);
+        }
+    }
+
+    /// The game stands for `dt` seconds with the PDA open: the lines being
+    /// said when it opened wait with it, and one said since runs on. From
+    /// the 360 code: the sound update (0x8235CD20) pauses the sounds
+    /// playing, and still starts voice lines (kind 5, 0x8235ED50).
+    pub fn wait(&mut self, dt: f64) {
+        for l in &mut self.playing {
+            if l.waits {
+                l.started = l.started.map(|s| s + dt);
+            }
+        }
+    }
+
+    /// The PDA opens (`on`) or closes: see [`Self::wait`].
+    pub fn hold(&mut self, on: bool) {
+        for l in &mut self.playing {
+            l.waits = on && l.started.is_some();
         }
     }
 
@@ -436,6 +458,27 @@ mod tests {
             Some(Command::Say { id, .. }) => *id,
             _ => unreachable!(),
         }
+    }
+
+    /// The PDA open: the line being said waits, one said in it ends.
+    #[test]
+    fn a_line_waits_for_the_pda_to_close_and_one_said_in_it_does_not() {
+        let mut v = Lines::default();
+        let a = said(v.cue(Some(7), "a".into(), None, false, 4, &[]));
+        v.set_length(a, 2.0);
+        assert!(v.ended(1.0).is_empty());
+        v.hold(true);
+        let b = said(v.cue(Some(8), "b".into(), None, false, 4, &[]));
+        v.set_length(b, 2.0);
+        let mut over = Vec::new();
+        for now in 2..=11 {
+            v.wait(1.0);
+            over.extend(v.ended(f64::from(now)).into_iter().map(|l| l.id));
+        }
+        assert_eq!(over, [b]);
+        v.hold(false);
+        assert!(v.ended(12.0).is_empty(), "a second of it left");
+        assert_eq!(v.ended(13.0).len(), 1);
     }
 
     #[test]

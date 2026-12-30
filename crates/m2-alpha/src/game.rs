@@ -228,6 +228,16 @@ pub struct Game {
     /// The world stands still while the scripts wait for the streaming
     /// ([`m2_game::mission::Mission::world_stopped`]).
     pub stopped: bool,
+    /// The PDA held the world still in the last step ([`Self::pda_pauses`]).
+    pub pda_paused: bool,
+    /// A co-op session is on ([`crate::coop::Coop::tick`]).
+    pub online: bool,
+    /// Whether the HUD's scripts have the PDA open, once they run
+    /// ([`crate::gamehud::GameHud::pda_open`]).
+    pub pda_open: Option<bool>,
+    /// The mission's scripts would not have the PDA open now
+    /// ([`crate::mission`], `pda_refused`).
+    pub pda_refused: bool,
     /// How many times the scripts (or the start) have put her somewhere,
     /// for the new game's cover ([`crate::cover`]) and the loading screen's
     /// wipe back ([`crate::loading`]).
@@ -766,6 +776,10 @@ impl Game {
             placed: crate::placed::Placed::default(),
             input_locked: false,
             stopped: false,
+            pda_paused: false,
+            online: false,
+            pda_open: None,
+            pda_refused: false,
             dialog_up: false,
             in_hq: false,
             cinematic: false,
@@ -1087,8 +1101,59 @@ impl Game {
         }
     }
 
+    /// Whether the open PDA stops the game's time.
+    ///
+    /// From the 360 code: `SetPlayerPDAWidget` (0x82321D40) asks for the
+    /// `PDA` game state, whose enter (0x82213070) sets 0x83133EEB; while it
+    /// is set the frame clock (0x82217EB0, 0x82258F98) gives the game no
+    /// time. It does all the same with 0x82DE698D set, the flag
+    /// `Net.IsActive` (0x823283B8) answers with: online the PDA stops
+    /// nothing. That our co-op, hosted or joined, is such a session is
+    /// inferred.
+    ///
+    /// The PDA's script makes that call as it opens, which it may refuse,
+    /// so its key alone stops nothing where scripts run: not until the
+    /// HUD's have made the call, nor while the mission's refuse. With no
+    /// such HUD the key decides (invented).
+    pub fn pda_pauses(&self) -> bool {
+        self.support.pda && !self.online && self.pda_open != Some(false) && !self.pda_refused
+    }
+
+    /// The part of a tick that runs while the PDA has the world stand: its
+    /// key, which closes it. What is pressed here is lost; what is still held
+    /// as it closes is hers at once, but for the support's menu, which wants
+    /// a new press.
+    ///
+    /// From the 360 code: the pad's words are kept whichever layer has the
+    /// pad, a press being a bit new in them (0x8225D188), and a gun starts
+    /// on the held trigger (0x824352F8, 0x824354D0). So a trigger pulled
+    /// here is no new pull after, for a gun that fires once a pull
+    /// (inferred).
+    fn pda_step(&mut self, close: bool, fire: bool) {
+        let her = self.focus();
+        self.support.step(
+            support::Call {
+                pda: close,
+                ..support::Call::default()
+            },
+            her,
+            0.0,
+        );
+        self.support.controls_withheld();
+        // One let go here is seen after, where a vehicle's gun is stopped.
+        self.combat.fire_held |= fire;
+    }
+
     /// One fixed tick from the keyboard and mouse.
     pub fn tick(&mut self, input: &mut Input, config: &CameraConfig, mouse_look: bool, dt: f32) {
+        if self.pda_pauses() {
+            let mut intent = Intent::default();
+            let asked = Intent::from_input(input, config, mouse_look).trigger;
+            (intent.trigger.pda, intent.trigger.fire) = (asked.pda, asked.fire);
+            input.clear_pressed();
+            self.step(intent, dt);
+            return;
+        }
         if input.take_pressed(Action::ToggleFly) {
             self.toggle_fly();
         }
@@ -1469,8 +1534,14 @@ impl Game {
             crate::spans::add(name, lap.elapsed());
             lap = std::time::Instant::now();
         };
-        // No game time while the scripts wait for the streaming.
-        let game_dt = if self.stopped { 0.0 } else { dt };
+        // No game time while the scripts wait for the streaming, or with
+        // the PDA open.
+        self.pda_paused = self.pda_pauses();
+        let game_dt = if self.stopped || self.pda_paused {
+            0.0
+        } else {
+            dt
+        };
         self.update_sky(game_dt);
         let focus = self.focus();
         self.moving.update(&mut self.scene, focus, game_dt);
@@ -1499,6 +1570,12 @@ impl Game {
         // (0x83133EEB), for her or anyone.
         if self.stopped {
             self.support.controls_withheld();
+            return;
+        }
+        if self.pda_paused {
+            // Not from under a dialog box, which has the keys.
+            let close = intent.trigger.pda && !self.dialog_up;
+            self.pda_step(close, intent.trigger.fire);
             return;
         }
         // What she is asked before anything takes it from her, for the log
@@ -4486,6 +4563,8 @@ impl Game {
         // The scripts that put it up are gone with the load.
         self.arrival = None;
         self.stopped = false;
+        self.pda_paused = false;
+        self.pda_refused = false;
         let chased = self.scene.people.pursuit.len();
         self.scene.people.pursuit.clear();
         self.support.shake.reset();
