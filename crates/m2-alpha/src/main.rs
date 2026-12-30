@@ -110,6 +110,7 @@ mod homing;
 mod input;
 mod jobs;
 mod jump_check;
+mod jump_fire_check;
 mod keytable;
 mod knockdown_check;
 mod ladders;
@@ -656,6 +657,9 @@ struct Options {
     walk_seconds: Option<f32>,
     /// `--jump-check`: her feet at take-off ([`jump_check`]).
     jump_check: bool,
+    /// `--jump-fire-check`: fire held through a jump and a fall
+    /// ([`jump_fire_check`]).
+    jump_fire_check: bool,
     /// `--low-roof-check`: swum in under a quay ([`low_roof_check`]).
     low_roof_check: bool,
     /// `--drown-check` with `--mission --skip-to OilCon020`: who dies in
@@ -1698,6 +1702,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--gates" => o.gates = true,
             "--marker-test" => o.marker_test = true,
             "--jump-check" => o.jump_check = true,
+            "--jump-fire-check" => o.jump_fire_check = true,
             "--low-roof-check" => o.low_roof_check = true,
             "--drown-check" => o.drown_check = true,
             "--walk-check" => o.walk_check = true,
@@ -4470,6 +4475,16 @@ fn screenshot_scene(
     } else if options.jump_check && game.on_foot && game.scene.player.is_some() {
         let mut i = 0u32;
         jump_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
+    } else if options.jump_fire_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        jump_fire_check::run(&mut game, tick, |game, intent| {
             game.step(intent, tick);
             i += 1;
             if i.is_multiple_of(30) {
