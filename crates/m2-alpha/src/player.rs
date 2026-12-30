@@ -2108,6 +2108,9 @@ impl Player {
                     Some((c.root_motion(&rig.skeleton, time), c.info.duration))
                 })
                 .unwrap_or((Vec3::ZERO, 0.0));
+            if let Some(s) = &mut self.since_stagger {
+                *s += dt;
+            }
             self.step_driven(physics, motion, dt);
             if let Some((_, rig)) = &mut self.model {
                 rig.advance(dt);
@@ -2618,30 +2621,45 @@ impl Player {
             // A stagger plays whole in the same way (a whole-body action
             // of the `Upright` stance).
             if let Some((clip, action, driven)) = self.stagger_pending.take() {
-                eprintln!("stagger: she plays {:08x}", rig.clips[clip].hash);
+                let (hash, length) = (rig.clips[clip].hash, rig.clips[clip].info.duration);
+                eprintln!("stagger: she plays {hash:08x}");
                 rig.animator.set_upper(None);
-                rig.animator.play_action(clip, true, action);
-                self.leap = Leap::Land(0.0, clip);
                 // A driven row (`StaggerLong`'s are `gravity`): its clip's
                 // root moves her, and she can still fall, until it ends.
                 if driven != m2_assets::animation_table::Driven::No {
                     let falling = driven == m2_assets::animation_table::Driven::ClipFalling;
                     eprintln!(
-                        "driven: {:08x} starts ({:.2} s){}",
-                        rig.clips[clip].hash,
-                        rig.clips[clip].info.duration,
+                        "driven: {hash:08x} starts ({length:.2} s){}",
                         if falling { ", falling" } else { "" }
                     );
+                    // Its rows are `FullBody`, with no locomotion under
+                    // them, and it is the action she is in: the reload or
+                    // the slide to a stop it cut short is over, and this
+                    // step goes no further, to the gaits and what goes over
+                    // her upper body, which would take her body back while
+                    // the clip's root still moved her.
+                    rig.animator.replay_action(clip, action);
+                    rig.two_handed = false;
+                    rig.shuffling = false;
+                    rig.advance(dt);
                     self.leap = Leap::No;
+                    self.reloading = None;
+                    self.stopping = None;
+                    self.run_stop = RunStop::default();
+                    self.shuffle = None;
                     self.driven = Some(Driven {
                         clip,
-                        hash: rig.clips[clip].hash,
-                        time: 0.0,
+                        hash,
+                        time: dt,
                         start: self.character.position,
                         facing: self.facing,
                         falling,
                     });
+                    self.camera(physics, dt);
+                    return;
                 }
+                rig.animator.play_action(clip, true, action);
+                self.leap = Leap::Land(0.0, clip);
             }
             use m2_engine::blend::stance;
             // The clips over her upper body are set to where they stood
@@ -3146,12 +3164,16 @@ impl Player {
         self.stagger_pending = None;
     }
 
+    /// Has her stagger from `event` if the picker gives her one and what she
+    /// is doing leads to it. While a clip's root moves her ([`Driven`]) it
+    /// does not: `StaggerLong` has no transition to a stagger, nor have the
+    /// other driven actions (from samples, the human state table).
     pub fn stagger(&mut self, event: &m2_engine::stagger::Event, immune: bool) -> bool {
         use m2_engine::stagger::{self, Person};
         if self.down || self.driving.is_some() || self.seated || !self.character.grounded {
             return false;
         }
-        if !matches!(self.leap, Leap::No | Leap::Land(..)) {
+        if !matches!(self.leap, Leap::No | Leap::Land(..)) || self.driven.is_some() {
             return false;
         }
         // On the move: her stick picked a pace this step, what the 360
@@ -3172,6 +3194,9 @@ impl Player {
         ) else {
             return false;
         };
+        if pick.stagger == stagger::Stagger::Long && !self.may_stagger_long() {
+            return false;
+        }
         let Some((clip, driven)) = self.moves.of(self.shown.class).and_then(|h| {
             let (s, d) = (pick.stagger as usize, pick.direction as usize);
             Some((h.staggers[s][d]?, h.staggers_driven[s][d]))
@@ -3196,6 +3221,75 @@ impl Player {
         );
         self.since_stagger = Some(0.0);
         true
+    }
+
+    /// Whether `StaggerLong` can start from what she is doing: the human
+    /// state table leads its message to `Upright` `StaggerLong` from her
+    /// present action.
+    ///
+    /// From the 360 code: the picker (0x824220B0) only posts the message,
+    /// and one the action has no transition for does nothing
+    /// ([`m2_engine::human_state`]). From samples: standing or on the
+    /// move, firing, reloading and the slide to a stop have it; a grab, a
+    /// throw, a bash, a weapon put away or taken up, picking a weapon up,
+    /// setting off C4, subduing or carrying someone, and landing do not.
+    /// Holding a grenade ready it leads to `ThrowGrenadeIdle` instead,
+    /// which is not ported: no stagger there either.
+    fn may_stagger_long(&self) -> bool {
+        let Some(states) = self.moves.states.as_deref() else {
+            return true;
+        };
+        let (mut stance, mut action) = ("Upright", "Idle");
+        if self.carrying {
+            stance = "Carrying";
+        } else if let Some(b) = self.bashing {
+            action = if b.low { "MeleeBashLow" } else { "MeleeBash" };
+        } else if self.picking.is_some() {
+            action = "PickupWeapon";
+        } else if self.subduing.is_some() {
+            action = "SubdueAttacker";
+        } else if self.throwing.is_some() {
+            action = "ThrowGrenadeIdle";
+        } else if self.grabbing.is_some() {
+            action = "GrabGrenade";
+        } else if self.detonating.is_some() {
+            action = "TriggerDetonator";
+        } else if self.switching.is_some() {
+            action = "EquipRightIdle";
+        } else if let Leap::Land(_, clip) = self.leap {
+            // A fall's impact plays in the landing's place.
+            let impact = self
+                .moves
+                .fall_impacts
+                .iter()
+                .position(|&i| i == Some(clip));
+            action = match impact {
+                Some(0) => "FallImpactLight",
+                Some(_) => "FallImpactHeavy",
+                None => &self.human.action,
+            };
+        }
+        let long = m2_engine::stagger::Stagger::Long.name();
+        states
+            .next(stance, action, long)
+            .is_some_and(|t| t.stance == "Upright" && t.action == long)
+    }
+
+    /// Whether a clip's root moves her, or is about to: `StaggerLong` or
+    /// another driven action. She uses no weapon the while.
+    ///
+    /// From samples: `StaggerLong`'s second to fifth words are `FALSE` in
+    /// the human state table, and it has no transition to a grab, a bash,
+    /// a reload or the detonator. From the 360 code: the player control
+    /// takes the buttons of her weapons only in an action whose third word
+    /// (+0x1E) is `TRUE` (`Player_OnFootUse` 0x824333E0), and going into
+    /// one where it is not stops the weapon in use (0x82280FF8 calls
+    /// `Weapon_StopFire` 0x822832F8).
+    pub fn moved_by_a_clip(&self) -> bool {
+        let pending = self
+            .stagger_pending
+            .is_some_and(|(.., driven)| driven != m2_assets::animation_table::Driven::No);
+        self.driven.is_some() || pending
     }
 
     fn takes_off(&mut self, pressed: bool, bashing: bool) -> bool {
@@ -3885,7 +3979,7 @@ impl Player {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     // `Subdue_Start` (0x8225BE88): she stands 1 m clear of the one she
     // subdues, facing them; without her clip there is no clip time, and
     // carrying someone she can't.
@@ -5334,6 +5428,317 @@ mod tests {
         assert!(!action_done(0.80, 0.87));
         assert!(!action_done(0.86, 0.87));
         assert!(action_done(0.87, 0.87));
+    }
+
+    /// The human state table's rows a blast's stagger is looked up in:
+    /// `StaggerLong` from standing, firing and reloading, and actions
+    /// without it.
+    fn stagger_states() -> m2_assets::human_states::HumanStates {
+        use m2_assets::human_states::{Action, HumanStates, Stance, Transition};
+        let action = |name: &str, to: Option<(&str, &str)>| Action {
+            name: name.to_owned(),
+            flag_0x21: true,
+            transitions: to
+                .into_iter()
+                .map(|(message, action)| Transition {
+                    message: message.to_owned(),
+                    stance: "Upright".to_owned(),
+                    action: action.to_owned(),
+                    unk_0x0c: 0,
+                })
+                .collect(),
+            ..Action::default()
+        };
+        let long = Some(("StaggerLong", "StaggerLong"));
+        HumanStates {
+            stances: vec![Stance {
+                name: "Upright".to_owned(),
+                actions: vec![
+                    action("Idle", long),
+                    action("ReloadIdle", long),
+                    action("StaggerLong", None),
+                    action("GrabGrenade", None),
+                    action("HoldGrenade", Some(("StaggerLong", "ThrowGrenadeIdle"))),
+                    action("ThrowGrenadeIdle", None),
+                    action("MeleeBash", None),
+                    action("EquipRightIdle", None),
+                    action("JumpLandStationary", None),
+                ],
+            }],
+            ..HumanStates::default()
+        }
+    }
+
+    /// Her on the floor, with standing, walking and raised-gun clips and a
+    /// `StaggerLong` clip for each direction (the last four), whose root
+    /// goes 1.7 m back. Clip 3 is a reload's.
+    pub(crate) fn stagger_scene() -> (Physics, Player) {
+        use m2_assets::Transform;
+        use m2_assets::animation::Clip;
+        let skeleton = m2_engine::Skeleton {
+            name_hashes: vec![10],
+            parents: vec![None],
+            rest: vec![m2_engine::anim::Local {
+                translation: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            }],
+            inverse_bind: vec![m2_math::glam::Mat4::IDENTITY],
+        };
+        let clip = |hash, seconds: f32, back: f32| {
+            let at = |z: f32| {
+                vec![Transform {
+                    translation: Vec3::new(0.0, 0.0, z).into(),
+                    ..Transform::default()
+                }]
+            };
+            let c = Clip::from_frames(seconds, vec![10], &[at(0.0), at(-back)]);
+            m2_engine::BoundClip::bind(hash, c, &skeleton).expect("binds")
+        };
+        let mut rig = crate::npc::tests::rig();
+        rig.clips = std::sync::Arc::new(vec![
+            clip(1, 0.8, 0.0),
+            clip(2, 0.8, 0.0),
+            clip(3, 0.8, 0.0),
+            clip(4, 2.0, 0.0),
+            clip(5, 0.934, 1.7),
+            clip(6, 1.068, 1.7),
+            clip(7, 1.034, 1.7),
+            clip(8, 1.168, 1.7),
+        ]);
+        rig.skeleton = std::sync::Arc::new(skeleton);
+        rig.layers = Some(std::sync::Arc::new(
+            m2_engine::partition::Layering::from_mask(&[true]),
+        ));
+        rig.locomotion = Some(m2_engine::Locomotion {
+            clips: [
+                (Gait::Idle, 0),
+                (Gait::Walk, 1),
+                (Gait::Run, 1),
+                (Gait::Sprint, 1),
+            ]
+            .into(),
+            forward: Vec2::Y,
+        });
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.model = Some((crate::npc::tests::empty_model(), rig));
+        p.moves = crate::held::tests::moves();
+        p.moves.states = Some(std::sync::Arc::new(stagger_states()));
+        let long = m2_engine::stagger::Stagger::Long as usize;
+        let h = &mut p.moves.held[0];
+        h.staggers[long] = [Some(4), Some(5), Some(6), Some(7)];
+        h.staggers_driven[long] = [m2_assets::animation_table::Driven::ClipFalling; 4];
+        h.upright = [Gait::Idle, Gait::Walk, Gait::Run, Gait::Sprint]
+            .map(|g| (g, false, 2))
+            .into();
+        let physics = ground();
+        for _ in 0..usize::from(SETTLED) + 30 {
+            p.update(&physics, Intent::default(), 1.0 / 60.0);
+        }
+        assert!(p.character.grounded);
+        (physics, p)
+    }
+
+    /// A grenade's blast travelling `way`.
+    pub(crate) fn blast(way: Vec3) -> m2_engine::stagger::Event {
+        m2_engine::stagger::Event {
+            direction: way,
+            direct: false,
+            melee: false,
+            key: Some(m2_engine::stagger::EXPLOSION),
+        }
+    }
+
+    /// What her body plays: the clip, and the one over her upper body.
+    fn plays(p: &Player) -> (Option<usize>, Option<usize>) {
+        let a = &p.model.as_ref().unwrap().1.animator;
+        (a.current().map(|c| c.0), a.upper())
+    }
+
+    /// A blast's stagger is on her body from the step it starts to the
+    /// clip's end, whatever she was at: standing, walking, her gun up, or
+    /// reloading, for each direction; her body goes as far as its root,
+    /// then her gait is back. The starting step went on into the gaits,
+    /// which put the pose she had back over the clip, so she slid along in
+    /// it.
+    #[test]
+    fn a_blasts_stagger_plays_to_its_end_whatever_she_was_at() {
+        let dt = 1.0 / 60.0;
+        for (what, walks, fires, reloads) in [
+            ("standing", false, false, false),
+            ("walking", true, false, false),
+            ("standing, gun up", false, true, false),
+            ("walking, gun up", true, true, false),
+            ("reloading", false, false, true),
+        ] {
+            for (way, clip) in [
+                (Vec3::NEG_Z, 4),
+                (Vec3::Z, 5),
+                (Vec3::NEG_X, 6),
+                (Vec3::X, 7),
+            ] {
+                let (physics, mut p) = stagger_scene();
+                let intent = Intent {
+                    movement: if walks { Vec2::Y } else { Vec2::ZERO },
+                    ..Intent::default()
+                };
+                p.firing = fires;
+                for _ in 0..30 {
+                    p.update(&physics, intent, dt);
+                }
+                let before = plays(&p).0;
+                assert!(before.is_some_and(|c| c < 3), "{what}: {before:?}");
+                assert_eq!(p.gun_up, fires, "{what}");
+                if reloads {
+                    p.reloading = Some((3, 0.1));
+                    p.update(&physics, intent, dt);
+                    assert_eq!(plays(&p).1, Some(3));
+                }
+                p.facing = 0.0;
+                let from = p.character.position;
+                assert!(p.stagger(&blast(way), false), "{what} {way}");
+                let length = p.model.as_ref().unwrap().1.clips[clip].info.duration;
+                let (mut steps, mut reached) = (0, 0.0);
+                loop {
+                    p.update(&physics, intent, dt);
+                    if p.driven.is_none() {
+                        break;
+                    }
+                    steps += 1;
+                    assert_eq!(plays(&p), (Some(clip), None), "{what} {way}, step {steps}");
+                    let at = p.model.as_ref().unwrap().1.animator.current().unwrap().1;
+                    assert!(at > reached, "{what} {way}: it plays on");
+                    reached = at;
+                    assert!(steps < 120, "it ends");
+                }
+                assert!(length - reached < 2.0 * dt, "{what} {way}: {reached}");
+                assert_eq!(plays(&p).0, Some(clip), "{what} {way}: its last frame");
+                let slid = (p.character.position - from).with_y(0.0).length();
+                assert!((slid - 1.7).abs() < 0.15, "{what} {way}: slid {slid}");
+                p.update(&physics, intent, dt);
+                assert_eq!(plays(&p).0, before, "{what} {way}: her gait again");
+                assert_eq!(p.reloading, None);
+            }
+        }
+    }
+
+    /// Sliding to a stop when the blast comes, the slide is over with the
+    /// stagger it leads to: once that ends she stands in her idle where it
+    /// left her, neither held in the slide's clip nor sliding on.
+    #[test]
+    fn a_slide_to_a_stop_ends_with_the_stagger() {
+        let dt = 1.0 / 60.0;
+        let (physics, mut p) = stagger_scene();
+        p.moves.held[0].run_stop = Some(3);
+        let run = Intent {
+            movement: Vec2::Y,
+            ..Intent::default()
+        };
+        for _ in 0..60 {
+            p.update(&physics, run, dt);
+        }
+        for _ in 0..3 {
+            p.update(&physics, Intent::default(), dt);
+        }
+        assert!(p.stopping.is_some() && p.run_stop.sliding.is_some());
+        assert!(p.stagger(&blast(Vec3::NEG_Z), false));
+        p.update(&physics, Intent::default(), dt);
+        while p.driven.is_some() {
+            p.update(&physics, Intent::default(), dt);
+        }
+        let at = p.character.position;
+        for _ in 0..5 {
+            p.update(&physics, Intent::default(), dt);
+        }
+        assert_eq!(plays(&p), (Some(0), None));
+        let on = p.character.position.distance(at);
+        assert!(on < 0.02, "slid on {on}");
+    }
+
+    /// Shuffling round after her aim, gun up, when the blast comes: the
+    /// shuffle is over, neither on her body in the stagger's place nor
+    /// waiting for its end.
+    #[test]
+    fn a_shuffle_round_ends_with_the_stagger() {
+        let dt = 1.0 / 60.0;
+        let (physics, mut p) = stagger_scene();
+        p.moves.held[0].upright_shuffle = [Some(3); 2];
+        p.firing = true;
+        for _ in 0..30 {
+            p.update(&physics, Intent::default(), dt);
+        }
+        p.yaw = p.facing + 1.5;
+        for _ in 0..3 {
+            p.update(&physics, Intent::default(), dt);
+        }
+        assert!(p.shuffle.is_some());
+        assert_eq!(plays(&p).0, Some(3));
+        let from = -Vec3::new(p.facing.sin(), 0.0, p.facing.cos());
+        assert!(p.stagger(&blast(from), false));
+        p.update(&physics, Intent::default(), dt);
+        assert_eq!(plays(&p), (Some(4), None));
+        assert!(p.shuffle.is_none());
+    }
+
+    /// The state table leads to `StaggerLong` from standing and reloading;
+    /// from a grab, a throw, a bash, a weapon change or a landing it does
+    /// not, nor from `StaggerLong` itself: a second blast neither moves
+    /// her nor starts the clip again. The time since the stagger began
+    /// runs on through it, so the next blast after it staggers her at
+    /// once.
+    #[test]
+    fn a_blast_staggers_her_only_from_actions_that_lead_to_it() {
+        let dt = 1.0 / 60.0;
+        type Doing = fn(&mut Player);
+        let cases: [(&str, Doing); 5] = [
+            ("grab", |p| p.grabbing = Some(0.1)),
+            ("throw", |p| p.throwing = Some(0.1)),
+            ("bash", |p| {
+                p.bashing = Some(Bash {
+                    time: 0.1,
+                    clip: 3,
+                    low: false,
+                    layered: true,
+                    moves: true,
+                });
+            }),
+            ("weapon change", |p| {
+                p.switching = Some(Switch::new(
+                    &p.moves,
+                    InHand::default(),
+                    InHand::NOTHING,
+                    false,
+                ));
+            }),
+            ("landing", |p| {
+                p.leap = Leap::Land(0.1, 3);
+                p.human.action = "JumpLandStationary".to_owned();
+            }),
+        ];
+        for (what, at_it) in cases {
+            let (_, mut p) = stagger_scene();
+            at_it(&mut p);
+            assert!(!p.stagger(&blast(Vec3::Z), false), "{what}");
+            assert_eq!(p.stagger_pending, None, "{what}");
+        }
+        let (physics, mut p) = stagger_scene();
+        assert!(p.stagger(&blast(Vec3::Z), false));
+        for _ in 0..30 {
+            p.update(&physics, Intent::default(), dt);
+        }
+        let (now, facing) = (p.driven, p.facing);
+        assert!(now.is_some());
+        assert!(!p.stagger(&blast(Vec3::X), false), "in one already");
+        assert_eq!((p.driven, p.facing, p.stagger_pending), (now, facing, None));
+        while p.driven.is_some() {
+            p.update(&physics, Intent::default(), dt);
+        }
+        // Again the moment it is over: from the clip's start, though it is
+        // the clip last played.
+        assert!(p.stagger(&blast(Vec3::Z), false));
+        p.update(&physics, Intent::default(), dt);
+        let (clip, at) = p.model.as_ref().unwrap().1.animator.current().unwrap();
+        assert!(clip == 5 && at < 0.1, "{clip} at {at}");
     }
 
     #[test]
