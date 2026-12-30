@@ -5643,8 +5643,8 @@ impl Combat {
         let on_foot = f.player.landed && f.player.driving.is_none() && self.down <= 0.0;
         // Staggering from a blast she uses none of her weapons, and a reload
         // or anything else under way with them is cut short
-        // ([`crate::player::Player::moved_by_a_clip`]).
-        let on_foot = on_foot && !f.player.moved_by_a_clip();
+        // ([`crate::player::Player::staggers_long`]).
+        let on_foot = on_foot && !f.player.staggers_long();
         // At an emplaced gun: it fires, and nothing she carries.
         let on_foot = match self.manned {
             Some(_) if f.player.driving.is_none() && self.down <= 0.0 => {
@@ -20412,6 +20412,38 @@ pub(crate) mod tests {
             dt,
         );
         assert!(player.bashing.is_some(), "free again");
+    }
+
+    /// Taking up or putting down someone she carries, her weapons and a
+    /// reload under way are as they were: only a blast's stagger holds
+    /// them back.
+    #[test]
+    fn a_carrys_clip_leaves_her_weapons_to_her() {
+        let (mut physics, mut player) = crate::player::tests::stagger_scene();
+        player.clips.bash = Some((3, 0.1));
+        assert!(player.start_driven(Some(3), false));
+        let mut combat = Combat {
+            changing: Some(0.5),
+            ..Combat::default()
+        };
+        let melee = Trigger {
+            melee: true,
+            ..Trigger::default()
+        };
+        combat.step(
+            &mut Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut People::default(),
+                vehicles: &mut Vec::new(),
+                arsenal: &Arsenal::default(),
+                explosives: &mut [],
+            },
+            melee,
+            1.0 / 60.0,
+        );
+        assert!(combat.changing.is_some(), "the reload goes on");
+        assert!(player.bashing.is_some(), "she bashes");
     }
 
     #[test]

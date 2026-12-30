@@ -551,6 +551,8 @@ pub struct Driven {
     pub start: Vec3,
     pub facing: f32,
     pub falling: bool,
+    /// A blast's stagger, not a clip the carry or the scripts have her play.
+    pub stagger: bool,
 }
 
 /// The player character.
@@ -1317,6 +1319,7 @@ impl Player {
             start: self.character.position,
             facing: self.facing,
             falling,
+            stagger: false,
         });
         true
     }
@@ -2647,6 +2650,10 @@ impl Player {
                     self.stopping = None;
                     self.run_stop = RunStop::default();
                     self.shuffle = None;
+                    // Nor does the action let a raised gun stay up (its
+                    // second word, +0x1D, is `FALSE`: 0x824333E0 lowers it).
+                    self.gun = Default::default();
+                    self.gun_up = false;
                     self.driven = Some(Driven {
                         clip,
                         hash,
@@ -2654,6 +2661,7 @@ impl Player {
                         start: self.character.position,
                         facing: self.facing,
                         falling,
+                        stagger: true,
                     });
                     self.camera(physics, dt);
                     return;
@@ -3275,8 +3283,10 @@ impl Player {
             .is_some_and(|t| t.stance == "Upright" && t.action == long)
     }
 
-    /// Whether a clip's root moves her, or is about to: `StaggerLong` or
-    /// another driven action. She uses no weapon the while.
+    /// Whether a blast's stagger (`StaggerLong`) moves her, or is about to.
+    /// She uses no weapon the while. The other driven clips, a carried
+    /// person taken up or put down, are not meant: they are left as they
+    /// were.
     ///
     /// From samples: `StaggerLong`'s second to fifth words are `FALSE` in
     /// the human state table, and it has no transition to a grab, a bash,
@@ -3285,11 +3295,11 @@ impl Player {
     /// (+0x1E) is `TRUE` (`Player_OnFootUse` 0x824333E0), and going into
     /// one where it is not stops the weapon in use (0x82280FF8 calls
     /// `Weapon_StopFire` 0x822832F8).
-    pub fn moved_by_a_clip(&self) -> bool {
+    pub fn staggers_long(&self) -> bool {
         let pending = self
             .stagger_pending
             .is_some_and(|(.., driven)| driven != m2_assets::animation_table::Driven::No);
-        self.driven.is_some() || pending
+        self.driven.is_some_and(|d| d.stagger) || pending
     }
 
     fn takes_off(&mut self, pressed: bool, bashing: bool) -> bool {
@@ -4557,6 +4567,7 @@ pub(crate) mod tests {
                 start: p.character.position,
                 facing: 0.0,
                 falling: false,
+                stagger: false,
             });
             let dt = 1.0 / 30.0;
             let mut steps = 0;
@@ -5616,6 +5627,8 @@ pub(crate) mod tests {
                 let slid = (p.character.position - from).with_y(0.0).length();
                 assert!((slid - 1.7).abs() < 0.15, "{what} {way}: slid {slid}");
                 p.update(&physics, intent, dt);
+                // A gun that was up was lowered by the stagger; the trigger
+                // still held raises it again.
                 assert_eq!(plays(&p).0, before, "{what} {way}: her gait again");
                 assert_eq!(p.reloading, None);
             }
@@ -5678,6 +5691,45 @@ pub(crate) mod tests {
         p.update(&physics, Intent::default(), dt);
         assert_eq!(plays(&p), (Some(4), None));
         assert!(p.shuffle.is_none());
+    }
+
+    /// The stagger lowers a raised gun: the trigger let go, she stands with
+    /// it down afterwards, though it would still be up by its own clock.
+    #[test]
+    fn the_stagger_lowers_a_raised_gun() {
+        let dt = 1.0 / 60.0;
+        let (physics, mut p) = stagger_scene();
+        p.firing = true;
+        for _ in 0..30 {
+            p.update(&physics, Intent::default(), dt);
+        }
+        p.firing = false;
+        p.update(&physics, Intent::default(), dt);
+        assert!(p.gun_up, "up by its clock");
+        assert!(p.stagger(&blast(Vec3::Z), false));
+        p.update(&physics, Intent::default(), dt);
+        assert!(!p.gun_up);
+        while p.driven.is_some() {
+            p.update(&physics, Intent::default(), dt);
+        }
+        p.update(&physics, Intent::default(), dt);
+        assert!(!p.gun_up);
+        assert_eq!(plays(&p).0, Some(0), "her gun down");
+    }
+
+    /// A clip the carry has her play is no stagger: it keeps no weapon from
+    /// her ([`Player::staggers_long`]). A blast does not stagger her out of
+    /// it (no `Carrying` action has a stagger to go to).
+    #[test]
+    fn a_carrys_clip_is_not_a_stagger() {
+        let (_, mut p) = stagger_scene();
+        assert!(p.start_driven(Some(3), false));
+        assert!(!p.staggers_long());
+        assert!(!p.stagger(&blast(Vec3::Z), false));
+        assert!(!p.staggers_long());
+        let (_, mut p) = stagger_scene();
+        assert!(p.stagger(&blast(Vec3::Z), false));
+        assert!(p.staggers_long(), "from the blast on");
     }
 
     /// The state table leads to `StaggerLong` from standing and reloading;

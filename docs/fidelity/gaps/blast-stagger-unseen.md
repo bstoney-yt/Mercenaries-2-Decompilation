@@ -22,6 +22,7 @@ clip on the body in the stagger's first step.
 | The clips last 0.93 s (front), 1.07 s (back), 1.03 s (left) and 1.17 s (right) at rate 1 | Recovered data: the clips' own lengths |
 | It starts from standing or moving (`Idle`), `FireWeapon`, the reloads and `RunStop`. The message does nothing in a grab, a throw, a bash, a weapon change, a weapon pickup, the detonator, a landing, a fall's impact, or in `StaggerLong` itself | Recovered data: the human state table |
 | No moving and no weapons while it lasts | Recovered data: all its flags are `FALSE`. Recovered code: +0x21 (0x82178630) for the move; +0x1E for the weapon buttons (`Player_OnFootUse` 0x824333E0) and for stopping the weapon in use (0x82280FF8) |
+| A raised gun is lowered as it starts | Recovered data: its second word is `FALSE`. Recovered code: +0x1D, read by 0x824333E0 |
 | A car's blast 3.2 m off: `StaggerLong` from 0.24 s to 1.16 s, 1.72 m slid, no change of height, no ragdoll. At 6.4 m: 1.70 m in 1.08 s | Measured in Xenia (runs reported with the task, as Mattias or Jennifer) |
 
 ## What was changed
@@ -30,7 +31,10 @@ clip on the body in the stagger's first step.
   the slide to a stop or the shuffle round it cut short is over.
 - A blast staggers only from the actions the state table leads from. Before,
   one in the middle of a throw or a bash moved the player too.
-- No weapon, grenade, bash or reload while it lasts.
+- No weapon, grenade, bash or reload while it lasts, and a raised gun is down
+  afterwards. This is for the stagger alone.
+- No stagger while a clip takes up or puts down a carried person: no
+  `Carrying` action has a transition to one (recovered data).
 - A blast right after a stagger starts the clip again; the 0.25 s are counted
   from the stagger's start, not from its end.
 
@@ -47,6 +51,9 @@ clip on the body in the stagger's first step.
   `InAir` `Fall`. Ours falls with the clip playing on to its end.
 - **Bashes.** The state table bars the other two staggers from most of the
   same actions. That is not applied to a bash that lands on the player.
+- **Weapons while taking up or putting down a carried person.** Ours allows
+  them, as before; not changed here. The third word of `Carrying` `Pickup` is
+  `FALSE` too, so the original likely does not. `Drop` was not read.
 - Not measured in the original: a hand grenade, Chris, and a stagger while
   walking, firing or reloading. Those rest on the tables.
 - 0x82179958 gives a 3 s knockdown from a body's own physics step. Whether it
