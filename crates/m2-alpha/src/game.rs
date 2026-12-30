@@ -5552,8 +5552,7 @@ impl Game {
         // clouds.
         if let Some(world) = &self.scene.world {
             if let Some(a) = world.index.atmosphere {
-                let now = self.sky.current(&a);
-                now.apply(&mut view.lighting);
+                let now = self.sky.apply(&a, &mut view.lighting);
                 // `M2_ATMO_TRACE=on` logs the light about every half
                 // second, to follow a change between records.
                 if std::env::var("M2_ATMO_TRACE").is_ok_and(|v| v == "on") {
