@@ -2744,6 +2744,24 @@ impl ParkedVehicle {
         }
     }
 
+    /// Whether whoever rides armed seat `seat` ([`crate::combat::armed_seats`]'
+    /// index) has a weapon to fire: the seat's own, or a tank driver's
+    /// cannon. Not the driver of a jeep whose gun is its gunner's. A
+    /// vehicle whose templates link no weapon but which has a main gun
+    /// leaves that to its driver (the port's stand-in).
+    ///
+    /// From the 360 code: in a seat only the weapon the seat names counts,
+    /// for the HUD and the trigger alike (`Inventory_GetVehicleWeapon`
+    /// 0x8228EAE8, 0x8242E7A0). From the 360's templates: a gun jeep's
+    /// driver's seat names none, its gunner's does.
+    pub fn seat_fires(&self, seat: usize) -> bool {
+        if seat == 0 && (self.spec.cannon() || self.spec.armed.is_empty()) {
+            return self.spec.has_gun();
+        }
+        let name = crate::combat::armed_seats(self).get(seat).copied();
+        name.is_some_and(|name| self.spec.armed.iter().any(|m| m.seat == name))
+    }
+
     /// The weapon of hers in armed seat `seat` ([`crate::combat::armed_seats`]'
     /// index) that the HUD counts, the one the switch at `switch` picks
     /// ([`Self::switched_gun`]); with its rounds left and clip size. `None` for a tank

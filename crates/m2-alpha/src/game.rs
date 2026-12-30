@@ -4587,7 +4587,7 @@ impl Game {
                     &w.physics,
                     &self.scene.people,
                     &self.scene.vehicles,
-                    p,
+                    (p, self.combat.seat),
                     self.on_foot,
                     self.combat.manned.as_ref(),
                 )
@@ -8873,11 +8873,12 @@ fn has_driver(crew: &[(String, String)]) -> bool {
         .any(|(seat, _)| seat.to_ascii_lowercase().contains("driver"))
 }
 
-/// The point the crosshair is on: aboard a vehicle with a gun
-/// ([`m2_engine::VehicleSpec::has_gun`]) that is no wreck, at the emplaced
-/// gun she mans, or on foot with her weapons in hand.
+/// The point the crosshair is on: in a vehicle's seat (`seat`) that fires
+/// a weapon ([`ParkedVehicle::seat_fires`]), the vehicle no wreck; at the
+/// emplaced gun she mans; or on foot with her weapons in hand.
 ///
-/// From the 360 code: with no weapon in hand the reticle is told the type
+/// From the 360 code: in a seat only the seat's weapon counts, so the
+/// driver of a gun jeep has none (0x8234F338, 0x8228EAE8), and with no weapon in hand the reticle is told the type
 /// `None` (0x8234F458), which the HUD's script hides it on;
 /// `Human.DisableWeapons` (0x823252E0) leaves her none. The scripts'
 /// `Player.SetAimMode` (0x8233FEE0) stores a flag only the on-foot input was
@@ -8887,7 +8888,7 @@ fn crosshair_point(
     physics: &Physics,
     people: &crate::npc::People,
     vehicles: &[ParkedVehicle],
-    p: &Player,
+    (p, seat): (&Player, usize),
     on_foot: bool,
     manned: Option<&combat::Manned>,
 ) -> Option<Vec3> {
@@ -8897,7 +8898,7 @@ fn crosshair_point(
     match p.driving {
         Some(i) => vehicles
             .get(i)
-            .filter(|v| v.spec.has_gun() && !v.wrecked)
+            .filter(|v| v.seat_fires(seat) && !v.wrecked)
             .map(|v| Combat::aim_point(physics, people, p, v.id)),
         None if on_foot && p.landed && !p.holstered => {
             Some(Combat::aim_point(physics, people, p, None))
@@ -11527,15 +11528,18 @@ mod tests {
     /// they stand. Synthetic templates.
     #[test]
     fn a_vehicle_without_a_gun_has_no_crosshair() {
-        let db = crate::combat::tests::gun_templates(&[
+        let mut db = crate::combat::tests::gun_templates(&[
             ("Jeep Gun", 1, Some(600.0), true),
             ("Jeep Softtop", 1, None, false),
             ("Tank (Bare)", 2, None, false),
             ("Tank (Full)", 2, Some(45.0), true),
         ]);
+        let gun = crate::combat::tests::gun(1, 300, false);
+        db.arms.weapons.insert(1, gun);
         for (kind, label, model, shown) in [
             ("car", "Jeep Softtop", 1, false),
-            ("car", "Jeep Gun", 1, true),
+            // Its gun is its gunner's (playtest item 31).
+            ("car", "Jeep Gun", 1, false),
             ("tank", "Tank (Full)", 2, true),
             ("tank", "vz_veh_tank", 2, true),
             ("tank", "vz_veh_other", 3, true),
@@ -11551,13 +11555,15 @@ mod tests {
             let mut p = Player::new(0.0, 0.0, 0.0, None);
             let people = crate::npc::People::default();
             let at = |v: &[ParkedVehicle], p: &Player, on_foot| {
-                super::crosshair_point(&physics, &people, v, p, on_foot, None)
+                super::crosshair_point(&physics, &people, v, (p, 0), on_foot, None)
             };
             p.landed = true;
             assert!(at(&vehicles, &p, true).is_some(), "on foot");
             assert!(at(&vehicles, &p, false).is_none(), "flying the camera");
             p.driving = Some(0);
             assert_eq!(at(&vehicles, &p, true).is_some(), shown, "{label}");
+            let gunner = super::crosshair_point(&physics, &people, &vehicles, (&p, 1), true, None);
+            assert_eq!(gunner.is_some(), label == "Jeep Gun", "{label}'s gunner");
             vehicles[0].wrecked = true;
             assert!(at(&vehicles, &p, true).is_none(), "{label} wrecked");
         }
@@ -11578,7 +11584,7 @@ mod tests {
         // It turns no further than 0.1 rad off +x; she looks along +z.
         m.facing = std::f32::consts::FRAC_PI_2;
         m.yaw = (-0.1, 0.1);
-        let at = |p: &Player, m| super::crosshair_point(&physics, &people, &[], p, true, m);
+        let at = |p: &Player, m| super::crosshair_point(&physics, &people, &[], (p, 0), true, m);
         let aimed = at(&p, Some(&m)).expect("a reticle at the gun");
         let along = (aimed - m.pivot).normalize();
         assert!(along.x > 0.9, "along the gun: {along}");

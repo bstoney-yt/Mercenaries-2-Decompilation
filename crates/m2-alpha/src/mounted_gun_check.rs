@@ -365,3 +365,22 @@ pub(crate) fn manned(template: u32, weapon: WeaponSpec, hardpoint: u32) -> Manne
         turret: None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// The check's own firing, on made-up guns of the original's rates: it
+    /// passes one, and not a gun whose clip isn't its record's.
+    #[test]
+    fn the_check_fires_each_gun_empty_at_its_rate() {
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let index = m2_engine::world::WorldIndex::default();
+        scene.world = Some(m2_engine::World::by_hand(index).unwrap());
+        let mut gun = crate::combat::tests::gun(1, 50, false);
+        let mut game = super::game(scene, &gun);
+        for (rate, clip, good) in [(200.0, 50, true), (450.0, 300, true), (200.0, 0, false)] {
+            (gun.rate_of_fire, gun.clip) = (rate, clip);
+            assert_eq!(super::empties(&mut game, &gun), good, "{rate} {clip}");
+        }
+    }
+}
