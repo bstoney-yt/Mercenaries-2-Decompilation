@@ -80,6 +80,7 @@ use m2_assets::flash::avm1::Value;
 
 use crate::input::Control;
 use crate::keytable::{KeyTable, ROWS, Slot};
+use crate::local_time::Zone;
 use crate::pad::Button;
 use crate::padtable::{PAD_NAME, PadTable};
 
@@ -102,9 +103,10 @@ pub type Call = (&'static str, Vec<Value>);
 /// texts ("Any unsaved mission progress will be lost..."), which the Beta
 /// showed before.
 ///
+/// The table's one-button box is [`AUTOSAVE_BOX`].
+///
 /// Left out, as online only: the table's `kickPlayer` box ("Are you sure
-/// you want to kick the remote player ?", 2bc63a69), a one-button NOTICE
-/// box (1a7c4871, its command not identified), and Quit's other form: the
+/// you want to kick the remote player ?", 2bc63a69), and Quit's other form: the
 /// same text, but the box is named `clientQuitPrompt` (0x820DAA74) when
 /// two flags of the game state (+0x5383 and +0x5381) are both set (by its
 /// name a co-op client's quit, inferred); offline it is `messageQuitGame`.
@@ -119,6 +121,17 @@ const BOXES: [(&str, &str, &str); 5] = [
 const TITLE: &str = "[0x9b476854]";
 const YES: &str = "[0xaf4b6e11]";
 const NO: &str = "[0xc9a7eabd]";
+/// The box for picking the autosave's slot to save over, which can't be:
+/// its command, title, text and one button. From the 360's data: the
+/// movie's `saveGameMessage` asks for it, in place of the overwrite
+/// question, when the slot's `AutoSave` is set. From the 360 code: the box
+/// table (0x8237D310) has it under that command's hash (ae492f15).
+const AUTOSAVE_BOX: [&str; 4] = [
+    "messageCantOverwriteAutosave",
+    "[0x1a7c4871]",
+    "[0xfe387fdb]",
+    "[0x4c75712e]",
+];
 
 /// The player's settings as the menu shows them: sliders 0 to 100.
 ///
@@ -473,6 +486,8 @@ pub struct Native {
     /// are kept.
     video: Video,
     wide: bool,
+    /// The autosave's notice ([`AUTOSAVE_BOX`]) is up.
+    autosave_box: bool,
 }
 
 impl Native {
@@ -513,6 +528,7 @@ impl Native {
     /// A movie (re)started: it is set up again.
     pub fn reset(&mut self) {
         self.set_up = false;
+        self.autosave_box = false;
         self.pending.clear();
         self.table.stop_waiting(&mut self.news);
         self.joy.stop_waiting(&mut self.news);
@@ -541,9 +557,25 @@ impl Native {
             self.table = KeyScreen::new(settings.keys.clone());
             calls.extend(self.table.fill());
             self.joy = JoyScreen::new(settings.pad_table);
+        } else if settings.saves != self.settings.saves {
+            // A game saved from the menu: its list again, which the movie
+            // shows at once if its save or load screen is up
+            // (`refreshSaveLoadgames`). From the 360 code: a save done in
+            // the Pause state tells the movie them all again too
+            // (0x8239BE98, 0x8239BA58, 0x8237E2F0).
+            self.settings.saves.clone_from(&settings.saves);
+            calls.extend(self.save_calls());
         }
         calls.append(&mut self.pending);
         calls
+    }
+
+    /// The saves, into the movie's list: emptied, then each.
+    fn save_calls(&self) -> Vec<Call> {
+        let saves = self.settings.saves.iter();
+        std::iter::once(("clearSaveGames", Vec::new()))
+            .chain(saves.map(|s| ("addSaveGame", save_args(s))))
+            .collect()
     }
 
     /// What play should do, since last asked.
@@ -727,11 +759,7 @@ impl Native {
                 let _perform = parts.next();
                 let what = parts.next().unwrap_or("").trim().to_owned();
                 if what == "listLoadGame" {
-                    self.pending.push(("clearSaveGames", Vec::new()));
-                    let saves = self.settings.saves.clone();
-                    for s in &saves {
-                        self.pending.push(("addSaveGame", save_args(s)));
-                    }
+                    self.pending.extend(self.save_calls());
                 }
                 self.pending
                     .push(("preopComplete", vec![Value::Bool(true), text(&what)]));
@@ -747,6 +775,32 @@ impl Native {
             }
             // The profile is play's settings file, written as they change.
             "onlineSetParameters" => true,
+            c if c == AUTOSAVE_BOX[0] => {
+                let [name, title, body, button] = AUTOSAVE_BOX;
+                self.autosave_box = true;
+                // One button, and no cancel (0x8237B618).
+                self.pending.push((
+                    "onlineMessage",
+                    vec![
+                        text(title),
+                        text(body),
+                        Value::Number(1.0),
+                        text(button),
+                        text(""),
+                        text(name),
+                        Value::Bool(false),
+                    ],
+                ));
+                true
+            }
+            // Its button: the movie closes a one-button box itself only on
+            // its test path, and leaves it to the engine otherwise (from
+            // the 360's movie).
+            "messageButton" if self.autosave_box => {
+                self.autosave_box = false;
+                self.pending.push(("onlineMessageClose", Vec::new()));
+                true
+            }
             _ => match BOXES.iter().find(|(name, ..)| *name == command) {
                 Some((name, title, body)) => {
                     // As its test path: onlineMessage(title, text, 2,
@@ -1230,10 +1284,14 @@ impl Settings {
 }
 
 /// `secs` since 1970 (UTC) as the save screen writes a save's time:
-/// `"HH:MM:SS | MM/DD/YYYY"` (the movie's test path's form).
-pub fn timestamp(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rest = secs % 86_400;
+/// `"HH:MM:SS | MM/DD/YYYY"` (the movie's test path's form), on the
+/// player's clock. From the 360 code: `Save_FormatTime` (0x8239E8D0)
+/// writes local time too, daylight time as it was at that moment
+/// ([`crate::local_time`]); its form is another (`MM/DD/YY HH:MM:SS`).
+pub fn timestamp(secs: u64, zone: Zone) -> String {
+    let local = (secs as i64).saturating_add(zone(secs));
+    let days = local.div_euclid(86_400);
+    let rest = local.rem_euclid(86_400);
     // Days to a civil date (Howard Hinnant's algorithm).
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -1838,10 +1896,99 @@ mod tests {
 
     #[test]
     fn save_times_read_as_the_movie_writes_them() {
-        assert_eq!(timestamp(0), "00:00:00 | 01/01/1970");
+        let utc: Zone = |_| 0;
+        assert_eq!(timestamp(0, utc), "00:00:00 | 01/01/1970");
         // 2026-10-16 12:07:53 UTC.
-        assert_eq!(timestamp(1_792_152_473), "12:07:53 | 10/16/2026");
-        assert_eq!(timestamp(951_782_400), "00:00:00 | 02/29/2000");
+        assert_eq!(timestamp(1_792_152_473, utc), "12:07:53 | 10/16/2026");
+        assert_eq!(timestamp(951_782_400, utc), "00:00:00 | 02/29/2000");
+    }
+
+    /// The reported save (02:52:13 on the 30th, UTC) reads 21:52:13 on the
+    /// 29th, and summer ones by daylight time, up to and from its change.
+    #[test]
+    fn save_times_are_on_the_players_clock() {
+        for (secs, reads) in [
+            (1_798_599_133, "21:52:13 | 12/29/2026"),
+            (1_782_876_600, "23:30:00 | 06/30/2026"),
+            (1_793_512_799, "01:59:59 | 11/01/2026"),
+            (1_793_512_800, "01:00:00 | 11/01/2026"),
+            (1_798_779_600, "00:00:00 | 01/01/2027"),
+            (1_798_779_599, "23:59:59 | 12/31/2026"),
+        ] {
+            assert_eq!(timestamp(secs, crate::local_time::eastern_2026), reads);
+        }
+        // East of UTC the date runs ahead.
+        assert_eq!(
+            timestamp(1_798_749_000, |_| 9 * 3600 + 1800),
+            "06:00:00 | 01/01/2027"
+        );
+        // Before 1970 there.
+        assert_eq!(timestamp(0, |_| -3600), "23:00:00 | 12/31/1969");
+    }
+
+    fn slot(number: u32, auto: bool) -> SaveEntry {
+        SaveEntry {
+            number,
+            timestamp: "12:00:00 | 10/16/2026".into(),
+            character: 1,
+            money: 0.0,
+            fuel: 0.0,
+            played: String::new(),
+            last_contract: String::new(),
+            auto,
+            percent: 0.0,
+        }
+    }
+
+    /// Saved from the menu, the slot is in the movie's list without the
+    /// screen being left and opened again; nothing new, nothing told.
+    #[test]
+    fn a_new_save_is_listed_at_once() {
+        let mut n = Native::default();
+        let mut s = Settings::default();
+        s.saves.push(slot(0, true));
+        n.calls(&s);
+        assert!(names(n.calls(&s)).is_empty());
+        s.saves.push(slot(2, false));
+        let calls = n.calls(&s);
+        assert_eq!(texts(&calls[2])[0], "2");
+        assert_eq!(
+            names(calls),
+            ["clearSaveGames", "addSaveGame", "addSaveGame"]
+        );
+        assert!(names(n.calls(&s)).is_empty());
+        // The same slot saved again: its new time.
+        s.saves[1].timestamp = "12:05:00 | 10/16/2026".into();
+        assert_eq!(texts(&n.calls(&s)[2])[1], "12:05:00 | 10/16/2026");
+    }
+
+    /// Picking the autosave's slot puts its notice up, one button, which
+    /// closes it; nothing is saved. Other boxes' buttons stay the movie's.
+    #[test]
+    fn the_autosaves_slot_says_it_cant_be_saved_over() {
+        let mut n = Native::default();
+        let s = Settings::default();
+        n.calls(&s);
+        assert!(!n.command("messageButton", "1"));
+        assert!(n.command("messageCantOverwriteAutosave", "true"));
+        let calls = n.calls(&s);
+        assert_eq!(
+            texts(&calls[0]),
+            [
+                "[0x1a7c4871]",
+                "[0xfe387fdb]",
+                "1",
+                "[0x4c75712e]",
+                "",
+                "messageCantOverwriteAutosave",
+                "false"
+            ]
+        );
+        assert_eq!(names(calls), ["onlineMessage"]);
+        assert!(n.command("messageButton", "1"));
+        assert_eq!(names(n.calls(&s)), ["onlineMessageClose"]);
+        assert!(!n.command("messageButton", "1"));
+        assert_eq!(n.take_news(), News::default());
     }
 
     #[test]
