@@ -396,6 +396,9 @@ struct Asleep {
     /// Whom they were made as ([`People::who`]).
     kind: usize,
     soldier: bool,
+    /// Asleep while she passed for one of their faction: they stood down
+    /// for that alone, if their faction fights her once she no longer does.
+    fooled: bool,
     /// Which of their spawner's list they are ([`Who::Kind`]).
     listed: Option<usize>,
     post_at: Option<Vec3>,
@@ -8482,6 +8485,9 @@ impl People {
     /// relation to the player's vehicle (0x822D57A8), read in place of its own
     /// feeling (0x822CED18), and drops a target that relation does not let it
     /// attack (0x822E0D68). Its own feeling is kept and counts again after.
+    /// Left out: there one who already had her as a person for a target, with
+    /// her in a zone of his faction, keeps it a while
+    /// (`docs/fidelity/gaps/provoked-faction-and-disguise.md`).
     fn passes_for(&self, f: &str) -> bool {
         self.disguised_as == Some(f)
     }
@@ -12900,6 +12906,7 @@ impl People {
         let following = &self.following;
         let view = self.view.as_ref();
         let mut walkers_taken = 0;
+        let passes_for = self.disguised_as;
         // Going to sleep: past their wake radius and the margin.
         let asleep = &mut self.asleep;
         let sleeps = |n: &Npc| {
@@ -12963,6 +12970,7 @@ impl People {
                             hp: n.hp,
                             kind: n.kind,
                             soldier: n.soldier,
+                            fooled: n.faction.is_some() && n.faction == passes_for,
                             listed: n.listed_spawn,
                             post_at: n.post_at,
                             subdued: n.down == Some(Down::Subdued),
@@ -13013,7 +13021,6 @@ impl People {
         // One the scripts made a mission's target after they stood (a
         // guard whose objective comes later) fights from then on; one she
         // passes for, once she no longer does.
-        let passes_for = self.disguised_as;
         for n in &mut self.npcs {
             if !n.soldier
                 && (n.faction.is_none() || n.faction != passes_for)
@@ -13302,10 +13309,10 @@ impl People {
             };
             // None of a faction she passes for fights her; one who went to
             // sleep while she did, and wakes when she no longer does, fights
-            // as his faction does.
+            // as his faction does. Anyone else wakes as they went to sleep.
             if let Some(f) = npc.faction {
-                npc.soldier =
-                    !self.passes_for(f) && (fights || (slept.is_some() && self.fights_for(f)));
+                npc.soldier = !self.passes_for(f)
+                    && (fights || (slept.is_some_and(|a| a.fooled) && self.fights_for(f)));
             }
             // A story character the layers place is the scripts': where
             // they are put, they stay.
@@ -14651,6 +14658,32 @@ pub(crate) mod tests {
         people.set_disguise(None);
         at(&mut people, 0.0);
         assert!(people.npcs[0].soldier);
+    }
+
+    // Asleep with no disguise about, he wakes as he went to sleep, whatever
+    // his faction makes of her by then.
+    #[test]
+    fn one_who_slept_with_no_disguise_wakes_as_he_was() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.set_hostile(HashSet::new());
+        let spawns = [SpawnPoint {
+            template: Some("OC Soldier".into()),
+            ai: Some(AiProfile::default()),
+            model: Some(0x0d0b),
+            ..spawn(5, "OC Soldier 0x0011055e", 10.0)
+        }];
+        let mut at = |people: &mut People, x: f32| {
+            people.update(&mut physics, &spawns, Vec3::X * x, None, 1.0 / 60.0);
+        };
+        at(&mut people, 0.0);
+        people.add_kind(kind("OC Soldier", true));
+        at(&mut people, 0.0);
+        assert!(!people.npcs[0].soldier);
+        at(&mut people, 5000.0);
+        people.set_hostile(["Oil"].into_iter().collect());
+        at(&mut people, 0.0);
+        assert!(!people.npcs[0].soldier);
     }
 
     // `Ai.AddInfraction(her, faction, amount)` (0x822F6FB8): only those of

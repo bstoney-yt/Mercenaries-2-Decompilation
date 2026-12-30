@@ -8793,9 +8793,10 @@ impl Combat {
             };
             let centre = body.transform_point3(Vec3::Y);
             let seats = armed_seats(v);
+            let fights_her = f.people.fights_for(side);
             let her = self
                 .target(f.player, true)
-                .filter(|_| f.people.fights_for(side))
+                .filter(|_| fights_her)
                 .map(|at| (crate::npc::HER, at, f.people.seen_at()));
             for (seat, &mount) in seats.iter().enumerate() {
                 let v = &f.vehicles[i];
@@ -8826,7 +8827,24 @@ impl Combat {
                 let aim_ai = m.weapon.aim_ai;
                 let (speed, fall) = (m.weapon.ammo.velocity, m.weapon.ammo.gravity);
                 let aimer = v.spec.aimer_of_seat(mount);
+                // What it is ordered at ([`crate::orders`]), if anything.
+                let g = v.guid.or(v.spot.map(|s| s.0));
+                let told = g.and_then(|g| self.ordered.get(&g)).and_then(|o| {
+                    let its = |t: &&crate::orders::Target| {
+                        t.seat.map_or(t.driver && seat == 0, |s| s == mount)
+                    };
+                    o.iter().find(its)
+                });
                 let gun = self.crews.entry((i, seat)).or_default();
+                // She is no foe of theirs any more (disguised as one of them,
+                // say): dropped at once, not held as one out of sight is
+                // (0x822E0D68). Not where an order has them at her.
+                let on_her = gun.slot.who == Some(crate::npc::HER);
+                let ordered_at_her = told.is_some_and(|t| t.who == crate::npc::HER);
+                if on_her && !fights_her && !ordered_at_her {
+                    (gun.slot, gun.at) = Default::default();
+                    (gun.watch, gun.unseen) = Default::default();
+                }
                 gun.wait -= dt;
                 gun.cycle.tick(dt);
                 gun.clip.tick(dt);
@@ -8886,13 +8904,6 @@ impl Combat {
                     // Ordered at something ([`crate::orders`]): before a foe
                     // it sees only if the order outranks one. No look for a
                     // clear line: what it is told to hit would stop it.
-                    let g = v.guid.or(v.spot.map(|s| s.0));
-                    let told = g.and_then(|g| self.ordered.get(&g)).and_then(|o| {
-                        let its = |t: &&crate::orders::Target| {
-                            t.seat.map_or(t.driver && seat == 0, |s| s == mount)
-                        };
-                        o.iter().find(its)
-                    });
                     if let Some(t) = told
                         && (gun.at.is_none() || t.outranks_a_foe())
                         && (near..=far).contains(&t.at.distance(centre))
@@ -19994,6 +20005,68 @@ pub(crate) mod tests {
         // 24 or 25 looks held, by rounding: under 5 s, never past it.
         assert!((24..=25).contains(&held), "{held} {unseen}");
         assert!(unseen < CREW_LOST && unseen > CREW_LOST - CREW_LOOK - 1e-3);
+    }
+
+    // A crew that fights her holds its aim point for 5 s when she goes out
+    // of its sight, but lets go at once when she passes for theirs (the 360
+    // drops the target, 0x822E0D68), and goes for her again after. One a
+    // script has ordered at her is not let off.
+    #[test]
+    fn a_crew_lets_go_of_her_at_once_as_she_passes_for_theirs() {
+        let dt = 1.0 / 60.0;
+        let mut physics = ground();
+        let mut v = gunship(0.0);
+        v.spec.kind = "car".into();
+        v.spec.tuning.gun = None;
+        v.spec.armed.remove(0);
+        v.spec.armed[0].priority = 0;
+        v.spec.armed[0].weapon.aim_ai = 15f32.to_radians();
+        v.crew = vec![("seat_driver".into(), "VZ Soldier".into())];
+        v.guid = Some(9);
+        v.id = Some(physics.add_vehicle(&v.spec, Vec3::new(0.0, 0.1, 0.0), 0.0));
+        physics.step(dt);
+        let mut vehicles = vec![v];
+        let mut player = Player::new(0.0, 60.0, 0.0, None);
+        let mut people = People::default();
+        for _ in 0..3 {
+            player.update(&physics, Default::default(), dt);
+        }
+        let mut c = Combat::default();
+        let arsenal = Arsenal::default();
+        // Rounds fired in 4 s, less than a crew holds an aim point for, and
+        // whether it has her as its foe after.
+        let mut run = |c: &mut Combat, disguise: Option<&'static str>| {
+            people.set_disguise(disguise);
+            let mut rounds = 0;
+            for _ in 0..240 {
+                let mut f = Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                };
+                c.crews_fire(&mut f, dt);
+                rounds += c.projectiles().count();
+                c.projectiles.clear();
+            }
+            (rounds > 0, !c.crews_on_her().is_empty())
+        };
+        assert_eq!(run(&mut c, None), (true, true));
+        assert_eq!(run(&mut c, Some("Vza")), (false, false));
+        assert_eq!(run(&mut c, None), (true, true));
+        // Another army's disguise is none to them.
+        assert_eq!(run(&mut c, Some("Chi")), (true, true));
+        let order = crate::orders::Target {
+            at: Vec3::new(0.0, 1.0, 60.0),
+            who: crate::npc::HER,
+            seat: None,
+            driver: true,
+            priority: 1.0,
+        };
+        c.ordered.insert(9, vec![order]);
+        assert_eq!(run(&mut c, Some("Vza")), (true, true));
     }
 
     /// Whose gun [`mounted_spread`] has fire.
