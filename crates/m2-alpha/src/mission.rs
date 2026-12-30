@@ -1468,6 +1468,8 @@ pub struct MissionLink {
     pub sat_blip_check: Option<SatBlipCheck>,
     /// `--spawn-height-check` ([`SpawnHeightCheck`]).
     pub spawn_height_check: Option<SpawnHeightCheck>,
+    /// `--fling-check` ([`FlingCheck`]).
+    pub fling_check: Option<FlingCheck>,
     /// `--credits-check` ([`CreditsCheck`]).
     pub credits_check: Option<CreditsCheck>,
     /// The face rigs and sets read, and the sets the scripts mounted
@@ -1802,6 +1804,7 @@ impl MissionLink {
             part_destroy_check: None,
             sat_blip_check: None,
             spawn_height_check: None,
+            fling_check: None,
             credits_check: None,
             prop_nodes: HashMap::new(),
             faces: Default::default(),
@@ -4333,6 +4336,9 @@ impl MissionLink {
             check.tick(game, mission, dt);
         }
         if let Some(check) = &mut self.spawn_height_check {
+            check.tick(game, mission, dt);
+        }
+        if let Some(check) = &mut self.fling_check {
             check.tick(game, mission, dt);
         }
         if let Some(check) = &mut self.credits_check {
@@ -9021,6 +9027,171 @@ impl SpawnHeightCheck {
             }
         } else if self.t > SPAWN_HEIGHT_WAIT {
             self.fail("the helicopter never came up in the scene");
+        }
+    }
+
+    /// The run ended: one with no verdict fails.
+    pub fn finish(&mut self) {
+        if !self.done {
+            self.fail(&format!(
+                "the run ended at {:.1} s of play, before a verdict",
+                self.t
+            ));
+        }
+    }
+}
+
+/// `--fling-check`: the four cars of the weapons wager's recoilless rifle
+/// part, made as its script makes them (`Pg.Spawn(<template>, x, y, z)`),
+/// but on the ground round her ([`FLING_ROUND`]), all at once, two seconds
+/// into play. Prints `fling-check: PASS` when each is first seen moving within
+/// [`FLING_SLACK`] of its template's launch velocity and rises at least
+/// [`FLING_RISE`] within [`FLING_WATCH`], else `fling-check: FAIL <why>`.
+#[derive(Debug, Default)]
+pub struct FlingCheck {
+    t: f32,
+    /// Each car made, in [`FLUNG`]'s order.
+    cars: Vec<FlungCar>,
+    done: bool,
+}
+
+#[derive(Debug)]
+struct FlungCar {
+    guid: u32,
+    /// Where and how fast it was first seen, at what time, and the highest
+    /// it has been since.
+    first: Option<(Vec3, Vec3, f32)>,
+    top: f32,
+}
+
+/// The wager's flung cars: template, where its script makes it, and how
+/// fast its template sends it off. From the scripts: PmcCon031's `_SpawnCar`
+/// (places). From samples: the templates' `InitialVelocity`
+/// `LinearVelocityLocalSpace`, m/s, here also the world's, since the script
+/// gives no yaw.
+const FLUNG: [(&str, Vec3, Vec3); 4] = [
+    (
+        "L300 (Fling Forward)",
+        Vec3::new(2759.98, -14.32, -867.99),
+        Vec3::new(0.0, 20.0, 17.0),
+    ),
+    (
+        "R90 (Fling Right)",
+        Vec3::new(2821.72, -14.03, -838.66),
+        Vec3::new(-15.0, 15.0, 10.0),
+    ),
+    (
+        "R90 (Fling Left)",
+        Vec3::new(2688.67, -14.32, -809.67),
+        Vec3::new(15.0, 20.0, 0.0),
+    ),
+    (
+        "L300 (Fling Backward)",
+        Vec3::new(2773.62, -21.57, -710.31),
+        Vec3::new(-5.0, 18.0, -20.0),
+    ),
+];
+/// How far off its launch velocity a car may be first seen, m/s; how high
+/// it must rise and within how long, metres and seconds; and how long all
+/// of it may take, seconds of play (test limits).
+const FLING_SLACK: f32 = 3.0;
+const FLING_RISE: f32 = 6.0;
+const FLING_WATCH: f32 = 1.5;
+const FLING_WAIT: f32 = 120.0;
+/// Where round her `--fling-check` makes [`FLUNG`]'s cars (x, z), metres:
+/// each flies away from her (a test's choice). The wager's own places are
+/// too far from any contract the check can be run in.
+const FLING_ROUND: [(f32, f32); 4] = [(0.0, 25.0), (-25.0, 0.0), (25.0, 0.0), (0.0, -25.0)];
+
+impl FlingCheck {
+    fn fail(&mut self, why: &str) {
+        self.done = true;
+        eprintln!("fling-check: FAIL {why}");
+    }
+
+    fn tick(&mut self, game: &Game, mission: &mut m2_game::mission::Mission, dt: f32) {
+        if self.done {
+            return;
+        }
+        self.t += dt;
+        if self.cars.is_empty() {
+            let her = (mission.world().borrow().objects.get(&PLAYER)).map(|o| *o.position);
+            let (Some(her), Some(world)) =
+                (her.filter(|_| self.t > 2.0), game.scene.world.as_ref())
+            else {
+                return;
+            };
+            let ground = world.physics.ground_snapshot();
+            let places = FLING_ROUND.map(|(x, z)| {
+                let (x, z) = (her[0] + x, her[2] + z);
+                Some(Vec3::new(x, ground.height(x, z)? + 0.3, z))
+            });
+            if places.iter().any(Option::is_none) {
+                if self.t > FLING_WAIT {
+                    self.fail("no ground round her");
+                }
+                return;
+            }
+            eprintln!("fling-check: she is at {:.1}", Vec3::from(her));
+            for ((template, _, _), at) in FLUNG.into_iter().zip(places.into_iter().flatten()) {
+                let Some(guid) = mission.spawn(template, at.to_array()) else {
+                    self.fail(&format!("Pg.Spawn gave no {template}"));
+                    return;
+                };
+                self.cars.push(FlungCar {
+                    guid,
+                    first: None,
+                    top: f32::NEG_INFINITY,
+                });
+            }
+            return;
+        }
+        let Some(world) = game.scene.world.as_ref() else {
+            return;
+        };
+        for (car, (template, _, _)) in self.cars.iter_mut().zip(FLUNG) {
+            let id = (game.scene.vehicles.iter())
+                .find(|v| v.guid == Some(car.guid))
+                .and_then(|v| v.id);
+            let Some((id, m)) = id.and_then(|id| Some((id, world.physics.vehicle_transform(id)?)))
+            else {
+                continue;
+            };
+            let (at, v) = (m.w_axis.truncate(), world.physics.vehicle_velocity(id));
+            if car.first.is_none() {
+                eprintln!("fling-check: {template} first seen at {at:.2}, going {v:.2} m/s");
+            }
+            let &mut (_, _, from) = car.first.get_or_insert((at, v, self.t));
+            if self.t - from <= FLING_WATCH {
+                car.top = car.top.max(at.y);
+            }
+        }
+        let watched = (self.cars.iter())
+            .all(|c| (c.first).is_some_and(|(_, _, from)| self.t - from > FLING_WATCH));
+        if !watched {
+            if self.t > FLING_WAIT {
+                self.fail("not all four cars came up in the scene");
+            }
+            return;
+        }
+        let mut off = Vec::new();
+        for (car, (template, _, want)) in self.cars.iter().zip(FLUNG) {
+            let Some((at, v, _)) = car.first else {
+                continue;
+            };
+            let rose = car.top - at.y;
+            eprintln!("fling-check: {template} rose {rose:.1} m in {FLING_WATCH} s");
+            if v.distance(want) > FLING_SLACK || rose < FLING_RISE {
+                off.push(format!(
+                    "{template} went off at {v:.1} m/s, not {want:.1}, and rose {rose:.1} m"
+                ));
+            }
+        }
+        if off.is_empty() {
+            self.done = true;
+            eprintln!("fling-check: PASS all four cars fly off at their templates' speeds");
+        } else {
+            self.fail(&off.join("; "));
         }
     }
 
@@ -18699,6 +18870,13 @@ mod tests {
     #[test]
     fn a_spawn_height_check_without_a_verdict_fails_at_the_end() {
         let mut check = SpawnHeightCheck::default();
+        check.finish();
+        assert!(check.done, "a run with no verdict ends failed");
+    }
+
+    #[test]
+    fn a_fling_check_without_a_verdict_fails_at_the_end() {
+        let mut check = FlingCheck::default();
         check.finish();
         assert!(check.done, "a run with no verdict ends failed");
     }

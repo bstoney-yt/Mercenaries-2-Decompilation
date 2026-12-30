@@ -692,6 +692,9 @@ struct Options {
     /// `--spawn-height-check`: the height the scripts' pursuit helicopters
     /// start at ([`mission::SpawnHeightCheck`]).
     spawn_height_check: bool,
+    /// `--fling-check`: the weapons wager's flung cars leave the ground at
+    /// their templates' speeds ([`mission::FlingCheck`]).
+    fling_check: bool,
     /// `--check-shots <s>,<s>...` with `--screenshot` on foot: the scene
     /// is pictured at those seconds in too (`<out>-at<s>.ppm`).
     check_shots: Vec<f32>,
@@ -1699,6 +1702,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--spawn-height-check" => {
                 o.spawn_height_check = true;
+                o.mission = true;
+            }
+            "--fling-check" => {
+                o.fling_check = true;
                 o.mission = true;
             }
             "--check-building-damage" => {
@@ -6705,6 +6712,9 @@ fn mission_for_screenshot(
     if options.spawn_height_check {
         link.spawn_height_check = Some(mission::SpawnHeightCheck::default());
     }
+    if options.fling_check {
+        link.fling_check = Some(mission::FlingCheck::default());
+    }
     if options.credits_check {
         link.credits_check = Some(mission::CreditsCheck::default());
     }
@@ -8847,6 +8857,9 @@ fn mission_for_screenshot(
         c.finish();
     }
     if let Some(c) = link.spawn_height_check.as_mut() {
+        c.finish();
+    }
+    if let Some(c) = link.fling_check.as_mut() {
         c.finish();
     }
     if auto.is_some() {
