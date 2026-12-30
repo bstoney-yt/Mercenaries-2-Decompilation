@@ -99,18 +99,13 @@ fn ground_fit() -> [f32; 5] {
     })
 }
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// The clouds' mass map holds one byte a texel, as the game's does
+/// (0x821CE450).
+const CLOUD_MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 /// How far water looks for the scene it mirrors (metres; inferred: far
 /// enough for the hills across a bay). `M2_SEA_MIRROR_REACH` sets it.
 const SEA_MIRROR_REACH: f32 = 600.0;
-/// Half the width of the cloud quad whose corners the sky's haze is
-/// reckoned at (metres; see `quad_air` in the shaders). The game's comes
-/// from code. Fitted: past about this the corners' haze has saturated
-/// (cantina sky looking up, open sky L 67 at 16 km, 93 at 64 km, 91 at
-/// 256 and 1,000 km), and its blue matches PC footage (B/R 1.32 against
-/// 1.27-1.35).
-const SKY_QUAD: f32 = 64000.0;
-
 /// The cosine of the sun disc's angular radius: the game draws a 64-sided
 /// disc of radius 0.8 at 16 m along the sun's way (from the 360 code: the
 /// disc built at 0x821D0538, placed and scaled at 0x821D0A28), about
@@ -624,39 +619,34 @@ struct FrameUniforms {
     rayleigh: [f32; 4],
     mie: [f32; 4],
     scatter: [f32; 4],
-    /// Clouds: the three layers' scales and the coverage; the wind (x, z)
-    /// and whether there are clouds.
+    /// Clouds: the deck's underside over the eye, its thickness, repeats of
+    /// the mass map a metre, and whether there are any; then their light:
+    /// the phase's g and scale, how far the tone goes to the sun's colour,
+    /// and how fast they darken with mass.
     clouds: [f32; 4],
-    wind: [f32; 4],
+    cloud_light: [f32; 4],
     /// The water's depth colour map: four stops, and whether it is set
     /// and the metres at its end.
     water_ramp: [[f32; 4]; 4],
     water_depth: [f32; 4],
-    /// Scale on the clouds' colour.
+    /// The clouds' own colour.
     cloud_tone: [f32; 4],
     /// The game's haze layers, `(force, 1 / limit)` each (all 0: off).
     haze_layers: [f32; 4],
-    /// x: the cloud deck's reach for the air in front of it (0: none), y
-    /// and z: the clouds' phase g and scale, w: how far their tone goes to
-    /// the sun's colour.
-    deck: [f32; 4],
+    /// The clouds' mass to opacity ([`crate::Clouds::opacity_ramp`]).
+    cloud_opacity: [f32; 4],
     /// y: scale on searchlight beams' alpha, z: ground summed in linear
-    /// light, w: scale on the air in front of the clouds.
+    /// light.
     surface: [f32; 4],
-    /// x: the least cloud cover anywhere in the sky (`M2_CLOUD_FILL`),
-    /// y: a sky stage to paint alone (`M2_SKY_DEBUG`), z: the sea mirrors
-    /// the cloud deck too (`M2_SEA_SKY=deck`).
+    /// y: a sky stage to paint alone (`M2_SKY_DEBUG`).
     sky_fit: [f32; 4],
     /// Trial scales on the sea's sun glint: x on its strength
     /// (`M2_GLINT_GAIN`), y its power in place of the material's
     /// (`M2_GLINT_POWER`, 0: the dusk power), z the least share of each
     /// wave kept however far (`M2_WAVE_KEEP`), w the night ramp's alpha.
     glint_fit: [f32; 4],
-    /// z: half the width of the cloud quad the sky's haze is taken at the
-    /// corners of ([`SKY_QUAD`]; `M2_SKY_QUAD=<m>`, `=off`: 0, along each
-    /// ray as before), w: the clouds take that haze too
-    /// (`M2_SKY_QUAD_CLOUDS=off`: 0).
-    deck_fit: [f32; 4],
+    /// xy: the clouds' fade with distance ([`crate::Clouds::fade`]).
+    cloud_fade: [f32; 4],
     /// Water mirroring the scene drawn before it: x 1 to mirror it
     /// (`M2_SEA_MIRROR=off`: 0), y scale on what it mirrors
     /// (`M2_SEA_MIRROR=<x>`, 1 by default), z the farthest it looks
@@ -927,7 +917,6 @@ pub struct WgpuBackend {
     /// ([`set_earlier_sampling`](Self::set_earlier_sampling)).
     earlier_samplers: [wgpu::Sampler; SAMPLERS],
     earlier_sampling: bool,
-    white: wgpu::TextureView,
     /// Every material's record ([`Materials`]).
     material_records: Materials,
     /// Whether group 4 holds every record at once ([`material_table`]), or
@@ -971,7 +960,13 @@ pub struct WgpuBackend {
     /// See [`WgpuBackend::set_repeated_frame`].
     repeated_frame: bool,
     sky: wgpu::RenderPipeline,
-    cloud_layout: wgpu::BindGroupLayout,
+    /// The clouds' mass map ([`crate::clouds`]): what draws it, its numbers,
+    /// itself, and the sky's group that reads it.
+    cloud_map_pipeline: wgpu::RenderPipeline,
+    cloud_map_layout: wgpu::BindGroupLayout,
+    cloud_map_params: wgpu::Buffer,
+    cloud_map: wgpu::TextureView,
+    cloud_group: wgpu::BindGroup,
     /// The cascades the shadow map holds, as last drawn.
     cascades: std::cell::Cell<Option<shadow::Cascades>>,
     vertex_buffers: Slots<VertexBuffer>,
@@ -1345,8 +1340,8 @@ impl WgpuBackend {
                 ],
                 immediate_size: 0,
             });
-        // The cloud noise and its sampler, at bindings that don't clash with
-        // the draw group's in the shared source.
+        // The clouds' mass map and its sampler, at bindings that don't clash
+        // with the draw group's in the shared source.
         let cloud_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("clouds"),
             entries: &[
@@ -1373,6 +1368,56 @@ impl WgpuBackend {
             bind_group_layouts: &[Some(&frame_layout), Some(&cloud_layout)],
             immediate_size: 0,
         });
+        let cloud_map_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cloud map"),
+            source: wgpu::ShaderSource::Wgsl(shader::cloud_map_source().into()),
+        });
+        // Its layout is read from its shader.
+        let cloud_map_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("cloud map"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &cloud_map_module,
+                entry_point: Some("vs_cloud_map"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &cloud_map_module,
+                entry_point: Some("fs_cloud_map"),
+                compilation_options: Default::default(),
+                targets: &[Some(CLOUD_MAP_FORMAT.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let cloud_map_layout = cloud_map_pipeline.get_bind_group_layout(0);
+        let cloud_map_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cloud map"),
+            size: size_of::<crate::clouds::MapParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cloud_map = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("cloud map"),
+                size: wgpu::Extent3d {
+                    width: crate::clouds::MAP_SIZE,
+                    height: crate::clouds::MAP_SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: CLOUD_MAP_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
         let sky_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sky"),
             source: wgpu::ShaderSource::Wgsl(shader::sky_source().into()),
@@ -1529,6 +1574,20 @@ impl WgpuBackend {
         // The renderer's sampling before the 360's (`set_earlier_sampling`):
         // linear, 8x anisotropic, clamped only on a material's own `clamp`
         // (its records then name 0 or 3).
+        let cloud_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("clouds"),
+            layout: &cloud_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&cloud_map),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&samplers[0]),
+                },
+            ],
+        });
         let earlier_samplers: [wgpu::Sampler; SAMPLERS] = std::array::from_fn(|i| {
             let mode = if i & 3 == 3 {
                 wgpu::AddressMode::ClampToEdge
@@ -1613,7 +1672,6 @@ impl WgpuBackend {
             samplers,
             earlier_samplers,
             earlier_sampling: false,
-            white,
             shaders: HashMap::new(),
             layouts: Layouts::default(),
             pipelines: FastMap::default(),
@@ -1632,7 +1690,11 @@ impl WgpuBackend {
             post,
             repeated_frame: false,
             sky,
-            cloud_layout,
+            cloud_map_pipeline,
+            cloud_map_layout,
+            cloud_map_params,
+            cloud_map,
+            cloud_group,
             vertex_buffers: Slots::default(),
             vertex_pools: FastMap::default(),
             index_pools: FastMap::default(),
@@ -2704,25 +2766,53 @@ impl WgpuBackend {
         Ok(())
     }
 
-    /// The sky's cloud group for `noise` (white without one).
-    fn cloud_group(&self, noise: Option<TextureHandle>) -> wgpu::BindGroup {
-        let view = noise
-            .and_then(|t| self.textures.get(t.0).ok())
-            .map_or(&self.white, |t| &t.view);
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("clouds"),
-            layout: &self.cloud_layout,
+    /// This frame's clouds into their mass map, from `noise`, as the game
+    /// makes it anew each frame (0x821CEA28).
+    fn encode_cloud_map(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        params: &crate::clouds::MapParams,
+        noise: &wgpu::TextureView,
+    ) {
+        self.queue
+            .write_buffer(&self.cloud_map_params, 0, bytemuck::bytes_of(params));
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cloud map"),
+            layout: &self.cloud_map_layout,
             entries: &[
                 wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(view),
+                    binding: 0,
+                    resource: self.cloud_map_params.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 3,
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(noise),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
                     resource: wgpu::BindingResource::Sampler(&self.samplers[0]),
                 },
             ],
-        })
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("cloud map"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.cloud_map,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.cloud_map_pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// The frame's glows into the post pass's glow layer, in display
@@ -2807,7 +2897,6 @@ impl WgpuBackend {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         sky: Vec3,
-        clouds: Option<TextureHandle>,
         draws: &[RecordedDraw],
         clear: bool,
         work: &mut work::DrawWork,
@@ -2864,7 +2953,7 @@ impl WgpuBackend {
         pass.set_bind_group(0, &self.frame_group, &[]);
         if clear {
             pass.set_pipeline(&self.sky);
-            pass.set_bind_group(1, &self.cloud_group(clouds), &[]);
+            pass.set_bind_group(1, &self.cloud_group, &[]);
             pass.draw(0..3, 0..1);
         }
         pass.set_bind_group(1, &self.draw_group, &[]);
@@ -2978,6 +3067,12 @@ impl WgpuBackend {
             }
         }
         self.cascades.set(cascades);
+        // No clouds without their noise on the card.
+        let noise = l
+            .clouds
+            .noise
+            .filter(|_| l.clouds.any())
+            .and_then(|t| self.textures.get(t.0).ok());
         let frame = FrameUniforms {
             view_proj: (view.projection * view.view).to_cols_array(),
             eye: view.eye().extend(1.0).to_array(),
@@ -2998,7 +3093,9 @@ impl WgpuBackend {
             }),
             shadow_splits: cascades.map_or([0.0; 4], |c| c.splits),
             shadow_texels: cascades.map_or([0.0; 4], |c| c.texels),
-            inv_view_proj: (view.projection * view.view).inverse().to_cols_array(),
+            // Each turned back by itself: the product's own inverse is
+            // rounded more, far from the world's middle.
+            inv_view_proj: (view.view.inverse() * view.projection.inverse()).to_cols_array(),
             rayleigh: l.haze.rayleigh.extend(l.haze.g).to_array(),
             mie: l.haze.mie.extend(l.haze.inscattering).to_array(),
             scatter: [
@@ -3008,20 +3105,16 @@ impl WgpuBackend {
                 l.haze.density,
             ],
             clouds: [
-                l.clouds.scales[0],
-                l.clouds.scales[1],
-                l.clouds.scales[2],
-                l.clouds.coverage,
+                l.clouds.underside(),
+                l.clouds.depth(),
+                crate::clouds::MAP_PER_METRE,
+                if noise.is_some() { 1.0 } else { 0.0 },
             ],
-            wind: [
-                l.clouds.wind[0],
-                l.clouds.wind[1],
-                if l.clouds.noise.is_some() && l.clouds.coverage > 0.0 {
-                    if l.clouds.horizon_fade { 1.0 } else { 2.0 }
-                } else {
-                    0.0
-                },
-                l.clouds.darkness.unwrap_or(-1.0),
+            cloud_light: [
+                l.clouds.held_phase()[0],
+                l.clouds.held_phase()[1],
+                l.clouds.light_blend,
+                l.clouds.darkness(),
             ],
             water_ramp: l
                 .water_ramp
@@ -3032,14 +3125,9 @@ impl WgpuBackend {
                 0.0,
                 0.0,
             ],
-            cloud_tone: l.clouds.tone.extend(l.clouds.opacity).to_array(),
+            cloud_tone: l.clouds.tone.extend(0.0).to_array(),
             haze_layers: l.haze.layers.unwrap_or([0.0; 4]),
-            deck: [
-                l.clouds.reach.unwrap_or(0.0),
-                l.clouds.phase[0],
-                l.clouds.phase[1],
-                l.clouds.light_blend,
-            ],
+            cloud_opacity: l.clouds.opacity_ramp(),
             surface: [
                 0.0,
                 l.beam_gain,
@@ -3048,35 +3136,17 @@ impl WgpuBackend {
                 } else {
                     0.0
                 },
-                // `M2_CLOUD_AIR=<x>` scales the air between the eye and the
-                // cloud deck (what it adds and what it takes) from
-                // [`CLOUD_AIR`].
-                std::env::var("M2_CLOUD_AIR")
-                    .ok()
-                    .and_then(|v| v.parse::<f32>().ok())
-                    .unwrap_or(CLOUD_AIR),
+                0.0,
             ],
-            // `M2_CLOUD_FILL=<x>` covers at least that share of every part
-            // of the sky with the cloud deck's colour (1: all of it), to
-            // see whether the game's sky is all deck.
             sky_fit: [
-                std::env::var("M2_CLOUD_FILL")
-                    .ok()
-                    .and_then(|v| v.parse::<f32>().ok())
-                    .unwrap_or(0.0),
+                0.0,
                 // `M2_SKY_DEBUG=<n>` paints the sky with one stage of its
                 // sum (see `fs_sky`), to find where colour goes astray.
                 std::env::var("M2_SKY_DEBUG")
                     .ok()
                     .and_then(|v| v.parse::<f32>().ok())
                     .unwrap_or(0.0),
-                // `M2_SEA_SKY=deck`: the sea mirrors the cloud deck over
-                // the haze (round DP: night sea 3-5x too bright, so off).
-                if std::env::var("M2_SEA_SKY").is_ok_and(|v| v == "deck") {
-                    1.0
-                } else {
-                    0.0
-                },
+                0.0,
                 0.0,
             ],
             glint_fit: [
@@ -3085,21 +3155,9 @@ impl WgpuBackend {
                 env_f32("M2_WAVE_KEEP").unwrap_or(0.0),
                 l.monochrome.map_or(0.0, |m| m.w),
             ],
-            deck_fit: {
-                [
-                    0.0,
-                    0.0,
-                    match std::env::var("M2_SKY_QUAD").ok().as_deref() {
-                        Some("off") => 0.0,
-                        Some(v) => v.parse::<f32>().map_or(SKY_QUAD, |m| m.max(0.0)),
-                        None => SKY_QUAD,
-                    },
-                    if std::env::var("M2_SKY_QUAD_CLOUDS").is_ok_and(|v| v == "off") {
-                        0.0
-                    } else {
-                        1.0
-                    },
-                ]
+            cloud_fade: {
+                let [near, far] = crate::Clouds::fade();
+                [near, far, 0.0, 0.0]
             },
             mirror: {
                 let mode = std::env::var("M2_SEA_MIRROR").unwrap_or_default();
@@ -3148,6 +3206,9 @@ impl WgpuBackend {
             }
         };
         mark(&mut encoder, 0);
+        if let Some(noise) = noise {
+            self.encode_cloud_map(&mut encoder, &l.clouds.map_params(), &noise.view);
+        }
         // Water reads the depth of what lies beneath it, and water and
         // refracting surfaces the colour behind them, so the world is
         // drawn in two passes split at the first such draw, with the
@@ -3160,14 +3221,7 @@ impl WgpuBackend {
                     .is_some_and(|m| m.desc.water || m.desc.refraction > 0.0)
             })
             .unwrap_or(draws.len());
-        self.encode_world(
-            &mut encoder,
-            l.sky_color,
-            l.clouds.noise,
-            &draws[..split],
-            true,
-            &mut work,
-        )?;
+        self.encode_world(&mut encoder, l.sky_color, &draws[..split], true, &mut work)?;
         mark(&mut encoder, 1);
         if split < draws.len() {
             encoder.copy_texture_to_texture(
@@ -3180,14 +3234,7 @@ impl WgpuBackend {
                 self.depth.color.as_image_copy(),
                 self.depth.color.size(),
             );
-            self.encode_world(
-                &mut encoder,
-                l.sky_color,
-                None,
-                &draws[split..],
-                false,
-                &mut work,
-            )?;
+            self.encode_world(&mut encoder, l.sky_color, &draws[split..], false, &mut work)?;
         }
         mark(&mut encoder, 2);
         self.encode_glows(&mut encoder, draws, &mut work)?;
@@ -4549,15 +4596,6 @@ fn overlay_view(texture: &wgpu::Texture, format: wgpu::TextureFormat) -> wgpu::T
         ..Default::default()
     })
 }
-
-/// How much of the air between the eye and the cloud deck dims and tints
-/// the clouds. The game's cloud quad takes that air from constants its
-/// code sets (the quad's size and height), so this is fitted: at a quarter
-/// the dusk sky over the boat ride turns gold as in PC footage and the
-/// night sky and horizon come closest to footage, of 1, 0.5, 0.25 and 0
-/// (PC round DO: summed error in brightness 226 at 1, 149 here; only the
-/// sky late in the ride, as night comes in, got further off). Inferred.
-const CLOUD_AIR: f32 = 0.25;
 
 /// Whether `M2_SKIP_DRAWS` names this kind of draw.
 fn skipped(blend: BlendKind) -> bool {

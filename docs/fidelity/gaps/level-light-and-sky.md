@@ -26,7 +26,7 @@ its shader file, which names them. All of it is in our own words.
 | What the air keeps of the light behind it | Multiplied by the sun's whole colour (`LightIntensity` included), the extinction multiplier and the air's loss, each channel its own. The sun so counts twice on a sunlit surface and once on ambient light | Recovered, see "Which shaders were read"; the sun's colour is handed over by 0x821B5728 | Half-way from white to `LightMultiplier` alone (fitted to footage), and the mean loss of the three channels |
 | Sunlight on a surface | The sun's own colour, not held to white. Only the light seen through the air is held, to 0..32 | Recovered, see "Which shaders were read" | A grey of the sun's brightness, held to white except on the ground |
 | Sky | What the air scatters in, held to 0..32, and nothing more | Recovered: `PgSkyVP`, `PgSkyFP`, `PgSkyReflectFP` | Also half the sunlight the air keeps. That belongs to the moon's shader (`PgMoonFP`), which had been taken for the sky's |
-| Clouds' light | In display values: `Tone`, blended to the sun's colour by `LightBlend`, times 1 + `PhaseScale` times a phase with g `PhaseK`, over 1 + mass x `Thickness` x `DarknessK` x 0.001; then through the air as above | Recovered: `PgCloudRenderFP1`, 0x821CF750, constant at 0x820F8BE4 | The haze's g, a scale of 1, a darkness fitted by eye, no `Thickness` or `LightBlend`, the sun always in the base |
+| Clouds' light | In display values: `Tone`, blended to the sun's colour by `LightBlend`, times 1 + `PhaseScale` times a phase with g `PhaseK`, over 1 + mass x `Thickness` x `DarknessK` x 0.001; then through the air as above | Recovered: `PgCloudRenderFP1`, drawn by 0x821CEDD0, constant at 0x820F8BE4 | The haze's g, a scale of 1, a darkness fitted by eye, no `Thickness` or `LightBlend`, the sun always in the base |
 | Refracting surfaces (heat haze, shockwaves) | Show the scene behind them, which has the air on it already, and take no air themselves | Recovered: `PgMeshRefractVP`, `PgSkinRefractVP`, `PgDiffRefractFP`, `PgDiffRefractNormFP` | The air again. With the sun's whole colour in it they would have drawn as dark patches |
 
 ### Which shaders were read
@@ -63,8 +63,8 @@ the old values had been fitted to footage of Carmona, the villa and the night
 sea, so those places need looking at again. Effects (fire, smoke, tracers) are
 also dimmed by the sun's colour now, as `PgFXVP` has it.
 
-Inferred: the clouds' mass. The original reads its own mass map there; ours
-takes the cloud's opacity.
+The clouds' shape, movement and cover, and the air in front of them, are in
+[sky-clouds.md](sky-clouds.md).
 
 ## Read and left alone
 
@@ -77,14 +77,6 @@ compression divides by the blurred image's luminance.
 
 ## Still different, not changed
 
-- **Clouds' shape.** The original builds a mass map from four moving layers of
-  noise with offsets, weights, coverage and shape (`PgCloudGenFP1`), draws it on
-  a domed quad and marches eight steps through its thickness, with an opacity
-  range of its own (`OpacitySrcMin` to `OpacityDstMax`). Ours is invented: three
-  layers on a flat deck. This is the likeliest reason its clouds look real and
-  ours don't. Recovered; too large for this change.
-- **The air in front of the clouds.** Ours takes a quarter of it, on a quad of
-  fitted size. The original takes all of it; its quad's size is not traced.
 - **Shadow distances.** The original's four slices are 10 m x 1, 3, 9 and 27
   long, so they end about 10, 40, 130 and 400 m off (0x82569970 and the function
   before it, factor at 0x820C7A20), and the last fades out over 50 m

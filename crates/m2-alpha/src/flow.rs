@@ -241,6 +241,12 @@ impl Flow {
         self.stage == Stage::FrontEnd
     }
 
+    /// The front end with the game's own menus up, not still loading and not
+    /// the stand-in.
+    pub fn menus_up(&self) -> bool {
+        self.at_front_end() && self.shell_up()
+    }
+
     /// Whether the game waits (no play, no scripts): before play, or while
     /// a movie is up.
     pub fn holds(&self) -> bool {
