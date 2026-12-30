@@ -531,6 +531,12 @@ impl Destruction {
         Some((durability.health, (durability.health - taken).max(0.0)))
     }
 
+    /// What is left of the health of placed object `i`'s part on node
+    /// `node`; `None` until a hit has worn the object by its parts.
+    pub fn part_health(&self, i: usize, node: u32) -> Option<f32> {
+        Some(self.nodes.get(&key(i))?.health(node))
+    }
+
     /// Forgets the damage to the props taken down since last time, before
     /// any more is dealt: one shown again (its layer reloaded) stands as
     /// new. From the 360 code: an object placed gets its template's
