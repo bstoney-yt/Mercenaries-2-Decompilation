@@ -609,9 +609,10 @@ pub struct Templates {
     /// What each projectile does where it lands, by id
     /// ([`crate::durability::projectiles`]).
     pub projectiles: HashMap<u32, crate::durability::Projectile>,
-    /// Each template's `ModifierKey`, by id: the damage table's row that
-    /// says what each kind of damage does to its objects (`PropFragile`,
-    /// `Prop`, `Fence`, `Car`, ...).
+    /// Each template's `ModifierKey` for its whole, by id: the damage
+    /// table's row that says what each kind of damage does to its objects
+    /// (`PropFragile`, `Prop`, `Fence`, `Car`, ...;
+    /// [`crate::durability::modifier_keys`]).
     pub modifiers: HashMap<u32, u32>,
     /// Each template's `Buoyancy` record, by id (20 of them; the rest go
     /// by [`crate::durability::Buoyancy::default`]).
