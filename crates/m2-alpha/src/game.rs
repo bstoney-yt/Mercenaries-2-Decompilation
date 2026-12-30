@@ -1532,6 +1532,9 @@ impl Game {
                     self.scene.people.layer_anchor_resets = world.index.anchor_resets.clone();
                 }
                 self.scene.people.set_chatter(&world.index.template_db);
+                if self.combat.rider_aims.is_empty() {
+                    self.combat.rider_aims = world.index.template_db.fighter_aims();
+                }
                 self.scene.people.her_word =
                     Some(m2_assets::name_hash(self.scene.hero.base_template()));
                 if self.scene.people.spawner_slots.len() != world.index.spawner_slots.len() {
@@ -11846,6 +11849,29 @@ mod tests {
         assert_eq!(game.combat.gun_states_for_test(), 0);
         assert!(game.scene.people.npcs[0].board_to.is_none());
         assert!(game.stow.is_none() && game.aimed.is_none());
+    }
+
+    /// A vehicle's gunners aim by their own templates' values, which play
+    /// takes from the world's data once she stands in it.
+    #[test]
+    fn play_gives_the_gunners_their_templates_accuracy() {
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        game.scene.player.as_mut().unwrap().landed = true;
+        let mut index = m2_engine::WorldIndex::default();
+        let db = &mut index.template_db;
+        db.names.insert(1, "Allied Soldier".to_owned());
+        let his = m2_engine::ai::AiProfile {
+            accuracy: 0.9,
+            honorable: 0.75,
+            ..Default::default()
+        };
+        db.ai.insert(1, his);
+        game.scene.world = Some(World::by_hand(index).unwrap());
+        game.step(Intent::default(), 1.0 / 60.0);
+        assert_eq!(
+            game.combat.rider_aims.get("allied soldier"),
+            Some(&(0.9, 0.75))
+        );
     }
 
     /// The goods on a truck's bed are not aboard the car that takes its

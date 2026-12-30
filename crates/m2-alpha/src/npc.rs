@@ -7366,6 +7366,9 @@ pub struct People {
     /// Those aboard who came at her horn, to man her vehicle's guns
     /// ([`People::man_guns`]).
     gunners: HashSet<u32>,
+    /// The `Accuracy` and `Honorable` of each who got in out of play
+    /// ([`People::gunner_aims`]).
+    aboard_aim: HashMap<u32, (f32, f32)>,
     active: HashSet<u32>,
     /// Live spawners sending from a list, by entity ([m2_engine::spawner_look]).
     looks: HashMap<u32, m2_engine::spawner_look::Live>,
@@ -11607,6 +11610,27 @@ impl People {
         self.gunners.len()
     }
 
+    /// One aboard at her vehicle's gun, who aims by `aims`.
+    #[cfg(test)]
+    pub fn seat_gunner(&mut self, entity: u32, aims: (f32, f32)) {
+        self.aboard.insert(entity);
+        self.man_guns(entity);
+        self.aboard_aim.insert(entity, aims);
+    }
+
+    /// Their `Accuracy` and `Honorable`, in the order of their entities
+    /// (inferred: which of them has which gun is not kept). One never in
+    /// play before getting in has the port's stand-in, a plain VZ
+    /// soldier's.
+    pub fn gunner_aims(&self) -> Vec<(f32, f32)> {
+        let mut who: Vec<u32> = self.gunners.iter().copied().collect();
+        who.sort_unstable();
+        let d = m2_engine::ai::AiProfile::default();
+        who.iter()
+            .map(|g| (self.aboard_aim.get(g).copied()).unwrap_or((d.accuracy, d.honorable)))
+            .collect()
+    }
+
     /// Those riding her vehicle out of play ([`People::board`]): not a
     /// script helicopter's own riders ([`People::seat_made`]). Before, a
     /// soldier delivery's pilots and soldiers counted, and were set out at
@@ -11672,6 +11696,8 @@ impl People {
                     physics.remove_ragdoll(doll);
                 }
                 was = true;
+                self.aboard_aim
+                    .insert(entity, (n.ai.accuracy, n.ai.honorable));
                 false
             });
             if was {
@@ -14457,6 +14483,19 @@ pub(crate) mod tests {
         assert_eq!(people.gunners(), 1);
         assert!(people.board(&mut physics, 7, false, Vec3::ZERO));
         assert_eq!(people.gunners(), 0);
+    }
+
+    #[test]
+    fn those_at_her_guns_aim_as_they_did_on_foot() {
+        let mut physics = ground();
+        let mut people = People::default();
+        let post = Brain::Post { facing: 0.0 };
+        let mut ally = Npc::new(0, &rig(), Vec3::ZERO, 0.0, post, Some(7));
+        (ally.ai.accuracy, ally.ai.honorable) = (0.9, 0.75);
+        people.npcs.push(ally);
+        assert!(people.board(&mut physics, 7, true, Vec3::ZERO));
+        people.man_guns(7);
+        assert_eq!(people.gunner_aims(), [(0.9, 0.75)]);
     }
 
     #[test]

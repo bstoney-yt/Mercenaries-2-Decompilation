@@ -96,6 +96,7 @@ mod gamehud;
 mod gps;
 mod gps_check;
 mod grapple;
+mod gunner_wander_check;
 mod gunships;
 mod halt;
 mod hands;
@@ -389,6 +390,9 @@ struct Options {
     /// `--vehicle-round-check`: how fast her vehicles' shells and rockets
     /// fly, and an AI gunner's ([`vehicle_round_check`]).
     vehicle_round_check: bool,
+    /// `--gunner-wander-check`: how far apart a crewed gun truck's rounds
+    /// at her go ([`gunner_wander_check`]).
+    gunner_wander_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -1219,6 +1223,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--soldier-round-check" => o.soldier_round_check = true,
             "--crew-gun-check" => o.crew_gun_check = true,
             "--vehicle-round-check" => o.vehicle_round_check = true,
+            "--gunner-wander-check" => o.gunner_wander_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
@@ -2534,6 +2539,13 @@ fn run(
             anyhow::bail!("--vehicle-round-check needs the game (--install)");
         };
         let pass = vehicle_round_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.gunner_wander_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--gunner-wander-check needs the game (--install)");
+        };
+        let pass = gunner_wander_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.fanfare_check {
