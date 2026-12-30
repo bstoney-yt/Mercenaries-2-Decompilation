@@ -52,14 +52,16 @@
 //! lookup here is by name, which finds the same one.
 //!
 //! **Traced**: +0x21 is whether she may move (0x82178630 zeroes her wanted
-//! move otherwise), and +0x1d whether a raised gun may stay up (0x824333E0
-//! lowers it otherwise).
+//! move otherwise), +0x1d whether a raised gun may stay up (0x824333E0
+//! lowers it otherwise), and +0x1e whether a player's weapons may start
+//! firing and go on (0x824333E0 starts none and stops a gun otherwise, and
+//! 0x82280FF8 puts what is firing away as such an action begins).
 //!
 //! **Not traced**: what the other settings do. They are named by their
 //! offsets. Read from which actions set them (inferred, not from code):
 //! +0x1c goes with actions she can move in (`Idle`, `Jump`,
-//! `JumpTakeoffMoving`, the reloads; not `JumpTakeoffStationary`), +0x1e
-//! and +0x1f are off for the moves that take the whole body over (dives,
+//! `JumpTakeoffMoving`, the reloads; not `JumpTakeoffStationary`), +0x1f
+//! is off for the moves that take the whole body over (dives,
 //! vaults, staggers, fall impacts), +0x20 is on for a few she is held in
 //! (grapples, knockdowns, melee counters), and the mode is `FULL` for the
 //! deaths and knockdowns and `ON_END` for `DieAnimatedRagdoll`, so it reads
