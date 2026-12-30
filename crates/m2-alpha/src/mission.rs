@@ -61,6 +61,8 @@ use crate::ridehijack::{self, RideHijack};
 use crate::scene::NOT_DRIVABLE;
 use crate::support::{self, FALLBACK_AFTER, Kind};
 
+#[cfg(test)]
+mod pda_pause;
 mod script_buttons;
 pub use script_buttons::play_tick;
 
@@ -2914,7 +2916,17 @@ impl MissionLink {
     /// Advances the scripts by `dt` seconds of play: tells them where the
     /// player is and who died, and carries out what they ask of the
     /// player.
+    ///
+    /// With the PDA open the world stands ([`Game::pda_pauses`]): what goes
+    /// by its time gets none here, and the scripts' own clocks see to
+    /// theirs ([`Mission::set_pda_paused`]).
     pub fn tick(&mut self, game: &mut Game, dt: f32) {
+        let real_dt = dt;
+        let (dt, world_step) = if game.pda_paused {
+            (0.0, 0.0)
+        } else {
+            (dt, STEP)
+        };
         static SAID: Every = Every::new(SAY_EVERY);
         if SAID.due()
             && let State::Running(m) = &self.state
@@ -3484,7 +3496,10 @@ impl MissionLink {
                 self.ashore = 0;
             }
         }
-        self.blasts.extend(game.combat.explosions());
+        // The last step's, still there while the PDA has the world stand.
+        if !game.pda_paused {
+            self.blasts.extend(game.combat.explosions());
+        }
         lap.mark("scripts: blasts");
         // The support's steps (the satellite's, the PDA's), posted as the
         // game's interface posts them, for the scripts waiting on them
@@ -4699,7 +4714,8 @@ impl MissionLink {
         lap.mark("scripts: context offer");
         // Each frame, as the 360's minimap does (`m2_game::radar_anim`).
         mission.world().borrow_mut().hud.step_radar(dt);
-        self.lag += dt;
+        self.lag += real_dt;
+        mission.set_pda_paused(game.pda_paused);
         let mut lines = Vec::new();
         while self.lag >= STEP {
             self.lag -= STEP;
@@ -4891,7 +4907,13 @@ impl MissionLink {
                 self.job.as_ref().map_or(&[][..], |j| j.bounty_quarry()),
             );
             scripts_foes_get_out(game, mission, &mut self.vehicles);
-            ride_along(game, mission, &mut self.vehicles, &mut self.out_for, STEP);
+            ride_along(
+                game,
+                mission,
+                &mut self.vehicles,
+                &mut self.out_for,
+                world_step,
+            );
             // Those she killed die by her hand: a job's hero-only bounty
             // counts them.
             let hero = mission.world().borrow().player;
@@ -5044,7 +5066,7 @@ impl MissionLink {
                 .collect();
             if game
                 .support
-                .fallback(Kind::SatelliteBomb, !sturdy.is_empty(), STEP)
+                .fallback(Kind::SatelliteBomb, !sturdy.is_empty(), world_step)
             {
                 // Their own free bomb, as the first contract gives it.
                 let given = mission.run(SAT_BOMB_FALLBACK, "satellite bomb fallback");
@@ -5057,7 +5079,7 @@ impl MissionLink {
             // by its speed of late, as the gate stops it.
             let driving = game.driving();
             let speed = driving.map_or(0.0, |(_, v)| v.abs());
-            self.speed = speed.max(self.speed - SPEED_FADE * STEP);
+            self.speed = speed.max(self.speed - SPEED_FADE * world_step);
             let ram = driving
                 .filter(|_| self.speed >= RAM_SPEED)
                 .map(|(at, _)| at);
@@ -5175,7 +5197,11 @@ impl MissionLink {
                         && p.character.position.y > WATERLINE + ASHORE_HEIGHT
                 })
                 && self.vehicles.riding.is_none();
-            self.ashore_for = if on_land { self.ashore_for + STEP } else { 0.0 };
+            self.ashore_for = if on_land {
+                self.ashore_for + world_step
+            } else {
+                0.0
+            };
             if mission.now() >= SUPPORT_AFTER && self.ashore_for >= SUPPORT_ASHORE {
                 for key in std::mem::take(&mut self.support) {
                     mission.stock_support(&key, 1, SUPPORT_CASH, SUPPORT_FUEL);
@@ -5248,6 +5274,13 @@ impl MissionLink {
             // ... and settles there after a thrown marker's time: the
             // manager checks the spot in between (its validation queue),
             // and a mark settled at once is never taken up.
+            if game.pda_paused {
+                for t in (self.aimed.iter_mut().map(|a| &mut a.2))
+                    .chain(self.vehicles.landing.values_mut())
+                {
+                    *t += f64::from(STEP);
+                }
+            }
             let now = mission.now();
             for (g, at, _) in self.aimed.extract_if(.., |a| a.2 <= now) {
                 mission.designator_settled(g, at.to_array());

@@ -96,7 +96,7 @@ frame:
 | 0x72558BE0 | `Online` | 0x820D1308 | 0x82212BE0 | 0x82212C08 | 0x82212C30 | Pad check and the online queue. |
 | 0x57B5E35A | `InGame` | 0x820D13B8 | 0x82212CA0 | 0x82212CF0 | 0x82212D20 | Play. |
 | 0xB8CB300C | `Cinematic` | 0x820D13D4 | 0x82212D30 | 0x82212DE0 | 0x82212E90 | Pad input; can ask for `InGame`. |
-| 0xFA62754E | `PDA` | 0x820D13F0 | 0x82213070 | 0x822130A8 | 0x822130D0 | Can ask for `InGame`. |
+| 0xFA62754E | `PDA` | 0x820D13F0 | 0x82213070 | 0x822130A8 | 0x822130D0 | Can ask for `InGame`. Enter sets 0x83133EEB, as `WaitForStreaming` does, and arms the sound pause (0x82C4CB0A); Exit clears the flag. The clock stands only while no network session is active (0x82DE698D, which `Net.IsActive` 0x823283B8 returns). The port: [the PDA's pause](gaps/pda-pause-and-pan-sound.md). |
 | 0xEE0915FC | `Attract` | 0x820D140C | 0x82213120 | 0x822131D0 | 0x82213278 | Pad input. |
 | 0xC8192FE5 | `Pause` | 0x820D1124 | 0x8220E0D0 | 0x8220E308 | 0x8220E440 | Pause menu pad input; asks for `InGame` on close (`requestClose`). |
 

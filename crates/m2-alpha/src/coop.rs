@@ -130,6 +130,8 @@ impl Coop {
         for e in self.session.poll() {
             self.event(e, game, backend);
         }
+        // A session, hosted or joined, keeps the PDA from stopping play.
+        game.online = true;
         // A friend in the game lowers the health clamp's floor.
         game.combat.coop = self.peer.is_some();
         // On the session's clock, not the game's: a slow frame still

@@ -437,6 +437,10 @@ pub struct Screen {
     /// The frame each playing movie widget is on, as the host says
     /// ([`Screen::set_movie_frame`]), for `GetMovieCurrentFrameNumber`.
     movie_frames: BTreeMap<u32, u32>,
+    /// The calls made of Flash widgets deleted before the host took them:
+    /// the 360 makes them at once, so their movies are to hear them still
+    /// (`MrxGuiPda` calls the map's `requestClose`, then deletes it).
+    last_calls: Vec<(u32, String, Vec<FlashArg>)>,
 }
 
 /// What `SetFlashPauseMenu` keeps (360 `0x82322D50`): the Flash widget,
@@ -534,9 +538,9 @@ impl Screen {
     }
 
     /// The Flash calls the scripts made since the last call, by widget, in
-    /// the order made.
+    /// the order made; first those of widgets deleted since.
     pub fn take_flash_calls(&mut self) -> Vec<(u32, String, Vec<FlashArg>)> {
-        let mut calls = Vec::new();
+        let mut calls = std::mem::take(&mut self.last_calls);
         for (&id, w) in &mut self.widgets {
             for (name, args) in w.flash_calls.drain(..) {
                 calls.push((id, name, args));
@@ -633,6 +637,11 @@ impl Screen {
         let Some(w) = self.widgets.remove(&id) else {
             return;
         };
+        self.last_calls.extend(
+            w.flash_calls
+                .into_iter()
+                .map(|(name, args)| (id, name, args)),
+        );
         if let Some(p) = w.parent.and_then(|p| self.widgets.get_mut(&p)) {
             p.children.retain(|&c| c != id);
         }
