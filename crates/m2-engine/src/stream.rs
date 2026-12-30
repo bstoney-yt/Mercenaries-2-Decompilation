@@ -1520,6 +1520,13 @@ impl World {
         self.by_entity.get(&e).copied()
     }
 
+    /// Its placed objects' model `model` is in, as `gpu`, for other
+    /// crates' tests.
+    #[doc(hidden)]
+    pub fn load_by_hand(&mut self, model: u32, gpu: GpuModel) {
+        self.models.insert(model, Slot::Ready(gpu));
+    }
+
     pub fn object_model(&self, i: usize) -> Option<&GpuModel> {
         match self.models.get(&self.index.objects.get(i)?.model) {
             Some(Slot::Ready(m)) => Some(m),

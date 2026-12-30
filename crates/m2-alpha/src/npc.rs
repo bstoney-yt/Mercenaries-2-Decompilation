@@ -2562,16 +2562,26 @@ fn driven_walk(start: Vec3, motion: Vec3, position: Vec3, dt: f32) -> Vec3 {
 
 /// A model of nothing, for the tests and the scenes without a picture.
 pub(crate) fn empty_model() -> m2_engine::model::GpuModel {
+    model_of(None, (Vec3::ZERO, Vec3::ZERO), false)
+}
+
+/// A model that draws nothing, of `parts` and `bounds`, with a wreck's
+/// look of its own (`wreck`) or none.
+pub(crate) fn model_of(
+    parts: Option<m2_engine::ModelParts>,
+    bounds: (Vec3, Vec3),
+    wreck: bool,
+) -> m2_engine::model::GpuModel {
     let cpu = m2_engine::CpuModel {
         hash: 0,
         pieces: Vec::new(),
         materials: Vec::new(),
-        bounds: (Vec3::ZERO, Vec3::ZERO),
+        bounds,
         skipped_groups: 0,
         lods: (0, 0),
         collision: None,
         members: Vec::new(),
-        hidden: Default::default(),
+        hidden: [vec![false], vec![wreck]],
         wind_rest: Vec::new(),
         textures: Vec::new(),
         tiny_members: Vec::new(),
@@ -2579,7 +2589,7 @@ pub(crate) fn empty_model() -> m2_engine::model::GpuModel {
         breakup: None,
         wreck: None,
         sent_off: None,
-        parts: None,
+        parts: parts.map(std::sync::Arc::new),
         state_fx: Default::default(),
         hardpoints: Default::default(),
         part_states: None,
