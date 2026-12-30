@@ -676,6 +676,15 @@ pub struct Pursuers {
     /// and the riders of vulnerable seats
     /// ([`m2_engine::gunner_aim::people_block`]).
     pub people: Vec<m2_engine::gunner_aim::PersonBody>,
+    /// The faction she passes for in its vehicle
+    /// ([`crate::npc::People::disguised_as`]): its cars stop and do not fire
+    /// while she does, whether the pursuit's or taken by a soldier. The 360's
+    /// `CarPursue` ends against a disguised player (0x822ADE08), and its
+    /// `CarAttack` (0x822ACB28) and `TankAttack` (0x822B6508) with no target,
+    /// which the disguise takes from a mind (0x822E0D68). What a driver does
+    /// then is not traced: that he stops is invented, as when a pursuit is
+    /// over ([`call_off`](Self::call_off)).
+    pub disguised_as: Option<&'static str>,
     /// Sight checks a person blocked, for the log.
     pub blocked_by_people: u32,
 }
@@ -1029,7 +1038,9 @@ impl Pursuers {
                 drop.push(i);
                 continue;
             }
-            if p.kind == Kind::Boat && !p.leaving {
+            // Off her: called off, or for as long as she passes for theirs.
+            let off = p.leaving || self.disguised_as == Some(p.faction);
+            if p.kind == Kind::Boat && !off {
                 // A boat's driver: `BoatAttack` (0x822A9750).
                 let (lo, hi) = v.spec.bounds;
                 let seats = v.spec.seating.as_deref();
@@ -1145,7 +1156,7 @@ impl Pursuers {
                         near.len()
                     );
                 }
-            } else if p.kind == Kind::Tank && !p.leaving {
+            } else if p.kind == Kind::Tank && !off {
                 // A tank's driver: `TankAttack` (0x822B6508), another
                 // gunner aboard who can fire (0x822ECA20) taken as any
                 // armed seat but his.
@@ -1214,7 +1225,10 @@ impl Pursuers {
                     );
                 }
             } else {
-                let input = if p.leaving {
+                let input = if off {
+                    // The wheel straight, or a tracked one goes on turning
+                    // on the spot (ours, as is the stop).
+                    p.held.steer = 0.0;
                     car_driver::slow_to_stop(&car).unwrap_or_default()
                 } else if p.attacks {
                     // The crew as 0x822ECE70 lists them: the riders of the
@@ -1288,11 +1302,15 @@ impl Pursuers {
                         car.speed(),
                         physics.vehicle_touching(id).len(),
                         p.reports,
-                        if p.leaving { " (leaving)" } else { "" }
+                        match (p.leaving, off) {
+                            (true, _) => " (leaving)",
+                            (_, true) => " (she passes for theirs)",
+                            _ => "",
+                        }
                     );
                 }
                 crate::traffic::drive_ai(physics, id, p.held.controls());
-                if p.leaving {
+                if off {
                     continue;
                 }
             }
@@ -1542,6 +1560,69 @@ mod tests {
         assert_eq!(after(false, true, false, 50.0), (true, false));
         assert_eq!(after(false, true, true, 50.0), (false, false));
         assert_eq!(after(true, false, false, 5000.0), (false, false));
+    }
+
+    /// A pursuit's car, and one a soldier took, stop and hold their fire
+    /// while she passes for their faction, and go for her again after; one
+    /// of another faction is not fooled. (That a pursuer's task ends then:
+    /// 0x822ADE08; that he stops is ours.)
+    #[test]
+    fn a_pursuits_car_stops_while_she_passes_for_its_faction() {
+        use crate::scene::tests::parked;
+        for (kind, taken) in [(Kind::Car, false), (Kind::Tank, false), (Kind::Car, true)] {
+            let mut p = Pursuers::default();
+            let entity = if taken {
+                p.commandeer(0x77, "Vza", "x".into(), Vec3::ZERO);
+                0x77
+            } else {
+                let arrival = Arrival {
+                    at: Vec3::ZERO,
+                    facing: Vec3::Z,
+                    velocity: Vec3::ZERO,
+                };
+                p.send(kind, "Vza", "x".into(), arrival)
+            };
+            let mut physics = crate::npc::tests::ground();
+            let mut v = parked(Some(entity), None);
+            let id = physics.add_vehicle(&v.spec, Vec3::ZERO, 0.0);
+            v.id = Some(id);
+            let mut vehicles = [v];
+            // At 8 m/s with her 60 m ahead, one think: whether the driver
+            // only brakes, and whether the crew looks for her to fire at.
+            let mut think = |p: &mut Pursuers, disguised_as| {
+                p.disguised_as = disguised_as;
+                let him = &mut p.out[0];
+                him.held = CarInputs::default();
+                (him.sees, him.sight_wait) = (false, 0.0);
+                physics.set_vehicle_velocity(id, Vec3::Z * 8.0);
+                let she = Her {
+                    forward: Vec3::Z,
+                    size: 5.0,
+                    vehicle: None,
+                    swimming: false,
+                };
+                p.drive(
+                    &mut physics,
+                    &mut vehicles,
+                    Vec3::Z * 60.0,
+                    Vec3::ZERO,
+                    true,
+                    she,
+                    |_| Vec::new(),
+                    &|_| Vec::new(),
+                    1.0 / 60.0,
+                );
+                let him = &p.out[0];
+                (him.held.brake == 1.0 && him.held.pedal == 0.0, him.sees)
+            };
+            let what = format!("{kind:?}, taken {taken}");
+            assert_eq!(think(&mut p, None), (false, true), "{what}");
+            assert_eq!(think(&mut p, Some("Vza")), (true, false), "{what}");
+            assert_eq!(think(&mut p, None), (false, true), "{what}");
+            assert_eq!(think(&mut p, Some("Chi")), (false, true), "{what}");
+            // Still the pursuit's, not sent home.
+            assert!(!p.out[0].leaving);
+        }
     }
 
     #[test]

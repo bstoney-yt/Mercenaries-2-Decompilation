@@ -2812,6 +2812,7 @@ impl Game {
                 }
                 let mut seed = self.gunships.random();
                 let hers = p.driving.and_then(|i| self.scene.vehicles.get(i)?.id);
+                self.gunships.disguised_as = self.scene.people.disguised_as;
                 self.gunships.fly(
                     &mut world.physics,
                     &mut self.scene.vehicles,
@@ -2842,6 +2843,7 @@ impl Game {
                 };
                 self.pursuers.people =
                     query_people(&self.scene.people, &self.scene.riders, &self.scene.vehicles);
+                self.pursuers.disguised_as = self.scene.people.disguised_as;
                 self.pursuers.drive(
                     &mut world.physics,
                     &mut self.scene.vehicles,
@@ -12083,6 +12085,53 @@ mod tests {
         turned(&mut game);
         let chasing = turned(&mut game);
         assert!(chasing < -0.05, "the pursuit's again, it turned {chasing}");
+    }
+
+    // Disguised as the VZ, she is not chased by a car of theirs a soldier
+    // took; the disguise gone, she is again.
+    #[test]
+    fn a_soldiers_chase_stops_while_she_passes_for_his_faction() {
+        const DT: f32 = 1.0 / 60.0;
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        let mut world = m2_engine::World::by_hand(Default::default()).expect("a world");
+        world.physics = crate::npc::tests::ground();
+        let spec = crate::npc::tests::tank(Default::default());
+        // Facing +z, she is to its left (+x).
+        let at = Vec3::new(-30.0, 0.1, 0.0);
+        let id = world.physics.add_vehicle(&spec, at, 0.0);
+        let mut v = crate::traffic::tests::parked(spec, id, 0x77);
+        v.spot = Some((0x77, at, 0.0));
+        game.scene.vehicles.push(v);
+        game.scene.world = Some(world);
+        game.pursuers.commandeer(0x77, "Vza", "x".into(), at);
+        // How far it turns to her in a second, half a second after her
+        // disguise changed.
+        let turned = |game: &mut Game, disguise: Option<&'static str>| {
+            game.scene.people.set_disguise(disguise);
+            let facing = |game: &Game| {
+                let physics = &game.scene.world.as_ref().unwrap().physics;
+                let z = (physics.vehicle_transform(id).unwrap()).transform_vector3(Vec3::Z);
+                z.x.atan2(z.z)
+            };
+            for _ in 0..30 {
+                game.step(Intent::default(), DT);
+            }
+            assert_eq!(game.gunships.disguised_as, disguise);
+            let before = facing(game);
+            for _ in 0..30 {
+                game.step(Intent::default(), DT);
+            }
+            facing(game) - before
+        };
+        let chasing = turned(&mut game, None);
+        assert!(chasing > 0.02, "it turned {chasing}");
+        let fooled = turned(&mut game, Some("Vza"));
+        assert!(fooled.abs() < 0.01, "fooled, it turned {fooled}");
+        let world = game.scene.world.as_ref().unwrap();
+        let speed = world.physics.vehicle_velocity(id).length();
+        assert!(speed < 0.5, "fooled, it still does {speed} m/s");
+        let again = turned(&mut game, None);
+        assert!(again > 0.02, "after, it turned {again}");
     }
 
     // A car an AI steers each tick turns its front wheels all the way over;

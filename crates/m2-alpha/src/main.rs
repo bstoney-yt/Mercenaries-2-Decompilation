@@ -21876,6 +21876,12 @@ mod disguise_check_tests {
     fn the_disguise_check_passes() {
         assert!(super::disguise_check());
     }
+
+    /// The `--provoked-disguise-check` cases pass on the game's own code.
+    #[test]
+    fn the_provoked_disguise_check_passes() {
+        assert!(super::provoked_disguise_check());
+    }
 }
 
 #[cfg(test)]
