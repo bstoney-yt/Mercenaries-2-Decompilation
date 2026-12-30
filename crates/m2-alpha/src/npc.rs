@@ -2096,6 +2096,9 @@ pub struct Npc {
     /// Seconds since he last saw or heard her, whatever he was doing; no
     /// end of them before he first does ([`Npc::sense_her`]).
     unsensed: f32,
+    /// Seconds to his next look only for whether he is aware of her; put
+    /// off while his fight looks at her itself ([`Npc::look_for_her`]).
+    aware_look: f32,
     /// Seconds to the next look about.
     look: f32,
     /// In a fight, the 360's combat mover ([`m2_engine::ai_mover`]); and
@@ -2903,6 +2906,7 @@ impl Npc {
             last_seen: None,
             unseen: 0.0,
             unsensed: f32::INFINITY,
+            aware_look: 0.0,
             look: 0.0,
             mover: None,
             step_speed: None,
@@ -4946,25 +4950,61 @@ impl Npc {
         self.ai.vision * self.her_visibility * held
     }
 
+    /// What his reaches for her count by. The 360 multiplies two factors
+    /// (0x822E89B0): 1.5 for the one in his slot, and his heat's (the sense
+    /// block's +0x24, the mind's +0x804, 0x822D9C10), 1.5 while he has or
+    /// just had anyone in it. On to another, his heat's alone; on to her,
+    /// here only the first (2.25 in the 360).
+    fn her_reach(&self) -> f32 {
+        if self.foe_at.is_some() {
+            self.heat.factor()
+        } else if self.alert {
+            HELD_SIGHT
+        } else {
+            1.0
+        }
+    }
+
     /// Whether he hears her at `at`: within his `Hearing` times her
-    /// `Audibility`, half as far again once on to her, every way and
-    /// through walls (0x822E89B0: no ray for hearing).
+    /// `Audibility`, further in a fight ([`her_reach`](Self::her_reach)),
+    /// every way and through walls (0x822E89B0: no ray for hearing).
     fn hears(&self, at: Vec3) -> bool {
-        let held = if self.alert { HELD_SIGHT } else { 1.0 };
-        let reach = self.ai.hearing * self.her_audibility * held;
+        let reach = self.ai.hearing * self.her_audibility * self.her_reach();
         reach > 0.0 && self.character.position.distance(at) < reach
     }
 
     /// `dt` seconds on, whatever he does now (a fight, a scripted run,
     /// down): his percept of her, who is at `her`, ages unless he hears her
-    /// or his record of her is newer. His looks at her in a fight and on a
-    /// run start it again themselves.
+    /// or his record of her is newer. His looks at her in a fight, and
+    /// [`look_for_her`](Self::look_for_her), start it again themselves.
     fn sense_her(&mut self, her: Option<Vec3>, dt: f32) {
         self.unsensed += dt;
         if let Some(r) = self.senses.get(HER) {
             self.unsensed = self.unsensed.min(r.since_update);
         }
         if her.is_some_and(|at| self.hears(at)) {
+            self.unsensed = 0.0;
+        }
+    }
+
+    /// `dt` seconds on: an alert soldier's look at her, who is at `her`,
+    /// whenever his fight does not look at her itself: on to another
+    /// army's man, on a scripted run, on his way to an alarm, swimming. A
+    /// mind senses before its goals are looked at, whatever they are
+    /// (0x822D9C10 -> 0x822DB5A8). It serves only
+    /// [`strongly_aware`](Self::strongly_aware) and changes nothing he
+    /// does. Seen in his view cone and as far as his `Vision` times her
+    /// `Visibility`, further in a fight ([`her_reach`](Self::her_reach)).
+    fn look_for_her(&mut self, physics: &Physics, her: Option<Vec3>, dt: f32) {
+        self.aware_look -= dt;
+        if self.aware_look > 0.0 || !(self.soldier && self.alert && self.landed) {
+            return;
+        }
+        let Some(at) = her else { return };
+        self.aware_look = LOOK_EVERY;
+        let reach = self.ai.vision * self.her_visibility * self.her_reach();
+        let head = at + Vec3::Y * (SEEN_FROM - crate::combat::TARGET_HEIGHT);
+        if self.sees_within(physics, head, reach, false, None) {
             self.unsensed = 0.0;
         }
     }
@@ -5021,10 +5061,22 @@ impl Npc {
         any_way: bool,
         body: Option<m2_engine::VehicleId>,
     ) -> bool {
+        self.sees_within(physics, target, self.sight(), any_way, body)
+    }
+
+    /// [`sees_past`](Self::sees_past), as far as `reach` metres.
+    fn sees_within(
+        &self,
+        physics: &Physics,
+        target: Vec3,
+        reach: f32,
+        any_way: bool,
+        body: Option<m2_engine::VehicleId>,
+    ) -> bool {
         let eye = self.character.position + Vec3::Y * EYE;
         let to = target - eye;
         let distance = to.length();
-        if distance > self.sight() || distance < 1e-3 {
+        if distance > reach || distance < 1e-3 {
             return false;
         }
         if !any_way {
@@ -5208,6 +5260,9 @@ impl Npc {
         self.look -= dt;
         if self.look <= 0.0 || self.last_seen.is_none() {
             self.look = LOOK_EVERY;
+            if self.foe_at.is_none() {
+                self.aware_look = LOOK_EVERY * 1.5;
+            }
             if self.sees_past(physics, threat, true, self.foe_body) {
                 self.spotted |= self.unseen > LOOK_EVERY * 1.5 || self.last_seen.is_none();
                 self.last_seen = Some(threat);
@@ -6446,24 +6501,6 @@ impl Npc {
         // run it to its end first, and fight from there (inferred: the
         // villa's waves come in to the hall).
         let sent = matches!(self.brain, Brain::Route { .. });
-        // On the run he does not fight, but he still looks (every mind
-        // senses, whatever its goal: 0x822DB5A8): only for whether he is
-        // aware of her.
-        if self.soldier
-            && self.alert
-            && (sent || self.alarm.is_some())
-            && self.foe_at.is_none()
-            && let Some(t) = threat
-        {
-            self.look -= dt;
-            if self.look <= 0.0 {
-                self.look = LOOK_EVERY;
-                let head = t + Vec3::Y * (SEEN_FROM - crate::combat::TARGET_HEIGHT);
-                if self.sees_past(physics, head, false, None) {
-                    self.unsensed = 0.0;
-                }
-            }
-        }
         lap.mark("person: look");
         // Running to raise an alarm (its goal, 9.9, outranks the fight;
         // [`People::raise_alarms`]).
@@ -9628,8 +9665,11 @@ impl People {
         // far (0x822DAEE8's percepts not yet remarked on).
         let mut spotted: Vec<(usize, u32, f32)> = Vec::new();
         self.her_now = threat;
-        for n in self.npcs.iter_mut().filter(|n| n.alive && n.soldier) {
+        // Everyone's, soldier or not: the clock of one whose side stands
+        // down runs on until it fights her again.
+        for n in self.npcs.iter_mut().filter(|n| n.alive) {
             n.sense_her(threat, dt);
+            n.look_for_her(physics, threat, dt);
         }
         let her_driving = self.her_driving;
         self.budget.start(self.npcs.len());
@@ -16850,6 +16890,12 @@ pub(crate) mod tests {
         assert!(!n.hears(Vec3::new(0.0, 1.0, -45.0)));
         n.alert = true;
         assert!(n.hears(Vec3::new(0.0, 1.0, -55.0)), "half as far again");
+        // On to another: by his heat (0x822E89B0, the mind's +0x804).
+        n.foe_at = Some(Vec3::Z);
+        assert!(!n.hears(Vec3::new(0.0, 1.0, -55.0)), "no heat yet");
+        n.heat.tick(true);
+        assert!(n.hears(Vec3::new(0.0, 1.0, -55.0)), "hot");
+        assert!(!n.hears(Vec3::new(0.0, 1.0, -65.0)));
     }
 
     #[test]
@@ -17175,7 +17221,7 @@ pub(crate) mod tests {
         let physics = ground();
         for doing in ["post", "route", "alarm"] {
             let mut people = chatty_squad(&[0.0]);
-            people.budget = Default::default();
+            people.budget.budget = f32::INFINITY;
             let n = &mut people.npcs[0];
             n.ai.hearing = 10.0;
             n.her_audibility = 1.0;
@@ -17236,6 +17282,67 @@ pub(crate) mod tests {
         assert!(matches!(people.npcs[0].brain, Brain::Route { .. }));
         watched(&mut people, &physics, Vec3::new(0.0, 1.0, -40.0), 15.0);
         assert_eq!(people.aware_of_her(), 0);
+    }
+
+    // A mind senses before its goals are looked at (0x822D9C10 ->
+    // 0x822DB5A8): one in a fight with another army's man, she in clear
+    // view beyond his hearing, goes on counting; as far as his `Vision`
+    // and half as far again, for he is hot (0x822E89B0, the mind's +0x804),
+    // but no further, for she is not the one in his slot.
+    #[test]
+    fn a_soldier_on_to_another_army_who_sees_her_goes_on_counting() {
+        let physics = ground();
+        let mut people = chatty_squad(&[0.0, 0.5]);
+        people.budget.budget = f32::INFINITY;
+        people.relations.insert(("Vza", "Gur"), -100.0);
+        people.relations.insert(("Gur", "Vza"), -100.0);
+        let foe = &mut people.npcs[1];
+        foe.faction = Some("Gur");
+        foe.soldier = false;
+        foe.shooter = 2;
+        foe.character.position = Vec3::new(0.0, 0.0, 10.0);
+        let n = &mut people.npcs[0];
+        n.shooter = 1;
+        n.alert = true;
+        n.ai.hearing = 0.0;
+        n.ai.vision = 60.0;
+        n.her_visibility = 1.0;
+        // Past his 60 m, within 90.
+        let her = Vec3::new(0.0, 1.0, 80.0);
+        for k in 0..40 {
+            watched(&mut people, &physics, her, 0.5);
+            let n = &people.npcs[0];
+            assert!(n.foe_at.is_some() && n.alert, "on to the other, {k}");
+            assert_eq!(people.aware_of_her(), 1, "{k}");
+        }
+        watched(&mut people, &physics, Vec3::new(0.0, 1.0, 100.0), 15.0);
+        assert!(people.npcs[0].foe_at.is_some());
+        assert_eq!(people.aware_of_her(), 0);
+    }
+
+    // The percept fades whether its mind is hostile or not (0x822DDF50):
+    // one who saw her before his side stood down does not count when it
+    // fights her again a minute on, and still does a moment on.
+    #[test]
+    fn a_soldier_s_percept_of_her_fades_while_his_side_stands_down() {
+        let physics = ground();
+        for (stands_down, counts) in [(2.0, 1), (60.0, 0)] {
+            let mut people = chatty_squad(&[0.0]);
+            people.budget.budget = f32::INFINITY;
+            people.npcs[0].faction = Some("Chi");
+            people.npcs[0].soldier = false;
+            people.scripted_pursuit("Chi", None);
+            people.npcs[0].senses_her_for_test();
+            watched(&mut people, &physics, AWAY, 1.0);
+            assert_eq!(people.aware_of_her(), 1);
+            people.clear_scripted_pursuit();
+            assert!(!people.npcs[0].soldier, "stood down");
+            assert_eq!(people.aware_of_her(), 0);
+            watched(&mut people, &physics, AWAY, stands_down);
+            people.scripted_pursuit("Chi", None);
+            assert!(people.npcs[0].soldier, "fights her again");
+            assert_eq!(people.aware_of_her(), counts, "{stands_down} s on");
+        }
     }
 
     // 0x822F2AE0 / 0x822D2B20: one a vehicle knocks aside says `Damage`
