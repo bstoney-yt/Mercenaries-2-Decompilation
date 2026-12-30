@@ -173,6 +173,7 @@ mod spray_check;
 mod stack;
 mod startup;
 mod strikes;
+mod stumble_check;
 mod subtitles;
 mod support;
 mod support_press;
@@ -522,6 +523,9 @@ struct Options {
     autoplay_check: Option<String>,
     /// `--stagger-check`: her stagger's exemptions ([`stagger_check`]).
     stagger_check: bool,
+    /// `--stumble-check`: what her body plays while a blast moves her
+    /// ([`stumble_check`]).
+    stumble_check: bool,
     /// `--disguise-check`: her vehicle disguise and a run-over
     /// ([`disguise_check`]).
     disguise_check: bool,
@@ -1690,6 +1694,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.drive = true;
             }
             "--stagger-check" => o.stagger_check = true,
+            "--stumble-check" => o.stumble_check = true,
             "--disguise-check" => o.disguise_check = true,
             "--look-pickup" => {
                 o.look_pickup = Some(value()?.parse().context("--look-pickup expects metres")?)
@@ -4589,6 +4594,16 @@ fn screenshot_scene(
         )?;
     } else if options.stagger_check && game.on_foot && game.scene.player.is_some() {
         stagger_check(&mut game);
+    } else if options.stumble_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        stumble_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
     } else if options.jump_check && game.on_foot && game.scene.player.is_some() {
         let mut i = 0u32;
         jump_check::run(&mut game, tick, |game, intent| {
