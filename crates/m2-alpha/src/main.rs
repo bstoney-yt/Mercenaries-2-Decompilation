@@ -505,6 +505,9 @@ struct Options {
     /// on foot at set speeds, against the 360's proxy contact damage
     /// ([`runover_check`]).
     runover_check: bool,
+    /// `--slow-push-check`: (turns on --drive) her vehicle driven slowly
+    /// into someone standing ([`slow_push_check`]).
+    slow_push_check: bool,
     /// `--ditch-check`: (turns on --drive) out of her car at 18 m/s and
     /// what she plays on foot after ([`ditch_check`]).
     ditch_check: bool,
@@ -1664,6 +1667,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--runover-check" => {
                 o.runover_check = true;
+                o.drive = true;
+            }
+            "--slow-push-check" => {
+                o.slow_push_check = true;
                 o.drive = true;
             }
             "--stagger-check" => o.stagger_check = true,
@@ -10586,6 +10593,10 @@ fn drive_for_screenshot(
     }
     if options.runover_check {
         let ok = runover_check(game, tick);
+        errlog::exit(if ok { 0 } else { 1 });
+    }
+    if options.slow_push_check {
+        let ok = slow_push_check(game, tick);
         errlog::exit(if ok { 0 } else { 1 });
     }
     if let Some(scene) = options.autoplay_check.as_deref() {
@@ -20417,6 +20428,127 @@ fn toss_check(game: &mut Game, tick: f32, mode: &str) {
         }
         _ => println!("toss-check: FAIL unknown mode {mode:?} (crash or exit)"),
     }
+}
+
+/// `--slow-push-check`: a soldier who neither fights nor runs is stood 3 m
+/// ahead of her vehicle, which is driven straight at him for 4 s at 2 and
+/// at 4 m/s, under the 6 m/s of closing from which a vehicle hurts
+/// ([`m2_engine::run_over::PERSON_CLOSING`]).
+///
+/// Pass: the vehicle reaches him each time, moves him on from where he
+/// stood when it did, and his middle is never more than half a metre inside
+/// its hull ([`slow_push_ok`]).
+fn slow_push_check(game: &mut Game, tick: f32) -> bool {
+    use m2_math::glam::Vec3;
+    const WHO: &str = "VZ Soldier";
+    const GUID: u32 = 0x7E57_0051;
+    let Some((i, id)) = (game.scene.player.as_ref())
+        .and_then(|p| p.driving)
+        .and_then(|i| Some((i, game.scene.vehicles[i].id?)))
+    else {
+        println!("slow-push-check: FAIL not in a vehicle");
+        return false;
+    };
+    let label = game.scene.vehicles[i].spec.label.clone();
+    let (lo, hi) = game.scene.vehicles[i].spec.hull;
+    let place = |game: &Game| {
+        let world = game.scene.world.as_ref()?;
+        world.physics.vehicle_transform(id)
+    };
+    let Some(start) = place(game) else {
+        println!("slow-push-check: FAIL the {label} has no place");
+        return false;
+    };
+    let (_, facing, home) = start.to_scale_rotation_translation();
+    let ahead = (start.transform_vector3(Vec3::Z).with_y(0.0)).normalize_or(Vec3::Z);
+    let mut all = true;
+    for speed in [2.0f32, 4.0] {
+        if let Some(w) = game.scene.world.as_mut() {
+            w.physics.place_vehicle(id, home + Vec3::Y * 0.2, facing);
+        }
+        let spot = home + ahead * (hi.z + 3.0);
+        let ground = (game.scene.world.as_ref())
+            .and_then(|w| w.physics.cast_ray(spot + Vec3::Y * 3.0, -Vec3::Y, 10.0))
+            .map_or(spot.y, |(d, _)| spot.y + 3.0 - d);
+        let spot = Vec3::new(spot.x, ground + 0.05, spot.z);
+        // His model may still have to load.
+        let mut waited = 0.0;
+        let stood = loop {
+            let model =
+                (game.scene.world.as_ref()).and_then(|w| w.index.template_db.get(WHO)?.model);
+            let people = &mut game.scene.people;
+            if people.stand_scripted(GUID, WHO, model, None, spot, 0.0) {
+                break true;
+            }
+            if waited > 30.0 {
+                break false;
+            }
+            game.step(Intent::default(), tick);
+            waited += tick;
+        };
+        let him = |game: &Game| {
+            let mut people = game.scene.people.npcs.iter();
+            let n = people.find(|n| n.spawn == Some(GUID))?;
+            Some(n.character.position)
+        };
+        if !stood || him(game).is_none() {
+            println!("slow-push-check: FAIL no {WHO} came in to stand there");
+            return false;
+        }
+        if let Some(n) = (game.scene.people.npcs.iter_mut()).find(|n| n.spawn == Some(GUID)) {
+            n.character.position = spot;
+        }
+        let (mut t, mut met, mut deepest) = (0.0, false, 0.0f32);
+        // Where he stood as it reached him, and how far on from there he
+        // was moved.
+        let (mut stood, mut moved) = (spot, 0.0f32);
+        while t < 4.0 {
+            if let Some(w) = game.scene.world.as_mut() {
+                let v = w.physics.vehicle_velocity(id);
+                let v = ahead * speed + Vec3::Y * v.y.min(0.0);
+                w.physics.set_vehicle_velocity(id, v);
+            }
+            game.step(Intent::default(), tick);
+            t += tick;
+            let (Some(at), Some(p)) = (place(game), him(game)) else {
+                println!("slow-push-check: FAIL he or the {label} is gone after {t:.1} s");
+                return false;
+            };
+            if met {
+                moved = moved.max((p - stood).dot(ahead));
+            } else {
+                stood = p;
+            }
+            let p = at.inverse().transform_point3(p);
+            // How far inside the hull his middle is, from its nearest side.
+            let inside = (p.x - lo.x).min(hi.x - p.x).min(p.z - lo.z).min(hi.z - p.z);
+            met |= inside > -0.6;
+            deepest = deepest.max(inside);
+        }
+        let ok = slow_push_ok(met, moved, deepest);
+        all &= ok;
+        println!(
+            "slow-push-check: the {label} at {speed:.0} m/s: {}, moved him {moved:.2} m on, at most \
+             {deepest:.2} m inside its hull: {}",
+            if met {
+                "reached him"
+            } else {
+                "never reached him"
+            },
+            if ok { "good" } else { "bad" }
+        );
+    }
+    println!("slow-push-check: {}", if all { "PASS" } else { "FAIL" });
+    all
+}
+
+/// Whether a run of [`slow_push_check`] is as it should be: the vehicle
+/// `met` him, `moved` him on by more than half a metre, and he was never
+/// more than half a metre inside it (`deepest`). One that stops just short
+/// of him does not move him, one that goes over him has him inside. Both
+/// half metres are ours: the hull's box is a little more than its shapes.
+fn slow_push_ok(met: bool, moved: f32, deepest: f32) -> bool {
+    met && moved > 0.5 && deepest <= 0.5
 }
 
 /// `--runover-check`: she gets out of her vehicle, stands 7 m ahead of
