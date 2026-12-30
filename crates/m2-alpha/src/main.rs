@@ -6483,7 +6483,7 @@ fn front_end_offscreen(
             // covers it.
             let top = std::env::var_os("M2_BACKDROP_TOP").is_some();
             if top {
-                shell.paint(&painter);
+                shell.paint(&painter, None);
             } else {
                 shell.paint_under(&painter);
             }

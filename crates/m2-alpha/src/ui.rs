@@ -858,6 +858,8 @@ fn hud(ui: &mut egui::Ui, info: &HudInfo, game: Option<&GameHud>, covered: bool)
                 Color32::from_black_alpha((black.min(1.0) * 255.0) as u8),
             );
     }
+    // The scripts' red at low health, with the game's HUD.
+    let cover = info.mission.as_ref().and_then(|m| m.cover);
     let time = ctx.input(|i| i.time);
     if let Some(view) = info.support.satellite {
         // The game's own view (`MrxGuiSatelliteLayout`) once its HUD runs,
@@ -868,7 +870,7 @@ fn hud(ui: &mut egui::Ui, info: &HudInfo, game: Option<&GameHud>, covered: bool)
             // `Target text` and `satdesc` boxes, bottom left, filled from
             // `MrxGui.GetObjectiveDescription`), so nothing of ours goes
             // over it.
-            Some(game) => game.paint(&painter),
+            Some(game) => game.paint(&painter, cover),
             None => satellite(&painter, screen, info, view, &text),
         }
         return;
@@ -879,7 +881,7 @@ fn hud(ui: &mut egui::Ui, info: &HudInfo, game: Option<&GameHud>, covered: bool)
         && info.playing
         && let Some(game) = game
     {
-        game.paint(&painter);
+        game.paint(&painter, cover);
         return;
     }
     // Ours, until the game's HUD runs.
@@ -916,7 +918,7 @@ fn hud(ui: &mut egui::Ui, info: &HudInfo, game: Option<&GameHud>, covered: bool)
         if let (Some(m), Some(vp)) = (&info.mission, info.view_proj) {
             world_markers(&painter, screen, vp, (m, info.her_at), game);
         }
-        game.paint(&painter);
+        game.paint(&painter, cover);
         if std::env::var_os("M2_PAINT_TEST").is_some() {
             paint_test(&painter);
         }
@@ -948,6 +950,9 @@ fn hud(ui: &mut egui::Ui, info: &HudInfo, game: Option<&GameHud>, covered: bool)
     }
     if game.is_none() {
         stand_in(&painter, screen, info, &text);
+        if let Some(cover) = cover {
+            crate::gamehud::paint_cover(&painter, cover);
+        }
     }
     // What the use key does here: with a pad, after its Y (the layout's
     // `Action`) as the game draws it.
@@ -2371,6 +2376,51 @@ mod tests {
         // The font atlas arrives on the first frame and is kept until
         // painted.
         assert!(!delta.set.is_empty());
+    }
+
+    /// The scripts' red at low health is in the frame laid out, over the
+    /// whole screen at its level, and gone with them.
+    #[test]
+    fn the_scripts_red_covers_the_frame() {
+        let mut hud = Hud::new();
+        let mut red = |cover| {
+            let info = HudInfo {
+                playing: true,
+                mission: Some(MissionView {
+                    cover,
+                    ..MissionView::default()
+                }),
+                ..HudInfo::default()
+            };
+            let _ = hud.build(headless_input(800, 600, 0.0), &info, &mut Config::default());
+            hud.red_over_all()
+        };
+        assert_eq!(red(None), 0);
+        assert_eq!(red(Some([1.0, 0.0, 0.0, 100.0 / 255.0])), 100);
+        assert_eq!(red(None), 0);
+    }
+
+    /// The same with the game's own HUD running, as in play: over it, with
+    /// the PDA up and in the satellite's view.
+    #[test]
+    fn the_scripts_red_covers_the_games_own_hud() {
+        for (pda, satellite) in [(false, false), (true, false), (false, true)] {
+            let mut hud = Hud::new();
+            hud.game = Some(crate::gamehud::GameHud::test_ready());
+            let mut info = HudInfo {
+                playing: true,
+                mission: Some(MissionView {
+                    cover: Some([1.0, 0.0, 0.0, 100.0 / 255.0]),
+                    ..MissionView::default()
+                }),
+                ..HudInfo::default()
+            };
+            info.support.pda = pda;
+            info.support.satellite = satellite.then_some((Vec3::ZERO, 0.0, 0.0));
+            let _ = hud.build(headless_input(800, 600, 0.0), &info, &mut Config::default());
+            assert!(hud.game.as_ref().is_some_and(GameHud::ready));
+            assert_eq!(hud.red_over_all(), 100, "PDA {pda}, satellite {satellite}");
+        }
     }
 
     /// Every piece of text a frame's shapes write.

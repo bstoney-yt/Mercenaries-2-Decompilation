@@ -321,7 +321,7 @@ pub struct GameAudio {
     /// each ends if played through.
     lines: HashMap<u32, (VoiceId, Instant)>,
     /// Interface sounds started, by cue in lower case.
-    ui_playing: HashMap<String, VoiceId>,
+    ui_playing: HashMap<String, Vec<VoiceId>>,
     /// Scripted lines stopped before they were decoded.
     hushed: HashSet<u32>,
     /// The sounds the clips' events play, once read (on a thread).
@@ -2215,11 +2215,7 @@ impl GameAudio {
                     play = play.looped();
                 }
                 let voice = self.out.with(|m| m.play(play));
-                // Started again: the one before stops, as a cue plays once
-                // per emitter.
-                if let Some(old) = self.ui_playing.insert(cue.to_ascii_lowercase(), voice) {
-                    self.out.with(|m| m.stop(old));
-                }
+                self.ui_started(cue, vec![voice]);
             }
             // Not the interface's: the 360's `Sound.CueSound` (0x82340F08)
             // queues any cue by its name hash to the sound system, which
@@ -2243,12 +2239,25 @@ impl GameAudio {
         }
     }
 
+    /// Interface sound `cue` plays as `voices` from now on. Started again,
+    /// those before stop, as a cue plays once per emitter.
+    fn ui_started(&mut self, cue: &str, voices: Vec<VoiceId>) {
+        if let Some(old) = self.ui_playing.insert(cue.to_ascii_lowercase(), voices) {
+            self.out.with(|m| old.into_iter().for_each(|v| m.stop(v)));
+        }
+    }
+
     /// Plays world cue `cue` (read as `found`) flat, as the interface's:
     /// one of its takes, at its volume, looped when its name says so
-    /// ([`named_loop`]).
+    /// ([`named_loop`]); a mix that plays on, by its tracks
+    /// ([`Self::play_flat_tracks`]).
     fn play_flat_key(&mut self, cue: &str, found: &KeySounds) {
         if found.sounds.is_empty() {
             eprintln!("ui sound: {cue} not found");
+            return;
+        }
+        if let Some(layers) = &found.layers {
+            self.play_flat_tracks(cue, layers);
             return;
         }
         // By the cue record's mode ([`KeySounds::start`]).
@@ -2268,9 +2277,59 @@ impl GameAudio {
             play = play.looped();
         }
         let voice = self.out.with(|m| m.play(play));
-        if let Some(old) = self.ui_playing.insert(cue.to_ascii_lowercase(), voice) {
-            self.out.with(|m| m.stop(old));
+        self.ui_started(cue, vec![voice]);
+    }
+
+    /// Plays the tracks `layers` of cue `cue`, which plays until it is
+    /// stopped, flat and a voice each: a track whose record loops loops, one
+    /// that loops itself is started again each pass
+    /// ([`m2_engine::audio::Layer::pass`]), and any other plays once
+    /// (`sfx_survival_lp`, her heartbeat under 10 health, has two of the
+    /// first, two of the second and one of the last).
+    ///
+    /// From the 360 code: a wave a track, started as the cue's time reaches
+    /// it (0x82844A20, 0x82842088), over its record's ramp in, and out over
+    /// the other when stopped (0x82838558). Not done: the wobble events of
+    /// two of the heartbeat's tracks (0x828444B0).
+    ///
+    /// It waits in the pause menu, as the world's sounds do. Inferred: that
+    /// the 360 holds it there too is not proven.
+    fn play_flat_tracks(&mut self, cue: &str, layers: &[m2_engine::audio::Layer]) {
+        let mut voices = Vec::new();
+        let mut told = Vec::new();
+        for layer in layers {
+            let pick = self.random();
+            let Some(sound) = layer.sounds.start(pick).cloned() else {
+                continue;
+            };
+            let (gain, rate) = layer.sounds.started(self.random(), self.random());
+            let mut play = Play::flat(sound).gain(gain).ui().waits();
+            play.pitch = rate;
+            if let Some(record) = layer.sounds.record() {
+                play = play.as_recorded(record, self.random());
+            }
+            let mut how = "once";
+            if let Some((pass, from)) = layer.pass(&play.buffer, rate) {
+                how = "again each pass";
+                play = Play {
+                    buffer: pass,
+                    pitch: 1.0,
+                    looping: true,
+                    wait: play.wait + from,
+                    ..play
+                };
+            } else {
+                play.wait += layer.start;
+                if layer.sounds.plays_on() {
+                    how = "looped";
+                    play.looping = true;
+                }
+            }
+            told.push(format!("{:.2} s x{gain:.2} {how}", play.buffer.seconds()));
+            voices.push(self.out.with(|m| m.play(play)));
         }
+        eprintln!("ui sound: {cue}, by its tracks: {}", told.join(", "));
+        self.ui_started(cue, voices);
     }
 
     /// Fades or pitches a category of sounds as the scripts' sound sets
@@ -2510,9 +2569,11 @@ impl GameAudio {
         // Stopped before it was read: it never starts.
         self.ui_key_waiting
             .retain(|(c, _)| !c.eq_ignore_ascii_case(cue));
-        if let Some(voice) = self.ui_playing.remove(&cue.to_ascii_lowercase()) {
+        if let Some(voices) = self.ui_playing.remove(&cue.to_ascii_lowercase()) {
             eprintln!("ui sound: {cue} stopped");
-            self.out.with(|m| m.stop(voice));
+            // Out over its record's ramp, if it has one.
+            self.out
+                .with(|m| voices.into_iter().for_each(|v| m.let_go(v)));
         }
     }
 
@@ -5296,6 +5357,7 @@ mod tests {
         let one = KeySounds::clone(audio.keys[&key].as_ref().unwrap());
         let layer = |start| m2_engine::audio::Layer {
             start,
+            looping: m2_assets::voice::TrackLoop::ONCE,
             sounds: one.clone(),
         };
         let mix = KeySounds {
@@ -5324,6 +5386,7 @@ mod tests {
             let one = KeySounds::clone(audio.keys[&key].as_ref().unwrap());
             let layer = |start| m2_engine::audio::Layer {
                 start,
+                looping: m2_assets::voice::TrackLoop::ONCE,
                 sounds: KeySounds {
                     looped: Some(true),
                     layers: Some(Arc::new(Vec::new())),
@@ -5745,6 +5808,158 @@ mod tests {
         audio
     }
 
+    /// A made-up cue of `sfx_survival_lp`'s shape: two short beats whose
+    /// tracks loop over 0.8 s, two looping records, and a third of a second
+    /// that plays once. Only the beats are not silent.
+    fn heartbeat() -> KeySounds {
+        use m2_assets::voice::{Record, StartDraw, TrackLoop, Variation};
+        use m2_engine::audio::Variants;
+        let every = TrackLoop {
+            passes: 0xff,
+            start: 0.0,
+            end: 0.8,
+        };
+        let layer = |start, looping, seconds: f32, volume, loops: bool| {
+            let record = Record {
+                cue: 0,
+                volume,
+                min_distance: 0.0,
+                max_distance: 0.0,
+                start: StartDraw::FLAT,
+                positional: false,
+                exponent: 1.0,
+                envelope: loops.then_some((0.0, 0.5)),
+                wait: (0.0, 0.0),
+                loops,
+                variants: vec![(0, 0, 1.0)],
+                variation: Variation::Single,
+            };
+            let buffer = SoundBuffer {
+                hash: 1,
+                channels: 1,
+                rate: 48_000,
+                samples: vec![16_384; (seconds * 48_000.0) as usize].into(),
+            };
+            m2_engine::audio::Layer {
+                start,
+                looping,
+                sounds: KeySounds {
+                    sounds: vec![(buffer, 1.0)],
+                    volume,
+                    variants: Some(Variants {
+                        record,
+                        sound: vec![Some(0)],
+                        memory: Default::default(),
+                    }),
+                    ..Default::default()
+                },
+            }
+        };
+        let layers = vec![
+            layer(0.1, every, 0.05, 1.0, false),
+            layer(0.3, every, 0.05, 1.0, false),
+            layer(0.0, TrackLoop::ONCE, 0.25, 0.0, true),
+            layer(0.0, TrackLoop::ONCE, 0.4, 0.0, true),
+            layer(0.0, TrackLoop::ONCE, 0.3, 0.0, false),
+        ];
+        KeySounds {
+            sounds: layers[0].sounds.sounds.clone(),
+            volume: 1.0,
+            looped: Some(true),
+            layers: Some(Arc::new(layers)),
+            ..Default::default()
+        }
+    }
+
+    /// Runs `audio` on in hundredths of a second and says which of the next
+    /// `n` were heard.
+    fn heard(audio: &GameAudio, n: usize) -> Vec<usize> {
+        audio.out.with(|m| {
+            let mut out = vec![0.0; m.rate() as usize / 100 * 2];
+            (0..n)
+                .filter(|_| {
+                    m.mix(&mut out);
+                    out.iter().any(|s| s.abs() > 0.01)
+                })
+                .collect()
+        })
+    }
+
+    /// Her heartbeat goes by its tracks: the beats come again each pass and
+    /// the loops go on, while the track that plays once does so once each
+    /// time the cue starts. Stopped, the beats end and the loops ramp out.
+    #[test]
+    fn a_heartbeats_once_only_track_plays_once_while_its_beats_go_on() {
+        const CUE: &str = "made_up_survival_lp";
+        let mut audio = GameAudio::silent(None);
+        let key = name_hash(CUE);
+        audio.keys.insert(key, Some(Arc::new(heartbeat())));
+        let playing = |audio: &GameAudio, voices: &[VoiceId]| -> Vec<bool> {
+            let on = |m: &mut m2_engine::Mixer| voices.iter().map(|&v| m.is_playing(v)).collect();
+            audio.out.with(on)
+        };
+        for _ in 0..2 {
+            audio.ui_sound(CUE);
+            let voices = audio.ui_playing[CUE].clone();
+            assert_eq!(playing(&audio, &voices), [true; 5]);
+            let beats = heard(&audio, 320);
+            for pass in 0..4 {
+                for (from, on) in [(0, false), (11, true), (18, false), (31, true), (38, false)] {
+                    let at = pass * 80 + from;
+                    assert_eq!(beats.contains(&at), on, "{at}: {beats:?}");
+                }
+            }
+            assert_eq!(playing(&audio, &voices), [true, true, true, true, false]);
+            audio.stop_ui_sound(CUE);
+            assert_eq!(playing(&audio, &voices), [false, false, true, true, false]);
+            assert!(heard(&audio, 60).is_empty());
+            assert_eq!(audio.out.with(|m| m.voice_count()), 0);
+        }
+    }
+
+    /// In the pause menu her heartbeat waits, whether it was playing or is
+    /// only started then (its cue read meanwhile), and goes on from there
+    /// after; the menu's own sounds play.
+    #[test]
+    fn a_heartbeat_waits_in_the_pause_menu() {
+        use m2_engine::Category::{Chatter, Music, Vo, World};
+        let pause = |audio: &GameAudio| {
+            let (playing, starting) = ([World, Chatter, Vo, Music], [World, Chatter, Vo]);
+            audio.out.with(|m| m.hold(&playing, &starting));
+        };
+        const CUE: &str = "made_up_survival_lp";
+        for before in [true, false] {
+            let mut audio = GameAudio::silent(None);
+            let key = name_hash(CUE);
+            audio.keys.insert(key, Some(Arc::new(heartbeat())));
+            if before {
+                audio.ui_sound(CUE);
+                assert!(heard(&audio, 12).contains(&11));
+            }
+            pause(&audio);
+            if !before {
+                audio.ui_sound(CUE);
+            }
+            // (The first hundredth lets a sound cut off glide out.)
+            assert_eq!(heard(&audio, 200), Vec::<usize>::new());
+            let menu = SoundBuffer {
+                hash: 2,
+                channels: 1,
+                rate: 48_000,
+                samples: vec![16_384; 4800].into(),
+            };
+            audio.out.with(|m| m.play(Play::flat(menu).ui()));
+            assert_eq!(heard(&audio, 20).len(), 10);
+            audio.out.with(|m| m.release());
+            // Where it was: 0.12 s in, or at its start.
+            let on = heard(&audio, 80);
+            let first = if before { 0 } else { 10 };
+            assert_eq!(on.first(), Some(&first), "{on:?}");
+            // The once-only track waited too, and has run out by now.
+            assert_eq!(audio.out.with(|m| m.voice_count()), 4);
+        }
+    }
+
     /// Keys with no sound, broken nearer than one with a sound, don't
     /// take its place.
     #[test]
@@ -5952,6 +6167,7 @@ mod tests {
         let layers = (0..4)
             .map(|i| Layer {
                 start: 0.01 * i as f32,
+                looping: m2_assets::voice::TrackLoop::ONCE,
                 sounds: KeySounds::clone(&one),
             })
             .collect();

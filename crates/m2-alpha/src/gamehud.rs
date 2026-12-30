@@ -1602,6 +1602,9 @@ fn is_sound_command(command: &str) -> bool {
 enum Output {
     Frame {
         prims: Vec<Prim>,
+        /// How many of them come before the Flash movies' first
+        /// ([`GameHud::paint`]).
+        under_flash: usize,
         images: Vec<(u32, Option<Image>)>,
         log: Vec<String>,
         /// The mission calls whose callbacks the HUD called.
@@ -1701,6 +1704,7 @@ pub struct GameHud {
     rx: Receiver<Output>,
     status: Status,
     prims: Vec<Prim>,
+    under_flash: usize,
     /// Decoded and waiting for an egui context to upload them.
     pending: Vec<(u32, Option<Image>)>,
     /// Textures by asset hash (`None`: missing in the archive).
@@ -1754,6 +1758,13 @@ impl std::fmt::Debug for GameHud {
     }
 }
 
+/// Covers the whole screen with `colour` (RGBA, 0 to 1).
+pub fn paint_cover(painter: &egui::Painter, colour: [f32; 4]) {
+    let [r, g, b, a] = colour.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+    let colour = Color32::from_rgba_unmultiplied(r, g, b, a);
+    painter.rect_filled(painter.clip_rect(), 0.0, colour);
+}
+
 impl GameHud {
     /// Starts the HUD's scripts reading `install` in the background, their
     /// player `hero` whole at `max` health (play's, as the game starts;
@@ -1798,6 +1809,7 @@ impl GameHud {
             choices: Vec::new(),
             dropped_fanfare: false,
             prims: Vec::new(),
+            under_flash: 0,
             pending: Vec::new(),
             textures: HashMap::new(),
             pixels: HashMap::new(),
@@ -2026,6 +2038,7 @@ impl GameHud {
         match out {
             Output::Frame {
                 prims,
+                under_flash,
                 images,
                 log,
                 callbacks,
@@ -2086,6 +2099,7 @@ impl GameHud {
                 }
                 self.status = Status::Ready;
                 self.prims = prims;
+                self.under_flash = under_flash;
                 self.pending.extend(images);
             }
             Output::Failed(why) => self.fail(why),
@@ -2159,8 +2173,20 @@ impl GameHud {
     /// Paints the HUD as last drawn; solid prims (fills, fades) from
     /// egui's white texel. (As egui shapes, the PDA's thousands of small
     /// triangles smeared: their feathering assumes one winding.)
-    pub fn paint(&self, painter: &egui::Painter) {
-        self.paint_prims(painter, &self.prims);
+    ///
+    /// `cover`: the scripts' colour over the whole screen, if any (the red
+    /// at low health). From the 360 code: the widgets that are not Flash
+    /// movies are drawn in the order they were put up, and the Flash ones
+    /// after them all (0x82380E50, 0x82380868), so the cover, an image
+    /// widget put up in play, goes over the HUD and under the movies (the
+    /// pause menu, the PDA).
+    pub fn paint(&self, painter: &egui::Painter, cover: Option<[f32; 4]>) {
+        let at = self.under_flash.min(self.prims.len());
+        self.paint_prims(painter, &self.prims[..at]);
+        if let Some(colour) = cover {
+            paint_cover(painter, colour);
+        }
+        self.paint_prims(painter, &self.prims[at..]);
     }
 
     /// Paints the HUD's texture `name` over `rect` (screen points), tinted
@@ -3422,10 +3448,15 @@ impl Thread {
             }
         }
         let mut drew = Vec::new();
+        // The PDA's stand-in is its Flash movie's shapes.
+        let mut under_flash = (!prims.is_empty()).then_some(0);
         for item in items.iter().filter(shown) {
             let before = prims.len();
             self.prims(item, state, &mut prims, &mut want);
             if prims.len() > before {
+                if matches!(item, DrawItem::Flash { .. }) {
+                    under_flash.get_or_insert(before);
+                }
                 drew.push(item);
             }
         }
@@ -3601,6 +3632,7 @@ impl Thread {
             .map(|(name, data)| (name, post_numbers(&data)))
             .collect();
         Output::Frame {
+            under_flash: under_flash.unwrap_or(prims.len()),
             prims,
             images,
             log,
@@ -3851,6 +3883,7 @@ impl Thread {
         }
         Output::Frame {
             prims,
+            under_flash: 0,
             images,
             log,
             callbacks: Vec::new(),
@@ -9074,6 +9107,7 @@ impl TestShell {
     pub fn frame(&self, shell: ShellNews) {
         let out = Output::Frame {
             prims: Vec::new(),
+            under_flash: 0,
             images: Vec::new(),
             log: Vec::new(),
             callbacks: Vec::new(),
@@ -9094,6 +9128,11 @@ impl TestShell {
 
 #[cfg(test)]
 impl GameHud {
+    /// The game's HUD running, with nothing drawn.
+    pub fn test_ready() -> Self {
+        paint_tests::test_hud(Status::Ready, Vec::new())
+    }
+
     /// A front end still loading, whose thread is the test: what it says
     /// is heard at the next update.
     pub fn test_shell() -> (Self, TestShell) {
@@ -9128,6 +9167,7 @@ mod paint_tests {
             choices: Vec::new(),
             dropped_fanfare: false,
             shell: ShellNews::default(),
+            under_flash: prims.len(),
             prims,
             pending: Vec::new(),
             textures: HashMap::new(),
@@ -9163,7 +9203,7 @@ mod paint_tests {
         hud.upload(&ctx);
         let out = ctx.run_ui(crate::ui::headless_input(800, 600, 0.0), |ui| {
             let ctx = ui.ctx();
-            hud.paint(&ctx.layer_painter(egui::LayerId::background()));
+            hud.paint(&ctx.layer_painter(egui::LayerId::background()), None);
         });
         let mut delta = out.textures_delta;
         delta.clear();
@@ -9177,6 +9217,40 @@ mod paint_tests {
             .flatten()
             .collect();
         assert!(verts.iter().any(|v| v.color.a() > 150 && v.pos.x > 700.0));
+    }
+
+    /// The scripts' red goes over the HUD's own pieces and under a Flash
+    /// movie's, over the whole screen at its own level.
+    #[test]
+    fn a_cover_goes_over_the_hud_and_under_the_flash_movies() {
+        let piece = |colour| quad(None, [10.0, 10.0, 90.0, 90.0], [0.0; 4], colour, 0.0);
+        let mut hud = test_hud(
+            Status::Ready,
+            vec![piece([0.0, 1.0, 0.0, 1.0]), piece([0.0, 0.0, 1.0, 1.0])],
+        );
+        hud.under_flash = 1;
+        let order = |cover| {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(crate::ui::headless_input(800, 600, 0.0), |ui| {
+                hud.paint(&ui.ctx().layer_painter(egui::LayerId::background()), cover);
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Mesh(m) => Some((m.vertices[0].color, 0.0)),
+                    egui::Shape::Rect(r) => Some((r.fill, r.rect.width())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let (green, blue) = (Color32::GREEN, Color32::BLUE);
+        assert_eq!(order(None), [(green, 0.0), (blue, 0.0)]);
+        let red = Color32::from_rgba_unmultiplied(255, 0, 0, 100);
+        assert_eq!(
+            order(Some([1.0, 0.0, 0.0, 100.0 / 255.0])),
+            [(green, 0.0), (red, 800.0), (blue, 0.0)]
+        );
     }
 
     #[test]
@@ -9209,6 +9283,7 @@ mod paint_tests {
 
     fn frame(log: &[&str]) -> Output {
         Output::Frame {
+            under_flash: 0,
             prims: Vec::new(),
             images: Vec::new(),
             log: log.iter().map(|l| (*l).to_owned()).collect(),
