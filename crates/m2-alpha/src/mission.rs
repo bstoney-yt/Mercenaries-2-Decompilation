@@ -11380,6 +11380,19 @@ fn layer_vehicles_gone(
     gone
 }
 
+/// Runs `script` as a contract's and does what it asks of `game`, with no
+/// mission going (for `--mounted-gun-check`).
+pub(crate) fn run_script(game: &mut Game, script: &str) -> anyhow::Result<()> {
+    let failed = |e: m2_game::mission::MissionError| anyhow::anyhow!("{e}");
+    let data = m2_game::mission::GameData::default();
+    let mut mission = Mission::new(data, "Mattias", [0.0; 3]).map_err(failed)?;
+    mission.run(script, "check").map_err(failed)?;
+    for c in mission.take_commands() {
+        obey(game, &mission, &mut Fleet::default(), &c);
+    }
+    Ok(())
+}
+
 fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> bool {
     if let Some(v) = ordered_off_patrol(mission, c) {
         game.traffic.take_orders(v);

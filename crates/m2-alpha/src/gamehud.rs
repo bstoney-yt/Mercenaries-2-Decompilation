@@ -1842,6 +1842,12 @@ impl GameHud {
             .count()
     }
 
+    /// Every picture the HUD last drew, by hash (for
+    /// `--mounted-gun-check`, which looks for the guns' reticles).
+    pub fn pictures_drawn(&self) -> HashSet<u32> {
+        self.prims.iter().filter_map(|p| p.texture).collect()
+    }
+
     /// How many pieces of her GPS route the minimap last drew (for
     /// `--gps-check`).
     pub fn route_drawn(&self) -> usize {
@@ -5733,7 +5739,7 @@ fn ammo(
 
 /// `GuiReticleUpdate`'s seven values for `s` (see [`Thread::feed`]): the
 /// standing, x, y, the spread twice, the target's health and most.
-fn reticle_values(s: &HudState) -> [Option<f32>; 7] {
+pub(crate) fn reticle_values(s: &HudState) -> [Option<f32>; 7] {
     let (standing, hp, most) = match s.target {
         Some((kind, hp, most)) => (if kind < 0 { -90.0 } else { 0.0 }, hp as f32, most as f32),
         None => (0.0, -1.0, -1.0),
