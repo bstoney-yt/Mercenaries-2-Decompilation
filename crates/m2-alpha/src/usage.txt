@@ -274,6 +274,10 @@ m2-alpha [options]
   --fanfare-check        no world, no pictures: the contract-complete panel in
                          the game's HUD scripts, counted up and closed with
                          Enter (fanfare-check: PASS or FAIL)
+  --combat-music-check   no world, no pictures, no sound: the score by the game's
+                         music scripts, with three soldiers aware of her and
+                         with nobody, after the pause menu and beside a radio
+                         (combat-music-check: PASS or FAIL)
   --sea-check            offscreen, no world: the sea over a flat bed, seen
                          along the water; what lies under it is not white
                          with foam and a shelf draws no line across it
