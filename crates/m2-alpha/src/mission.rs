@@ -1729,6 +1729,9 @@ pub(crate) struct Fleet {
     /// Set out of a delivery's helicopter at its exit: not placed afresh
     /// where `Ai.Deploy` moves them (round the helicopter).
     set_out: HashSet<u32>,
+    /// Those that have been in the world: one the scripts move is placed
+    /// afresh here, but not sent off again ([`send_off`]).
+    made: HashSet<u32>,
     /// Those let go, by the scripts' time until which the scripts keep
     /// them at the drop point as they fall and land.
     landing: HashMap<u32, f64>,
@@ -7799,6 +7802,10 @@ impl Fleet {
                             {
                                 return false;
                             }
+                            if self.made.insert(g) {
+                                let name = w.placed_as.get(&g).unwrap_or(&o.name);
+                                send_off(physics, &world.index.template_db, v, name);
+                            }
                             // For `--parked-settle-check`.
                             if !v.spec.is_boat() && !flown {
                                 let given = turn.is_none();
@@ -8031,6 +8038,33 @@ impl Fleet {
                 }
             }
         }
+    }
+}
+
+/// Sends vehicle `v`, just made as template `name`, off at the speed and
+/// spin of the template's `InitialVelocity`, if it has one: all that makes
+/// the weapons wager's cars fly (PmcCon031's script only spawns them).
+///
+/// From the 360 code: 0x82186C58, as an object's physics actor first gets
+/// its bodies (0x821831B0). See [`m2_engine::initial_velocity`].
+fn send_off(
+    physics: &mut m2_engine::Physics,
+    db: &Templates,
+    v: &crate::scene::ParkedVehicle,
+    name: &str,
+) {
+    let ids = db.ids(name);
+    let Some(launch) = ids.iter().find_map(|id| db.initial_velocities.get(id)) else {
+        return;
+    };
+    let Some((id, m)) = (v.id).and_then(|id| Some((id, physics.vehicle_transform(id)?))) else {
+        return;
+    };
+    let (_, turn, at) = m.to_scale_rotation_translation();
+    if let Some((velocity, spin)) = launch.launch(turn) {
+        physics.set_vehicle_velocity(id, velocity);
+        physics.set_vehicle_spin(id, spin);
+        eprintln!("mission: {name} sent off from {at:.1} at {velocity:.1} m/s");
     }
 }
 
@@ -18879,6 +18913,142 @@ mod tests {
         let mut check = FlingCheck::default();
         check.finish();
         assert!(check.done, "a run with no verdict ends failed");
+    }
+
+    /// The weapons wager's four cars (PmcCon031), made as its script makes
+    /// them, where it makes them, fly at their templates' speeds and come
+    /// down in front of its recoilless rifles, which look along +z.
+    #[test]
+    fn the_wagers_cars_fly_from_where_its_script_makes_them() {
+        use m2_engine::initial_velocity::InitialVelocity;
+        use m2_math::glam::Quat;
+        const DT: f32 = 1.0 / 60.0;
+        // The nearer rifle to the first car, from the wager's layer.
+        let rifle = Vec3::new(2759.3, 0.0, -854.1);
+        let mut index = m2_engine::world::WorldIndex::default();
+        for (i, (name, _, velocity)) in FLUNG.into_iter().enumerate() {
+            let id = 0x8000_0100 + i as u32;
+            index.template_db.names.insert(id, name.into());
+            let launch = InitialVelocity {
+                linear_local: velocity,
+                angular: Vec3::Y * 15.0,
+                ..Default::default()
+            };
+            index.template_db.initial_velocities.insert(id, launch);
+        }
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = crate::Scene::new(&mut backend).unwrap();
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        // Flat ground in place of the villa's lawn.
+        world.physics.add_static(
+            m2_engine::physics::StaticKey::Cell(1),
+            &m2_engine::physics::CollisionShape::cuboid(Vec3::new(400.0, 5.0, 400.0)),
+            Vec3::new(rifle.x, -5.0, rifle.z),
+            Quat::IDENTITY,
+        );
+        world.physics.step(DT);
+        scene.world = Some(world);
+        scene.catalogue = Some(Default::default());
+        scene.player = Some(crate::player::Player::new(rifle.x, rifle.z, 0.0, None));
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let mut fleet = Fleet::default();
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let guids = FLUNG.map(|(name, at, _)| {
+            let guid = m.spawn(name, at.with_y(0.0).to_array()).unwrap();
+            let mut spec = crate::npc::tests::tank(Default::default());
+            (spec.kind, spec.tracked, spec.mass) = ("car".into(), false, 1500.0);
+            game.scene.vehicles.push(crate::scene::ParkedVehicle {
+                spec,
+                model: crate::npc::tests::empty_model(),
+                id: None,
+                wrecked: false,
+                guid: Some(guid),
+                spot: None,
+                crew: Vec::new(),
+                turret: 0.0,
+                hijack_nodes: Vec::new(),
+                door_turns: Vec::new(),
+                gun: 0.0,
+                aims: Vec::new(),
+                rolled: 0.0,
+                fake_wheels: None,
+                fired: 0,
+                mg_fired: 0,
+                mount_fired: Vec::new(),
+                damage: 0.0,
+                hit: 0.0,
+                parts: None,
+                loose: Vec::new(),
+                debris_thrown: false,
+                gone: false,
+            });
+            guid
+        });
+        fleet.sync(&mut game, &mut m, &[]);
+        let ids: Vec<_> = (game.scene.vehicles.iter())
+            .map(|v| v.id.expect("placed"))
+            .collect();
+        for (&id, (name, at, velocity)) in ids.iter().zip(FLUNG) {
+            let physics = &game.scene.world.as_ref().unwrap().physics;
+            let from = physics.vehicle_transform(id).unwrap().w_axis.truncate();
+            assert!(from.distance(at.with_y(0.0)) < 1e-2, "{name} at {from}");
+            let v = physics.vehicle_velocity(id);
+            assert!(v.distance(velocity) < 1e-3, "{name} goes off at {v}");
+            // Its 15 radians a second, held to what a body may turn.
+            let spin = physics.vehicle_spin(id).y;
+            assert!((spin - m2_engine::physics::MAX_ANGULAR_SPEED).abs() < 1e-3);
+        }
+        // A second on, each is where a thrown body would be.
+        for _ in 0..60 {
+            fleet.sync(&mut game, &mut m, &[]);
+            game.scene.world.as_mut().unwrap().physics.step(DT);
+        }
+        for (&id, (name, at, velocity)) in ids.iter().zip(FLUNG) {
+            let physics = &game.scene.world.as_ref().unwrap().physics;
+            let now = physics.vehicle_transform(id).unwrap().w_axis.truncate();
+            let want = at.with_y(0.0) + velocity - Vec3::Y * (0.5 * 9.81);
+            println!("{name}: {now:.1} after 1 s, {want:.1} as thrown");
+            assert!(now.distance(want) < 1.5, "{name} at {now}, not {want}");
+        }
+        // All come down in front of the rifles, 40 to 75 m out.
+        let mut down = [None; 4];
+        for _ in 0..240 {
+            let world = game.scene.world.as_mut().unwrap();
+            world.physics.step(DT);
+            for (&id, down) in ids.iter().zip(&mut down) {
+                let now = world.physics.vehicle_transform(id).unwrap().w_axis;
+                if now.y < 1.0 {
+                    down.get_or_insert(now.truncate().with_y(0.0) - rifle);
+                }
+            }
+        }
+        for (down, (name, ..)) in down.into_iter().zip(FLUNG) {
+            let ahead = down.expect("it comes down");
+            println!("{name}: comes down {ahead:.1} from the rifle");
+            assert!(ahead.z > ahead.x.abs(), "{name} {ahead}");
+            assert!((40.0..75.0).contains(&ahead.length()), "{name} {ahead}");
+        }
+
+        // Moved by the scripts, one is placed there and left standing.
+        let to = Vec3::new(rifle.x + 100.0, 0.0, rifle.z);
+        m.lua()
+            .globals()
+            .set("flung", m2_game::events::guid_value(guids[0]))
+            .unwrap();
+        m.run(
+            &format!("Object.SetPosition(flung, {}, {}, {})", to.x, to.y, to.z),
+            "a flung car moved",
+        )
+        .unwrap();
+        for c in m.take_commands() {
+            obey(&mut game, &m, &mut fleet, &c);
+        }
+        fleet.sync(&mut game, &mut m, &[]);
+        let id = game.scene.vehicles[0].id.expect("placed again");
+        let physics = &game.scene.world.as_ref().unwrap().physics;
+        let at = physics.vehicle_transform(id).unwrap().w_axis.truncate();
+        assert!(at.distance(to) < 1.0, "{at}");
+        assert_eq!(physics.vehicle_velocity(id), Vec3::ZERO);
     }
 
     #[test]
