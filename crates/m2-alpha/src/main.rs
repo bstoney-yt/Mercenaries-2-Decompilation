@@ -945,6 +945,8 @@ struct Options {
     /// Clicks in the front end (`--shell-click x,y`, screen pixels): the
     /// key slot each takes, and where.
     shell_clicks: Vec<(usize, [f32; 2])>,
+    /// `--fling-check` ([`mission::FlingCheck`]).
+    fling_check: bool,
     /// With `--mission --autoplay --screenshot`: seconds to play on after
     /// the contract is done.
     after_contract: f32,
@@ -1358,6 +1360,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--call-extraction" => o.call_extraction = Some(value()?.parse()?),
             "--carry-check" => o.carry_check = Some(value()?.parse()?),
             "--winch-check" => o.winch_check = true,
+            "--fling-check" => (o.fling_check, o.mission) = (true, true),
             "--bash-target" => {
                 let v = value()?;
                 o.knock_target = v.ends_with('k');
@@ -6841,6 +6844,7 @@ fn mission_for_screenshot(
         .with_paradrop_check(options.paradrop_check);
     link.check_node_damage = options.check_node_damage;
     link.check_building_damage = options.check_building_damage;
+    link.fling_check = options.fling_check.then(Default::default);
     if options.part_destroy_check {
         link.part_destroy_check = Some(mission::PartDestroyCheck::default());
     }
@@ -8992,6 +8996,7 @@ fn mission_for_screenshot(
             rows.join(", ")
         );
     }
+    (link.fling_check.iter_mut()).for_each(mission::FlingCheck::finish);
     // A `--part-destroy-check` that never passed or failed fails here,
     // naming the step it was waiting on.
     if let Some(c) = link.part_destroy_check.as_mut() {
