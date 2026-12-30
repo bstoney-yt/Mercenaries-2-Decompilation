@@ -137,6 +137,9 @@ pub struct MissionView {
     /// How black the scripts' screen fade has it, 0 to 1 (as she is
     /// moved to the next contract).
     pub black: f32,
+    /// The colour (RGBA, 0 to 1) the scripts cover her screen with, over
+    /// the HUD: the red as her health falls under 10 ([`Cover`]).
+    pub cover: Option<[f32; 4]>,
     /// The objectives to do, readable.
     pub objectives: Vec<String>,
     /// The tutorial line up, readable.
@@ -1503,6 +1506,8 @@ pub struct MissionLink {
     profile_options: (bool, bool, bool),
     /// Time not yet given to the scripts.
     lag: f32,
+    /// Her own screen fade ([`MissionView::cover`]).
+    cover: Cover,
     /// The ten-second mark at which the scripts' place for her was last
     /// logged as apart from hers ([`log_held_apart`]).
     apart_logged: i64,
@@ -1770,6 +1775,35 @@ fn is_subtitle_line(line: &str) -> bool {
 /// memory log.
 static DATA_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Her own screen fade ([`m2_game::gui_runtime::player_cover`]) between the
+/// scripts' steps: drawn as it goes from the step before the last to the
+/// last, so that it is smooth at any frame rate, and a step (0.1 s) late.
+/// The port's own, as the scripts' interface runs in the scripts' steps
+/// here; the 360 runs it each frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct Cover {
+    was: Option<[f32; 4]>,
+    now: Option<[f32; 4]>,
+}
+
+impl Cover {
+    /// The scripts took a step, after which it is `now`.
+    fn step(&mut self, now: Option<[f32; 4]>) {
+        self.was = std::mem::replace(&mut self.now, now);
+    }
+
+    /// Its colour `part` (0 to 1) of a step after the last.
+    fn at(&self, part: f32) -> Option<[f32; 4]> {
+        // Coming or going, it is clear at the other end.
+        let clear = |c: [f32; 4]| [c[0], c[1], c[2], 0.0];
+        let to = self.now.or(self.was.map(clear))?;
+        let from = self.was.unwrap_or(clear(to));
+        let part = part.clamp(0.0, 1.0);
+        let c = std::array::from_fn(|i| from[i] + (to[i] - from[i]) * part);
+        (c[3] > 0.0).then_some(c)
+    }
+}
+
 impl MissionLink {
     /// Starts reading the scripts and layers from `install` in the
     /// background; play goes on meanwhile. `drivers` (a name for errors,
@@ -1820,6 +1854,7 @@ impl MissionLink {
                 (p.invert_y != 0, p.rumble != 0, p.autosave != 0)
             },
             lag: 0.0,
+            cover: Cover::default(),
             apart_logged: -1,
             camera_log: crate::camera_log::CameraLog::default(),
             camera_kept: false,
@@ -5129,7 +5164,6 @@ impl MissionLink {
             // The scripts heal her and watch her health.
             game.combat.scripted_health = true;
             if std::mem::take(&mut game.combat.revived) {
-                mission.player_died();
                 // Stood up by the alpha (no revive from the scripts in
                 // time): her object lives again, as their `Object.Revive`
                 // would have it. Left dead, every later death watch on her
@@ -5400,6 +5434,7 @@ impl MissionLink {
             // 10_BRV_J and PmcCon003's 12_CAR_J never ended, rounds 23
             // and 28).
             m2_game::gui_runtime::tick(mission.lua(), f64::from(STEP));
+            (self.cover).step(m2_game::gui_runtime::player_cover(mission.lua()));
             lines.extend(mission.take_log());
             // The parts' states applied last step: what they hid no
             // longer keeps the object alive (0x82289020's shown-piece
@@ -7129,6 +7164,7 @@ impl MissionLink {
         MissionView {
             status: None,
             black: mission.black(),
+            cover: self.cover.at(self.lag / STEP),
             tutorial: self.tutorial(),
             game_tutorial: self.tutorial.clone(),
             key_names: crate::input::token_keys(&self.keys),
@@ -13974,6 +14010,27 @@ pub(crate) fn stand_in_faction_manager(labelled: &[u32]) -> Mission {
 #[cfg(test)]
 mod tests {
 
+    /// Her screen fade runs evenly between the scripts' steps, in and out,
+    /// and is gone a step after they end it at once.
+    #[test]
+    fn a_cover_is_smooth_between_the_scripts_steps() {
+        let red = |alpha: f32| Some([1.0, 0.0, 0.0, alpha]);
+        let alpha = |c: &Cover, part| c.at(part).map_or(0.0, |c| c[3]);
+        let mut c = Cover::default();
+        assert_eq!(c.at(0.5), None);
+        c.step(red(0.2));
+        assert!((alpha(&c, 0.5) - 0.1).abs() < 1e-6);
+        assert_eq!(c.at(0.5).unwrap()[..3], [1.0, 0.0, 0.0]);
+        c.step(red(0.4));
+        assert!((alpha(&c, 0.0) - 0.2).abs() < 1e-6);
+        assert!((alpha(&c, 0.5) - 0.3).abs() < 1e-6);
+        c.step(None);
+        assert!((alpha(&c, 0.5) - 0.2).abs() < 1e-6);
+        assert_eq!(c.at(1.0), None);
+        c.step(None);
+        assert_eq!(c.at(0.0), None);
+    }
+
     /// A target a blast catches falls to whoever's the blast is; one another's
     /// strike caught as well as hers is hers, and one she rams too. Another's
     /// is dead to the scripts at once, nobody's kill.
@@ -16013,6 +16070,135 @@ mod tests {
             assert_eq!(link.contracts_cancelled(), 1);
             assert_eq!(link.cancelled_by_death(), 0, "died before: {died_before}");
         }
+    }
+
+    /// Stands in for `MrxGui`'s fade of her own screen and for the hero
+    /// module: `to(seconds, alpha)` fades, and her death ends the red and a
+    /// heartbeat at once, and is counted.
+    const RED: &str = r#"
+        local G = _GuiInternal
+        red = G.CreateImageWidget()
+        G.SetWidgetFullscreen(red, true)
+        G.SetWidgetColor(red, 255, 0, 0, 0)
+        G.ActivateWidget(red, true)
+        MrxGuiBase = { WidgetIdIndex = { [red] = { BasicData = {
+            name = "Fullscreen Fade Effect Widget", uOwnerGuid = 1 } } } }
+        function to(seconds, alpha)
+            local k = -4096
+            G.InterpolateWidget(red, seconds, k, k, k, k, k, k, k, alpha)
+        end
+        deaths = 0
+        Hero = { OnDeath = function(her)
+            if not Object.IsPlayerControlled(her) then return end
+            deaths = deaths + 1
+            to(0, 0)
+            Sound.StopSound(0, "made_up_beat")
+        end }
+    "#;
+
+    /// How strong the red over her screen is, of 255.
+    fn red_level(link: &super::MissionLink) -> f32 {
+        link.view().cover.map_or(0.0, |c| c[3] * 255.0)
+    }
+
+    /// The red of her survival mode, from the scripts' widget to the HUD's
+    /// view: in over 0.3 s, held, out over 3 s, a step late at most and
+    /// moving each frame.
+    #[test]
+    fn the_scripts_red_reaches_the_hud_in_their_time() {
+        const DT: f32 = 1.0 / 60.0;
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        run_script(&mut link, RED);
+        // The levels of the next `seconds`, a frame each.
+        let mut play = |link: &mut super::MissionLink, seconds: f32| -> Vec<f32> {
+            (0..(seconds / DT).round() as u32)
+                .map(|_| {
+                    link.tick(&mut game, DT);
+                    red_level(link)
+                })
+                .collect()
+        };
+        assert!(play(&mut link, 0.5).iter().all(|&a| a == 0.0));
+        run_script(&mut link, "to(0.3, 100)");
+        let up = play(&mut link, 3.0);
+        let full = up.iter().position(|&a| a > 99.5).unwrap() as f32 * DT;
+        assert!((0.28..=0.52).contains(&full), "{full}");
+        assert!(up[(0.55 / DT) as usize..].iter().all(|&a| a > 99.5));
+        run_script(&mut link, "to(3, 0)");
+        let out = play(&mut link, 3.5);
+        let gone = out.iter().position(|&a| a == 0.0).unwrap() as f32 * DT;
+        assert!((2.95..=3.25).contains(&gone), "{gone}");
+        let fading = &out[(0.3 / DT) as usize..(2.7 / DT) as usize];
+        assert!(fading.windows(2).all(|w| w[1] < w[0]), "{fading:?}");
+    }
+
+    /// Her death ends the red while she still lies there, and her
+    /// heartbeat with it: the scripts' own `OnDeath` is told as she dies,
+    /// once, not as she is stood up again.
+    #[test]
+    fn her_death_ends_the_scripts_red_at_once() {
+        for stood_up_by_the_scripts in [true, false] {
+            let mut game = test_game();
+            let mut link = linked(&mut game, false);
+            run_script(&mut link, RED);
+            run_script(&mut link, "to(0, 100)");
+            for _ in 0..3 {
+                link.tick(&mut game, 0.1);
+            }
+            assert!(red_level(&link) > 99.5);
+            link.take_sounds();
+            die(&mut link, &mut game);
+            assert!(game.combat.down > 0.0, "still down");
+            assert_eq!(red_level(&link), 0.0);
+            assert_eq!(link.take_sounds(), [("made_up_beat".to_owned(), true)]);
+            if stood_up_by_the_scripts {
+                run_script(&mut link, "Object.Revive(Player.GetCharacter(1))");
+                link.tick(&mut game, 0.1);
+                assert!(game.combat.revive_hp.is_some());
+            } else {
+                // As the alpha stands her up ([`crate::combat`]).
+                game.combat.down = 0.0;
+                game.combat.hp = 100.0;
+                game.combat.revived = true;
+            }
+            for _ in 0..3 {
+                link.tick(&mut game, 0.1);
+            }
+            let told: i64 = lua_of(&link).load("return deaths").eval().unwrap();
+            assert_eq!(told, 1);
+        }
+    }
+
+    /// A retry loads in place, in the same scripts: the red up then goes
+    /// as their load ends her survival mode, over 0.1 s (from the 360's
+    /// script b4420059). A save loaded starts everything anew.
+    #[test]
+    fn a_retry_load_ends_the_scripts_red() {
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        run_script(&mut link, RED);
+        run_script(
+            &mut link,
+            r#"for _, s in pairs(Scripts) do
+                   local load = s.LoadSingleton
+                   if load then s.LoadSingleton = function(...) load(...) to(0.1, 0) end end
+               end
+               to(0, 100)"#,
+        );
+        let super::State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        mission.world().borrow_mut().retry_save = Some("{}".into());
+        for _ in 0..3 {
+            link.tick(&mut game, 0.1);
+        }
+        assert!(red_level(&link) > 99.5);
+        run_script(&mut link, r#"Pg.LoadGame("retry")"#);
+        for _ in 0..5 {
+            link.tick(&mut game, 0.1);
+        }
+        assert_eq!(red_level(&link), 0.0);
     }
 
     // The 360's minimap steps its blips' animations every frame. Stepped

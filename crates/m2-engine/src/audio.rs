@@ -424,6 +424,9 @@ pub struct Play {
     /// [`FIRE_CEILING`]. The number is the fire's own, which the voices of
     /// its tracks share.
     pub fire: Option<u64>,
+    /// Held while the world is ([`Mixer::hold`]), whatever its category: a
+    /// sound of play that is no category the pause menu holds.
+    pub waits: bool,
 }
 
 impl Play {
@@ -439,6 +442,7 @@ impl Play {
             wait: 0.0,
             ramps: (0.0, 0.0),
             fire: None,
+            waits: false,
         }
     }
 
@@ -479,6 +483,14 @@ impl Play {
         Self {
             wait: least + (most - least) * draw.clamp(0.0, 1.0),
             ramps: record.envelope.unwrap_or_default(),
+            ..self
+        }
+    }
+
+    /// Marks it held while the world is ([`Play::waits`]).
+    pub fn waits(self) -> Self {
+        Self {
+            waits: true,
             ..self
         }
     }
@@ -774,6 +786,9 @@ pub struct Mixer {
     send: Vec<f32>,
     /// The categories whose sounds start held ([`Self::hold`]).
     holding: [bool; Category::ALL],
+    /// Whether the world is held, and so those that wait with it
+    /// ([`Play::waits`]).
+    world_held: bool,
     /// The highest sample given out and the highest mixed, before the
     /// limiter ([`Self::take_peaks`]).
     peaks: (f32, f32),
@@ -804,6 +819,7 @@ impl Mixer {
             reverb: None,
             send: Vec::new(),
             holding: [false; Category::ALL],
+            world_held: false,
             peaks: (0.0, 0.0),
             mix_gain: 1.0,
             fires: Vec::new(),
@@ -815,16 +831,18 @@ impl Mixer {
     /// Holds the sounds playing in `playing`'s categories where they are,
     /// silent, and those starting from now on in `starting`'s, until
     /// [`Self::release`] (a pause menu: the world's sounds wait with the
-    /// world, while the menu's own, and its music, play).
+    /// world, while the menu's own, and its music, play). Those that wait
+    /// with the world ([`Play::waits`]) are held in any category.
     pub fn hold(&mut self, playing: &[Category], starting: &[Category]) {
         for v in &mut self.voices {
-            if playing.contains(&v.play.category) {
+            if v.play.waits || playing.contains(&v.play.category) {
                 v.held = true;
             }
         }
         for c in starting {
             self.holding[c.index()] = true;
         }
+        self.world_held = true;
     }
 
     /// Plays every held sound on from where it was held.
@@ -833,6 +851,7 @@ impl Mixer {
             v.held = false;
         }
         self.holding = [false; Category::ALL];
+        self.world_held = false;
     }
 
     pub fn rate(&self) -> u32 {
@@ -889,7 +908,7 @@ impl Mixer {
         if waiting && !play.looping {
             return id;
         }
-        let held = self.holding[play.category.index()];
+        let held = self.holding[play.category.index()] || (play.waits && self.world_held);
         self.voices.push(Voice {
             id,
             play,
@@ -1653,9 +1672,11 @@ pub struct KeySounds {
 /// From the 360 code: a cue of several waves (`PalCueVar_MultiWave`,
 /// 0x828451C0) starts a wave for each track as the cue's time reaches the
 /// track's start (0x82844A20, 0x82842088), each at its record's drawn
-/// level times its track's (0x82838558). Not done: a track that loops
-/// itself ([`m2_assets::voice::TrackLoop`]) over a record that doesn't is
-/// played once.
+/// level times its track's (0x82838558). A track that loops itself for
+/// ever ([`m2_assets::voice::TrackLoop`]) over a record that doesn't is
+/// played by its passes ([`Layer::pass`]) where a cue is started flat; on
+/// objects and fires it is still played once, and one with a count of
+/// passes is played once everywhere (not done).
 #[derive(Clone, Debug)]
 pub struct Layer {
     /// Seconds from the cue's start.
@@ -1663,6 +1684,44 @@ pub struct Layer {
     /// Its record's sounds; the volume is the record's level times the
     /// track's, on dry ground ([`level_at`]).
     pub sounds: KeySounds,
+    /// How its track loops.
+    pub looping: m2_assets::voice::TrackLoop,
+}
+
+impl Layer {
+    /// One pass of its track's loop, of `sound` played at `rate` times its
+    /// own, to be looped from the loop's start on; and that start, seconds
+    /// after the cue's. `None` for a track that doesn't loop for ever, or
+    /// whose record loops itself.
+    ///
+    /// From the 360 code: when the track's time reaches the loop's end it
+    /// goes back to the loop's start, and the record is started again as
+    /// its own start comes (0x82842088, 0x82841DA8, 0x82844BE8). A sound
+    /// longer than what is left of its pass is cut there, where the 360
+    /// starts another wave beside it (not done; the heartbeat's beats, the
+    /// one use, are far shorter).
+    pub fn pass(&self, sound: &SoundBuffer, rate: f32) -> Option<(SoundBuffer, f32)> {
+        let over = &self.looping;
+        let length = over.end - over.start;
+        if !over.is_endless()
+            || self.sounds.plays_on()
+            || over.start < 0.0
+            || length <= 0.0
+            || !(over.start..over.end).contains(&self.start)
+        {
+            return None;
+        }
+        let sound = SoundBuffer {
+            rate: (sound.rate as f32 * rate).round().max(1.0) as u32,
+            ..sound.clone()
+        };
+        let mut pass = mix_layers(sound.hash, &[(&sound, self.start - over.start, 1.0)])?;
+        let frames = (length * pass.rate as f32).round().max(1.0) as usize;
+        let mut samples = pass.samples.to_vec();
+        samples.resize(frames * usize::from(pass.channels), 0);
+        pass.samples = samples.into();
+        Some((pass, over.start))
+    }
 }
 
 /// A mixed cue's track as [`KeySounds`] mixes it.
@@ -1988,6 +2047,7 @@ impl KeySounds {
                 Some(Layer {
                     start: track.start,
                     sounds,
+                    looping: track.looping,
                 })
             });
             Arc::new(layers.collect())
@@ -3379,6 +3439,38 @@ mod tests {
             rate,
             samples: (0..frames).map(|_| 16384i16).collect(),
         }
+    }
+
+    /// A pass of a track that loops for ever is as long as its loop, with
+    /// the sound where its record starts; a track that loops otherwise, or
+    /// whose record loops itself, has none.
+    #[test]
+    fn a_tracks_pass_is_as_long_as_its_loop() {
+        use m2_assets::voice::TrackLoop;
+        let layer = |start, passes, from, end| Layer {
+            start,
+            sounds: KeySounds::default(),
+            looping: TrackLoop {
+                passes,
+                start: from,
+                end,
+            },
+        };
+        let sound = tone(1000, 100);
+        let on = |s: &SoundBuffer| s.samples.iter().filter(|&&s| s != 0).count();
+        let (pass, from) = layer(0.3, 0xff, 0.1, 0.9).pass(&sound, 1.0).unwrap();
+        assert_eq!((pass.frames(), on(&pass), from), (800, 100, 0.1));
+        assert_eq!((pass.samples[199], pass.samples[200]), (0, 16384));
+        // A sound twice as fast, and one cut at the pass's end.
+        let (pass, _) = layer(0.3, 0xff, 0.1, 0.9).pass(&sound, 2.0).unwrap();
+        assert_eq!((pass.seconds(), on(&pass)), (0.8, 100));
+        let (pass, _) = layer(0.3, 0xff, 0.1, 0.35).pass(&sound, 1.0).unwrap();
+        assert_eq!((pass.frames(), on(&pass)), (250, 50));
+        assert!(layer(0.3, 3, 0.1, 0.9).pass(&sound, 1.0).is_none());
+        assert!(layer(0.0, 0, -1.0, -1.0).pass(&sound, 1.0).is_none());
+        let mut looping = layer(0.3, 0xff, 0.1, 0.9);
+        looping.sounds.layers = Some(Arc::default());
+        assert!(looping.pass(&sound, 1.0).is_none());
     }
 
     #[test]

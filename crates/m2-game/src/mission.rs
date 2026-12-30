@@ -2915,9 +2915,12 @@ impl Mission {
         }
     }
 
-    /// The player died and is back on her feet: the hero module's
-    /// `OnDeath` sets its survival system up again once she is healthy.
-    pub fn player_died(&mut self) {
+    /// The player died: the hero module's `OnDeath`, as the engine calls
+    /// it of any object's script ([`crate::object_hooks`]). From the 360's
+    /// script (51728909): it ends her survival mode's red and heartbeat at
+    /// once, and sets its survival system up again as her health is next
+    /// over 5.
+    fn hero_died(&mut self) {
         self.log.push(format!("  t={:.1} player died", self.now));
         if let Err(e) = self.run("Hero.OnDeath(Player.GetCharacter(1))", "hero died") {
             self.log
@@ -3012,6 +3015,12 @@ impl Mission {
     /// runs ([`OBJECT_SCRIPTS`]) and the script has that hook
     /// ([`crate::object_hooks`]). A failure is logged.
     fn object_hook(&mut self, guid: u32, hook: &str, args: Vec<mlua::Value>) {
+        // Her own script is not in a record here: it is run by name, as
+        // her `OnActivate` is ([`HERO_ACTIVATE`]).
+        if guid == PLAYER && hook == ON_DEATH {
+            self.hero_died();
+            return;
+        }
         // A layer's entity has its record; one spawned in play has its
         // template's (noted as it was spawned, with the data its
         // template's record gives).
