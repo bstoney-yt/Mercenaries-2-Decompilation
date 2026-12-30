@@ -86,6 +86,7 @@ mod drown_check;
 mod entrance_marker;
 mod errlog;
 mod fanfare_check;
+mod fence_sight_check;
 mod flicker;
 mod flights;
 mod flow;
@@ -841,6 +842,9 @@ struct Options {
     /// `--cargo-check`: Xenia's El Grande drive with its crates aboard
     /// ([`cargo_check`]): each crate's shift, phase by phase.
     cargo_check: bool,
+    /// `--fence-sight-check`: people see through a chain-link fence
+    /// ([`fence_sight_check`]).
+    fence_sight_check: bool,
     /// `--raised-vehicle-check`: AllCon003's tank authored over the ground
     /// comes into play ([`raised_vehicle_check`]).
     raised_vehicle_check: bool,
@@ -1411,6 +1415,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--cargo-check" => {
                 o.cargo_check = true;
+                o.mission = true;
+            }
+            "--fence-sight-check" => {
+                o.fence_sight_check = true;
                 o.mission = true;
             }
             "--raised-vehicle-check" => {
@@ -7047,6 +7055,7 @@ fn mission_for_screenshot(
     let mut props_ready = 0.0;
     let mut cargo_wait =
         (options.cargo_check || options.cargo_settle_check).then(CargoWait::default);
+    let mut fence_sight = (options.fence_sight_check).then(fence_sight_check::Check::default);
     let mut raised = (options.raised_vehicle_check).then(raised_vehicle_check::Check::default);
     let mut parked_sleep = options.parked_car_sleeps_check.then(ParkedSleep::default);
     let mut shop_check = options.shop_check.clone().map(shopcheck::ShopCheck::new);
@@ -7856,6 +7865,12 @@ fn mission_for_screenshot(
             } else {
                 cargo_check(game, tick);
             }
+            break;
+        }
+        // With --fence-sight-check, she is put by the oil base's fence.
+        if let Some(c) = &mut fence_sight
+            && c.tick(game, tick)
+        {
             break;
         }
         // With --raised-vehicle-check, she is put by the contract's tank.
