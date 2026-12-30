@@ -511,7 +511,7 @@ impl RoadTraffic {
                 &stands[..],
             );
             self.place_people(
-                index,
+                (index, &zones),
                 &flood,
                 &viewer,
                 (in_vehicle, focus),
@@ -654,6 +654,7 @@ impl RoadTraffic {
     /// picks (0x8380ECD0's bit 2), the second 1.5 to 3.5 m on along it; a
     /// spot must pass [`m2_engine::population::person_spot`]. Inferred: the
     /// near probe looks straight ahead (its angle argument isn't read).
+    /// `zones` are those whose layer is in, as for the vehicles.
     /// A group's first spot must also find its box clear (0x8226BD10, the
     /// vehicles' box: [`road_population::spawn_box`] along the walkway)
     /// of vehicles and props, and of vehicles put out and not yet in the
@@ -666,7 +667,7 @@ impl RoadTraffic {
     #[allow(clippy::too_many_arguments)]
     fn place_people(
         &mut self,
-        index: &m2_engine::world::WorldIndex,
+        (index, zones): (&m2_engine::world::WorldIndex, &[&DensityZone]),
         flood: &Flood,
         viewer: &Viewer,
         (in_vehicle, focus): (bool, Vec3),
@@ -721,7 +722,8 @@ impl RoadTraffic {
                 let mut members = Vec::new();
                 for k in 0..group {
                     let entity = m2_engine::world::WALKER_BASE + made + k as u32;
-                    let Some(w) = index.walker_at(road, along + gap * k as f32, side, entity)
+                    let Some(w) =
+                        index.walker_at(zones, road, along + gap * k as f32, side, entity)
                     else {
                         break;
                     };
@@ -1968,6 +1970,112 @@ mod tests {
             assert_eq!(got.len(), 1);
             assert_eq!((got[0].1, got[0].5.x), (way, 0.0), "direction {direction}");
         }
+    }
+
+    /// How many passers-by are about her after ten seconds on a street of a
+    /// city, by the placer and the people both: `inn` are the layers in. A
+    /// contract's zone lies over the city's own, its layer 0xc0 and the
+    /// city's 0xc1, both wanting 6, as OilCon002's does over Maracaibo's
+    /// centre (each priority 32, the contract's entity the lower).
+    fn passers_by_with(inn: &[u32]) -> usize {
+        use crate::npc::{People, tests::ground, tests::kind};
+        const LIST: u32 = 0x8000_0008;
+        const CIV: u32 = 0x8000_0005;
+        let name = "Civ Casual (male)";
+        let mut street = road(10, &[(0.0, -150.0), (0.0, 150.0)]);
+        street.width = 26.0;
+        street.lanes = Some(m2_engine::population::RoadLanes {
+            strips: [(3, 5.0), (0, 8.0), (1, 4.0), (3, 5.0)],
+            direction: None,
+        });
+        let zone = |entity, layer| DensityZone {
+            entity,
+            name: String::new(),
+            layer,
+            static_layer: false,
+            outline: [
+                (-190.0, -190.0),
+                (190.0, -190.0),
+                (190.0, 190.0),
+                (-190.0, 190.0),
+            ]
+            .map(|(x, z)| Vec2::new(x, z))
+            .to_vec(),
+            vehicles: 6,
+            people: 6,
+            vehicle_list: 7,
+            people_list: LIST,
+            priority: 32,
+            faction: 0,
+        };
+        let mut index = m2_engine::world::WorldIndex {
+            roads: vec![street],
+            zones: vec![zone(1, 0xc0), zone(2, 0xc1)],
+            ..Default::default()
+        };
+        let db = &mut index.template_db;
+        db.population.lists.insert(LIST, vec![(CIV, 1.0)]);
+        db.names.insert(CIV, name.into());
+        db.by_name.insert(
+            name.to_ascii_lowercase(),
+            m2_engine::world::TemplateInfo {
+                model: Some(0x6e44),
+                vehicle: None,
+                engine: None,
+                person: true,
+                human: true,
+            },
+        );
+        let mut people = People::default();
+        people.state_layers = Some(inn.iter().copied().collect());
+        people.walker_cap = 6;
+        people.add_kind(kind(name, true));
+        let mut physics = ground();
+        let mut t = RoadTraffic::default();
+        t.index(&index.roads, &[]);
+        let her = Vec3::ZERO;
+        let eye = Vec3::Y * 1.6;
+        let viewer = Viewer {
+            at: eye,
+            look: Vec3::Z,
+            view_proj: Mat4::perspective_rh(1.0, 1.5, 0.1, 1000.0)
+                * Mat4::look_at_rh(eye, eye + Vec3::Z, Vec3::Y),
+        };
+        let zones: Vec<&DensityZone> = (index.zones.iter())
+            .filter(|z| inn.contains(&z.layer))
+            .collect();
+        let dt = 1.0 / 60.0;
+        for _ in 0..600 {
+            let flood = t.flood(her, viewer.look).unwrap();
+            let short = 6usize.saturating_sub(people.walkers_out());
+            let out = t.place_people(
+                (&index, &zones),
+                &flood,
+                &viewer,
+                (false, her),
+                (&physics, &|_| false, &[]),
+                short,
+                Mode::Dense,
+                dt,
+            );
+            out.into_iter().for_each(|w| people.place_walker(w));
+            people.update(&mut physics, &[], her, None, dt);
+        }
+        let near = |p: Vec3| flat(p - her).length() <= m2_engine::population::PERSON_TAKE;
+        (people.npcs.iter())
+            .filter(|n| n.alive && n.spawn.is_some_and(m2_engine::world::is_walker))
+            .filter(|n| near(n.character.position))
+            .count()
+    }
+
+    // Play test of 2026-12-29: nobody walked a city street, though cars
+    // drove it. The placer took the zone of a contract not on, and those
+    // it put out waited for a layer that never came.
+    #[test]
+    fn a_contracts_zone_that_is_not_loaded_keeps_no_passers_by_away() {
+        assert_eq!(passers_by_with(&[0xc1]), 6, "the city's layer alone");
+        assert_eq!(passers_by_with(&[0xc0, 0xc1]), 6, "the contract's too");
+        assert_eq!(passers_by_with(&[]), 0, "no zone sends anyone");
     }
 
     // 0x822B9A30's clamp: before the first point or past the last.

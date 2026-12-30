@@ -1361,6 +1361,27 @@ impl Props {
         }
     }
 
+    /// Tests: `entity` shown at `at` as one of `template`, a box 1 m
+    /// across that comes loose, with `hardpoint` (a node after its root).
+    #[cfg(test)]
+    pub(crate) fn show_mount_for_test(
+        &mut self,
+        physics: &mut Physics,
+        entity: u32,
+        at: Vec3,
+        template: u32,
+        hardpoint: (u32, Mat4),
+    ) {
+        self.show_loose_for_test(physics, entity, at);
+        let p = self.shown.get_mut(&entity).unwrap();
+        p.template = template;
+        let Some(Some(m)) = self.models.get_mut(&p.model) else {
+            unreachable!()
+        };
+        m.gpu.bounds = (Vec3::splat(-0.5), Vec3::splat(0.5));
+        m.gpu.hardpoints = Arc::new(vec![(1, Mat4::IDENTITY), hardpoint]);
+    }
+
     /// Tests: `entity` is one of `template`.
     #[cfg(test)]
     pub(crate) fn retemplate_for_test(&mut self, entity: u32, template: u32) {
@@ -4770,6 +4791,86 @@ impl Props {
         Ok(())
     }
 
+    /// The weapon models the shown props carry at their hardpoints (the
+    /// receiver and barrel on an emplaced gun's tripod, manned or not):
+    /// each one's prop, its place among that prop's, its model and where it
+    /// stands (world). Those of props `frustum` may see within their reach
+    /// of `eye`, as [`draw`](Self::draw) draws them.
+    ///
+    /// From the template data: an emplaced gun's own model is its mount
+    /// alone; the weapon it `PhysicalLink`s has a model of its own (the
+    /// heavy machine gun's, the recoilless rifle's and the grenade
+    /// launcher's tripods are one model with three weapons), linked with no
+    /// offset. One whose linked weapon names no model (the ZU-23) has its
+    /// barrel in its own. From the 360 code: a spawned template's links are
+    /// spawned with it as objects of their own (0x82408C30), whoever is at
+    /// the gun, and placed on their parent's posed bones
+    /// (`LinkPlace_Children` 0x8225D6E8), so the weapon turns with the
+    /// turret. Invented, as for vehicles' (`docs/fidelity/GAPS.md`): one
+    /// wrecked or broken apart shows none.
+    pub fn linked_weapons(
+        &self,
+        physics: &Physics,
+        arms: &m2_engine::weapons::Arms,
+        eye: Vec3,
+        frustum: &Frustum,
+        limit: f32,
+    ) -> Vec<(u32, usize, u32, Mat4)> {
+        let mut out = Vec::new();
+        for (&e, p) in &self.shown {
+            let Some(arm) = arms.armaments.get(&p.template) else {
+                continue;
+            };
+            let Some(Some(m)) = self.models.get(&p.model) else {
+                continue;
+            };
+            if p.wrecked || self.broken.contains_key(&e) || self.left_out(e, m) {
+                continue;
+            }
+            let mut at = Mat4::from_rotation_translation(p.rotation, p.position);
+            // Knocked loose, or a body of its own: where its body has it.
+            if let Some(pieces) = self.in_pieces(physics, e, m) {
+                let Some((loose, places)) = pieces else {
+                    continue;
+                };
+                let (Some(&start), Some(&Some(now)), false) =
+                    (loose.starts(at).first(), places.first(), loose.breaks)
+                else {
+                    continue;
+                };
+                at = now * start.inverse() * at;
+            }
+            let (lo, hi) = m.gpu.bounds;
+            let size = (hi - lo).length();
+            let centre = at.transform_point3((lo + hi) * 0.5);
+            // Its weapon stands out of its box: seen by twice its radius.
+            if centre.distance(eye) > (size * PROP_SIZES).min(limit) || !frustum.sees(centre, size)
+            {
+                continue;
+            }
+            let turned = self.turned.get(&e);
+            let mut used: Vec<usize> = Vec::new();
+            for mount in &arm.mounts {
+                let Some(model) = arms.weapons.get(&mount.weapon).and_then(|w| w.model) else {
+                    continue;
+                };
+                let nodes = &m.gpu.hardpoints;
+                let Some(k) = nodes.iter().position(|n| n.0 == mount.hardpoint) else {
+                    continue;
+                };
+                // Some templates list one link twice (the grenade
+                // launcher's): one weapon to a hardpoint.
+                if used.contains(&k) {
+                    continue;
+                }
+                let node = turned.and_then(|t| t.get(k)).unwrap_or(&nodes[k].1);
+                out.push((e, used.len(), model, at * *node));
+                used.push(k);
+            }
+        }
+        out
+    }
+
     /// Draws the parts of `entity` gone off as objects of their own where
     /// their bodies are, those within `limit` of `eye`; gives which nodes
     /// they are drawn with, `None` without any.
@@ -5185,6 +5286,70 @@ impl Loaders {
 
 #[cfg(test)]
 mod tests {
+    /// An emplaced gun's receiver and barrel are its linked weapon's own
+    /// model: drawn on its hardpoint, manned or not, turned with its
+    /// turret, moved with its body; not on a wreck (PmcCon031, playtest of
+    /// 2026-12-24: shields, tripod and cradle, but no gun).
+    #[test]
+    fn an_emplaced_gun_carries_its_weapons_model() {
+        use m2_engine::weapons::{Armament, Arms, Mount};
+        const GUN: u32 = 0x8000_0010;
+        const CRATE: u32 = 0x8000_0011;
+        const HARDPOINT: u32 = 0x59db_5579;
+        let mut weapon = crate::combat::tests::gun(7, 100, false);
+        weapon.model = Some(0xbb03);
+        let mount = Mount {
+            link: 1,
+            weapon: 7,
+            hardpoint: HARDPOINT,
+        };
+        // Listed twice, as the grenade launcher's template does.
+        let arm = Armament {
+            mounts: vec![mount, mount],
+            ..Armament::default()
+        };
+        let mut arms = Arms::default();
+        arms.weapons.insert(7, weapon);
+        arms.armaments.insert(GUN, arm);
+
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        let at = Vec3::new(10.0, 50.0, 0.0);
+        let up = Mat4::from_translation(Vec3::Y);
+        for (e, t, at) in [
+            (1, GUN, at),
+            (2, CRATE, at + Vec3::Z * 20.0),
+            (3, GUN, at + Vec3::X * 900.0),
+        ] {
+            props.show_mount_for_test(&mut physics, e, at, t, (HARDPOINT, up));
+        }
+        let seen = |props: &Props, physics: &Physics| {
+            let all = Frustum::everything();
+            props.linked_weapons(physics, &arms, at, &all, 200.0)
+        };
+        // Nobody at it; the crate has none, the far one is out of reach.
+        let place = Mat4::from_translation(at);
+        assert_eq!(seen(&props, &physics), [(1, 0, 0xbb03, place * up)]);
+        // Its turret turned: the weapon with it.
+        let turn = Mat4::from_rotation_y(1.0) * up;
+        props.set_turned(1, Some(vec![Mat4::IDENTITY, turn]));
+        assert_eq!(seen(&props, &physics), [(1, 0, 0xbb03, place * turn)]);
+        props.set_turned(1, None);
+        // Knocked loose: where its body has got to.
+        assert!(props.knock(&mut physics, 1, Vec3::X * 10.0, Vec3::ZERO, true));
+        for _ in 0..30 {
+            physics.step(1.0 / 60.0);
+        }
+        let body = props.loose_places(&physics)[0].1;
+        assert!(body.distance(at) > 2.0, "{body}");
+        let moved = seen(&props, &physics);
+        let off = moved[0].3.w_axis.truncate().distance(body);
+        assert!((off - 1.0).abs() < 1e-2, "{off} m off its body");
+        // Wrecked: none.
+        props.shown.get_mut(&1).unwrap().wrecked = true;
+        assert!(seen(&props, &physics).is_empty());
+    }
+
     #[test]
     fn a_broken_off_piece_hibernates_past_its_distance_and_a_margin() {
         let focus = Vec3::new(10.0, 0.0, 0.0);

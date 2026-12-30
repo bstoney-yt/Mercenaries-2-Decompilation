@@ -348,6 +348,12 @@ m2-alpha [options]
                          game starts again; slow: the same after a renderer
                          that is slow to go; log-step, log-exit, log-menu: the
                          log takes nothing; end: closed, in the process's own end
+  --restart-check        the whole game with the stack Windows gives the main
+                         thread (1 MB; a debug build 8): New Game, a save,
+                         Quit, that save from the main menu, the same loaded
+                         in play, Quit; PASS once the main menu is up again
+  --restart-check-empty  the same stack, no game files used: the empty world
+                         started again 3 times (a quit, a load, a quit)
   --pipelines-check      check: with --screenshot, the first frame drawn
                          must make the render pipelines it meets (logged as
                          pipelines: +N (total M) in X ms); prints

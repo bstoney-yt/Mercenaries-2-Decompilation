@@ -1356,7 +1356,8 @@ fn hazy_skies_pale_towards_the_horizon() {
     let cloudy = pixel(&b.read_pixels().unwrap(), 32, 1);
     eprintln!("cloudy {cloudy:?}");
     assert!(
-        sum(cloudy) > sum(up) + 60 && cloudy[2] - cloudy[0] < up[2] - up[0],
+        sum(cloudy) > sum(up) + 60
+            && i32::from(cloudy[2]) - i32::from(cloudy[0]) < i32::from(up[2] - up[0]),
         "{cloudy:?} vs {up:?}"
     );
 }
@@ -2120,39 +2121,246 @@ fn a_refracting_surface_shows_the_scene_as_bright_as_it_is() {
     near(shoot(true), Vec3::from_array(behind), "through it");
 }
 
-/// Clouds take the sun's colour with the air in front of them, as the 360's
-/// cloud quad does: once, whole however thin the air is taken, each channel
-/// by its own loss; and once more in their tone as far as `LightBlend` has
-/// it. Without the game's haze, by itself.
-#[test]
-fn clouds_take_the_suns_colour_with_the_air() {
-    let Some(mut b) = backend() else { return };
+/// A cloud noise `width` texels square, `texel(x, y)` its red, green, blue
+/// and alpha.
+fn cloud_noise(b: &mut Gpu, width: u32, texel: impl Fn(u32, u32) -> [u8; 4]) -> Clouds {
+    let texels: Vec<u8> = (0..width * width)
+        .flat_map(|i| texel(i % width, i / width))
+        .collect();
     let noise = b
         .create_texture(
             &TextureDesc {
-                width: 4,
-                height: 4,
+                width,
+                height: width,
                 format: TextureFormat::Rgba8Unorm,
             },
-            &[&[255; 64]],
+            &[&texels],
         )
         .unwrap();
-    let mut v = View::perspective(Vec3::ZERO, Vec3::new(0.0, 1.0, 0.001), 0.5, 1.0, 0.1, 100.0);
-    let sun = Vec3::new(0.9, 0.7, 0.5);
-    v.lighting.gamma_light = true;
-    v.lighting.sun_color = sun.powf(2.2);
-    // Level, so the way to the clouds overhead is square to it.
-    v.lighting.sun_direction = Vec3::Z;
-    let clouds = Clouds {
+    Clouds {
         noise: Some(noise),
-        coverage: 0.8,
-        opacity: 1.0,
-        tone: Vec3::splat(1.5),
-        darkness: Some(1.0),
-        horizon_fade: false,
+        coverage: 1.0,
         ..Clouds::default()
+    }
+}
+
+/// What the middle of the frame shows of `clouds` from `eye` along `to`,
+/// in air that scatters nothing in (so the sky is black), under a white sun
+/// square to straight up.
+fn clouds_seen(b: &mut Gpu, clouds: Clouds, eye: Vec3, to: Vec3, haze: Haze) -> [f32; 3] {
+    let mut v = View::perspective(eye, to.normalize(), 0.02, 1.0, 0.1, 100.0);
+    v.lighting.gamma_light = true;
+    v.lighting.sun_color = Vec3::ONE;
+    v.lighting.sun_direction = Vec3::Z;
+    v.lighting.haze = haze;
+    v.lighting.clouds = clouds;
+    b.begin_frame(&v).unwrap();
+    b.end_frame().unwrap();
+    middle(b)
+}
+
+/// All but straight up.
+const UP: Vec3 = Vec3::new(0.0, 1.0, 1e-4);
+
+/// The layers are the noise's alpha, red, green and blue in that order, each
+/// counting by its weight; what is over 1 - coverage makes the mass, by the
+/// profile `Shape` sets (`PgCloudGenFP1`).
+#[test]
+fn a_clouds_mass_is_the_weighted_layers_cut_by_the_coverage() {
+    let Some(mut b) = backend() else { return };
+    let white = cloud_noise(&mut b, 4, |_, _| [102, 153, 204, 51]);
+    let mut mass = |clouds: Clouds| {
+        // Tone 1 and no darkness: over black, the mass is what shows. (Kept
+        // out of the darks, which a frame of sRGB texels shows darker.)
+        clouds_seen(&mut b, clouds, Vec3::ZERO, UP, clear_air())
     };
-    let mut shoot = |haze: Haze, clouds: Clouds| {
+    // Alpha 0.2, red 0.4, green 0.6, blue 0.8.
+    for (layer, noise) in [0.2f32, 0.4, 0.6, 0.8].into_iter().enumerate() {
+        let mut weights = [0.0; 4];
+        weights[layer] = 3.0;
+        let shape = 0.0;
+        let seen = mass(Clouds {
+            weights,
+            shape,
+            ..white
+        });
+        let domed = (1.0 - (1.0 - noise).powi(2)).sqrt();
+        near(seen, Vec3::splat(domed), &format!("layer {layer}"));
+    }
+    let mixed = Clouds {
+        weights: [2.0, 2.0, 4.0, 8.0],
+        ..white
+    };
+    let sum = 0.125 * (0.2 + 0.4) + 0.25 * 0.6 + 0.5 * 0.8;
+    near(mass(mixed), Vec3::splat(sum * sum), "weighed");
+    // Blue alone, 0.8, against a cut of 0.5: 0.3 / 0.5 is left.
+    let cut = Clouds {
+        weights: [0.0, 0.0, 0.0, 1.0],
+        coverage: 0.5,
+        ..white
+    };
+    near(mass(cut), Vec3::splat(0.36), "cut");
+    let domed = Clouds { shape: 0.0, ..cut };
+    near(
+        mass(domed),
+        Vec3::splat((1.0f32 - 0.16).sqrt()),
+        "full clouds",
+    );
+    let gone = Clouds {
+        coverage: 0.2,
+        ..cut
+    };
+    near(mass(gone), Vec3::ZERO, "all under the cut");
+}
+
+/// Each layer is read at its own offset, so as the first slides along u and
+/// the second along v (`clouds::Drift`) what is overhead changes.
+#[test]
+fn clouds_change_as_their_layers_slide() {
+    let Some(mut b) = backend() else { return };
+    // The first layer white in the left half, the second in the top half.
+    let halves = cloud_noise(&mut b, 8, |x, y| {
+        let on = |yes: bool| if yes { 255 } else { 0 };
+        [on(y < 4), 0, 0, on(x < 4)]
+    });
+    let mut seen = |layer: usize, offset: [f32; 2]| {
+        let mut clouds = halves;
+        clouds.weights = [0.0; 4];
+        clouds.weights[layer] = 1.0;
+        clouds.offsets[layer] = offset;
+        clouds_seen(&mut b, clouds, Vec3::ZERO, UP, clear_air())
+    };
+    for (layer, there, gone) in [
+        (0, [0.25, 0.25], [0.75, 0.25]),
+        (1, [0.25; 2], [0.25, 0.75]),
+    ] {
+        near(seen(layer, there), Vec3::ONE, &format!("{layer} overhead"));
+        near(seen(layer, gone), Vec3::ZERO, &format!("{layer} gone by"));
+    }
+}
+
+/// Clouds hang down from the deck's top through its thickness, so a ray that
+/// passes under the edge of a cloud runs into its side further on; a flat
+/// deck shows it the gap (`PgCloudRenderFP1`'s march). The deck stays with
+/// the camera wherever it goes.
+#[test]
+fn a_ray_meets_the_side_of_a_thick_cloud() {
+    let Some(mut b) = backend() else { return };
+    let mut wall = cloud_noise(&mut b, 256, |x, _| if x < 128 { [255; 4] } else { [0; 4] });
+    // The cloud begins 0.146 of a repeat (818 m) off along x.
+    wall.offsets = [[1.0 - 0.146, 0.0]; 4];
+    // Up at 45 degrees: over a flat deck's 750 m at 0.134 of a repeat, still
+    // short of it; through a deck from 500 m to 1000 m, 0.089 to 0.179.
+    let slanted = Vec3::new(1.0, 1.0, 0.0);
+    let mut seen = |thickness: f32, eye: Vec3| {
+        let clouds = Clouds { thickness, ..wall };
+        clouds_seen(&mut b, clouds, eye, slanted, clear_air())[0]
+    };
+    let flat = seen(0.0, Vec3::ZERO);
+    let thick = seen(500.0, Vec3::ZERO);
+    assert!(flat < 0.05 && thick > 0.6, "flat {flat}, thick {thick}");
+    let elsewhere = seen(500.0, Vec3::new(3000.0, 200.0, -1500.0));
+    assert!((elsewhere - thick).abs() < 0.02, "{elsewhere}, not {thick}");
+}
+
+/// Far from the world's middle a cloud's edge stands where it does at it, to
+/// the pixel: the sky's rays do not suffer from the camera's large numbers.
+#[test]
+fn clouds_stand_still_far_from_the_worlds_middle() {
+    let Some(mut b) = backend() else { return };
+    let mut wall = cloud_noise(&mut b, 256, |x, _| if x < 128 { [255; 4] } else { [0; 4] });
+    // Its edge 750 m off, 45 degrees up.
+    wall.offsets = [[1.0 - 750.0 / 5600.0, 0.0]; 4];
+    let mut cover = |eye: Vec3| {
+        let to = Vec3::new(1.0, 1.0, 0.0).normalize();
+        let mut v = View::perspective(eye, to, 0.02, 1.0, 0.2, 2400.0);
+        v.lighting.gamma_light = true;
+        v.lighting.haze = clear_air();
+        v.lighting.clouds = wall;
+        b.begin_frame(&v).unwrap();
+        b.end_frame().unwrap();
+        let rgba = b.read_pixels().unwrap();
+        // How many rows are cloud, down the middle.
+        (0..SIZE).filter(|&y| pixel(&rgba, 32, y)[0] > 128).count() as i32
+    };
+    let here = cover(Vec3::ZERO);
+    assert!((8..SIZE as i32 - 8).contains(&here), "{here}");
+    for k in 0..12 {
+        let k = k as f32;
+        let eye = Vec3::new(3000.37 + 7.3 * k, 120.21 + 0.9 * k, -2500.73 - 5.1 * k);
+        let there = cover(eye);
+        assert!((there - here).abs() <= 1, "{eye}: {there}, not {here}");
+    }
+}
+
+/// The deck is whole to 4 km off, level, half gone by the square of the
+/// distance at 5.7 km and gone at 7 km: no cloud reaches the horizon.
+#[test]
+fn clouds_fade_out_before_the_horizon() {
+    let Some(mut b) = backend() else { return };
+    let white = cloud_noise(&mut b, 4, |_, _| [255; 4]);
+    for (metres, left) in [(3800.0, 1.0), (5700.877, 0.5), (7300.0, 0.0)] {
+        let to = Vec3::new(metres, 750.0, 0.0);
+        let seen = clouds_seen(&mut b, white, Vec3::ZERO, to, clear_air());
+        near(seen, Vec3::splat(left), &format!("{metres} m off"));
+    }
+}
+
+/// The record's ranges make opacity of the mass, and the cloud is laid over
+/// the sky and the sun's disc in display values.
+#[test]
+fn clouds_cover_the_suns_disc_by_their_opacity() {
+    let Some(mut b) = backend() else { return };
+    // 0.5 squared: a mass of 0.25.
+    let grey = cloud_noise(&mut b, 4, |_, _| [128; 4]);
+    let mut v = View::perspective(Vec3::ZERO, UP, 0.02, 1.0, 0.1, 100.0);
+    v.lighting.gamma_light = true;
+    v.lighting.sun_color = Vec3::ONE;
+    v.lighting.sun_direction = Vec3::NEG_Y;
+    v.lighting.sun_disc = Vec3::splat(0.9);
+    v.lighting.haze = clear_air();
+    let mut shoot = |clouds: Clouds| {
+        v.lighting.clouds = clouds;
+        b.begin_frame(&v).unwrap();
+        b.end_frame().unwrap();
+        middle(&mut b)
+    };
+    near(shoot(Clouds::default()), Vec3::splat(0.9), "the disc");
+    let over = Clouds {
+        tone: Vec3::splat(0.1),
+        opacity_src: [0.0, 0.5],
+        ..grey
+    };
+    near(shoot(over), Vec3::splat(0.5), "half covered");
+    let held = Clouds {
+        opacity_dst: [0.0, 0.5],
+        ..over
+    };
+    near(shoot(held), Vec3::splat(0.7), "a quarter covered");
+}
+
+/// Clouds take the sun's colour with the air in front of them, as the 360's
+/// do: once, whole however thin the air is taken, each channel by its own
+/// loss; and once more in their tone as far as `LightBlend` has it. Without
+/// the game's haze, by itself.
+#[test]
+fn clouds_take_the_suns_colour_with_the_air() {
+    let Some(mut b) = backend() else { return };
+    let white = cloud_noise(&mut b, 4, |_, _| [255; 4]);
+    let sun = Vec3::new(0.9, 0.7, 0.5);
+    // Mass 1, and 100 m x 10 x 0.001 of darkness.
+    let clouds = Clouds {
+        thickness: 100.0,
+        darkness_k: 10.0,
+        tone: Vec3::splat(1.5),
+        ..white
+    };
+    let mut shoot = |haze: Haze, clouds: Clouds, eye: Vec3| {
+        let mut v = View::perspective(eye, UP, 0.02, 1.0, 0.1, 100.0);
+        v.lighting.gamma_light = true;
+        v.lighting.sun_color = sun.powf(2.2);
+        // Level, so the way to the clouds overhead is square to it.
+        v.lighting.sun_direction = Vec3::Z;
         v.lighting.haze = haze;
         v.lighting.clouds = clouds;
         b.begin_frame(&v).unwrap();
@@ -2161,27 +2369,40 @@ fn clouds_take_the_suns_colour_with_the_air() {
     };
     // The tone over 1 + mass x darkness: 1.5 / 2.
     let plain = 0.75 * sun;
-    near(shoot(clear_air(), clouds), plain, "clear air");
-    near(shoot(Haze::default(), clouds), plain, "no haze");
+    near(shoot(clear_air(), clouds, Vec3::ZERO), plain, "clear air");
+    near(shoot(Haze::default(), clouds, Vec3::ZERO), plain, "no haze");
     let blended = Clouds {
         light_blend: 1.0,
         ..clouds
     };
-    near(shoot(clear_air(), blended), plain * sun, "tone blended");
+    near(
+        shoot(clear_air(), blended, Vec3::ZERO),
+        plain * sun,
+        "tone blended",
+    );
     // g 0 square to the sun: a phase of 0.75.
     let phased = Clouds {
         phase: [0.0, 0.4],
         ..clouds
     };
-    near(shoot(clear_air(), phased), plain * 1.3, "phase");
-    // Thick air, a quarter of it taken, as the renderer has it (fitted). It
-    // is reckoned at the far corners of a quad 64 km each way.
-    let far = (2.0 * 64_000f32.powi(2) + 1_500f32.powi(2)).sqrt();
-    let loss = Vec3::new(0.5, 1.0, 2.0);
+    near(shoot(clear_air(), phased, Vec3::ZERO), plain * 1.3, "phase");
+    // All of the air between the eye's place in the world and the deck's
+    // underside overhead (700 m) taken as a place in the world, though it is
+    // measured from the eye: the game's own slip (`cloud_through_air`).
+    let loss = Vec3::new(0.1, 0.2, 0.3);
     let hazy = Haze {
-        rayleigh: loss / far,
+        rayleigh: loss / 700.0,
         ..clear_air()
     };
-    let kept = Vec3::splat(0.75) + 0.25 * (-loss).exp();
-    near(shoot(hazy, clouds), plain * kept, "thick air");
+    near(
+        shoot(hazy, clouds, Vec3::ZERO),
+        plain * (-loss).exp(),
+        "thick air",
+    );
+    let far = (700f32.powi(2) + 1000f32.powi(2)).sqrt() / 700.0;
+    near(
+        shoot(hazy, clouds, 1000.0 * Vec3::X),
+        plain * (-loss * far).exp(),
+        "a kilometre from the world's middle",
+    );
 }
