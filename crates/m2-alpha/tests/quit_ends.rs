@@ -114,6 +114,17 @@ fn a_log_that_takes_nothing_does_not_keep_the_process() {
     assert_eq!(code, Some(0));
 }
 
+/// One window at a time.
+static WINDOW: Mutex<()> = Mutex::new(());
+
+/// Whether a run ended because there is no window or graphics to be had.
+fn no_window(log: &str) -> bool {
+    let whys = ["os error", "adapter", "surface", "display"];
+    log.lines()
+        .last()
+        .is_some_and(|l| l.starts_with("Error: ") && whys.iter().any(|w| l.contains(w)))
+}
+
 /// The line after which a check quits.
 const QUITTING: &str = "quit-limit-check: quitting";
 
@@ -121,8 +132,6 @@ const QUITTING: &str = "quit-limit-check: quitting";
 /// its exit code and log. The log is read to its end, or (`!read_on`) only
 /// until the quit. `None`, and said, where the game could not start.
 fn quit_stuck_at(place: &str, read_on: bool) -> Option<(i32, String)> {
-    // One window at a time.
-    static WINDOW: Mutex<()> = Mutex::new(());
     let _one = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
     let mut child = game(&["--quit-limit-check", place], Stdio::piped());
     let mut lines = BufReader::new(child.stderr.take().unwrap());
@@ -147,11 +156,8 @@ fn quit_stuck_at(place: &str, read_on: bool) -> Option<(i32, String)> {
     let (log, _unread) = log.join().unwrap();
     let status = status.unwrap_or_else(|| panic!("{place}: the process never ended:\n{log}"));
     if quitting.is_err() {
-        let no_window = ["os error", "adapter", "surface", "display"];
         assert!(
-            log.lines().last().is_some_and(
-                |l| l.starts_with("Error: ") && no_window.iter().any(|w| l.contains(w))
-            ),
+            no_window(&log),
             "{place}: ended before the quit ({status}):\n{log}"
         );
         eprintln!("skipping: no window or graphics here:\n{log}");
@@ -224,4 +230,26 @@ fn a_closed_game_does_not_wait_for_what_the_process_runs_at_its_end() {
         assert!(log.contains(&format!("unload: {step}")), "{step}:\n{log}");
     }
     assert!(!log.contains("GIVEN UP"), "{log}");
+}
+
+/// The empty world is started again in its window, as Quit and as loading a
+/// save do, each time no deeper in the stack than the check allows: the play
+/// test of 2026-12-29 overflowed the 1 MB Windows gives the main thread at
+/// its Quit (`docs/fidelity/gaps/quit-stack-overflow.md`). The main menu and
+/// a load in play need the game's files: `--restart-check`, run by hand.
+#[test]
+fn the_game_starts_again_with_little_stack() {
+    let _one = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let mut child = game(&["--restart-check-empty"], Stdio::piped());
+    let mut stderr = child.stderr.take().unwrap();
+    let log = std::thread::spawn(move || std::io::read_to_string(&mut stderr).unwrap());
+    let status = ended(&mut child, NEVER);
+    let log = log.join().unwrap();
+    let status = status.unwrap_or_else(|| panic!("the process never ended:\n{log}"));
+    if !status.success() && no_window(&log) && !log.contains("restart-check: restart") {
+        eprintln!("skipping: no window or graphics here:\n{log}");
+        return;
+    }
+    assert!(status.success(), "{status}:\n{log}");
+    assert!(log.contains("restart-check: PASS the empty world"), "{log}");
 }
