@@ -1,8 +1,9 @@
 //! `--mounted-gun-check`: the three mounted guns of the PMC's wager
 //! (PmcCon031), by name and with the game's own data: each gun's model is
 //! drawn on its mount, the game's own HUD shows its reticle where it aims
-//! while she mans it, and her carbine's once she is off it. No window: the
-//! draws are recorded, not looked at. Its numbers measure; nothing in play
+//! while she mans it, and her carbine's once she is off it. Each is then
+//! fired till it is empty with the trigger held, its rounds and its rate
+//! against its record's. No window: the draws are recorded, not looked at. Its numbers measure; nothing in play
 //! uses them.
 
 use std::collections::HashSet;
@@ -44,6 +45,10 @@ const ASIDE: f32 = 0.5;
 const TURN: f32 = 0.1;
 /// How far off the gun's line the reticle may be, radians.
 const OFF: f32 = 0.02;
+/// How far off its record a gun's rate may be: the last round's frame.
+const RATE_OFF: f32 = 0.02;
+/// The longest a gun is fired for, seconds of play.
+const FIRE_FOR: f32 = 120.0;
 const FOV: f32 = 60.0;
 const SIZE: [f32; 2] = [1280.0, 720.0];
 
@@ -174,9 +179,62 @@ fn check(install: &Install) -> anyhow::Result<bool> {
     for _ in 0..SETTLE {
         step(state.clone());
     }
-    judge(&mut game, &mut backend, &guns, &mut |state, want| {
+    let shown = judge(&mut game, &mut backend, &guns, &mut |state, want| {
         (0..SHOW).any(|_| step(state.clone()).1.contains(&want))
-    })
+    })?;
+    let mut fired = true;
+    for g in &guns {
+        fired &= empties(&mut game, &g.weapon);
+    }
+    Ok(shown && fired)
+}
+
+/// She holds the trigger of a mounted `weapon` till it fires no more, at 30
+/// frames a second: whether it fires its record's clip at its record's rate.
+fn empties(game: &mut Game, weapon: &WeaponSpec) -> bool {
+    let mut m = manned(1, weapon.clone(), 0);
+    m.pivot = Vec3::Y * 3.0;
+    let full = m.rounds;
+    game.combat.manned = Some(m);
+    let scene = &mut game.scene;
+    let (Some(world), Some(player)) = (&mut scene.world, &mut scene.player) else {
+        return false;
+    };
+    let held = crate::combat::Trigger {
+        fire: true,
+        ..Default::default()
+    };
+    let dt = DT as f32;
+    let (mut time, mut shots, mut span) = (0.0, 0, None::<(f32, f32)>);
+    while time < FIRE_FOR && shots < full {
+        let mut field = crate::combat::Field {
+            physics: &mut world.physics,
+            player,
+            people: &mut scene.people,
+            vehicles: &mut scene.vehicles,
+            arsenal: &scene.arsenal,
+            explosives: &mut [],
+        };
+        game.combat.step(&mut field, held, dt);
+        let gone = full - game.combat.manned.as_ref().map_or(0, |m| m.rounds);
+        if gone > shots {
+            shots = gone;
+            span = Some((span.map_or(time, |s| s.0), time));
+        }
+        time += dt;
+    }
+    game.combat.manned = None;
+    let took = span.map_or(0.0, |(from, to)| to - from);
+    let rate = 60.0 * shots.saturating_sub(1) as f32 / took.max(dt);
+    let good = shots == weapon.clip && (rate / weapon.rate_of_fire - 1.0).abs() < RATE_OFF;
+    println!(
+        "mounted-gun-check: {}: {shots} rounds of a clip of {} in {took:.1} s, {rate:.0} a minute, its record {:.0}: {}",
+        weapon.name,
+        weapon.clip,
+        weapon.rate_of_fire,
+        if good { "good" } else { "bad" },
+    );
+    good
 }
 
 /// She stands with `carried` in her hands, as in PmcCon031.
