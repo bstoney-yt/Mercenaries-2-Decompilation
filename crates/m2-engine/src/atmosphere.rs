@@ -80,6 +80,7 @@ use std::collections::HashMap;
 use m2_assets::layer::{Component, Layer};
 use m2_assets::name_hash;
 use m2_math::glam::{Vec2, Vec3, Vec4};
+use m2_render::clouds::Drift;
 use m2_render::{Haze, Lighting, ToneMap};
 
 /// Settings read from an `AtmosphereBase` record.
@@ -120,9 +121,8 @@ pub struct Atmosphere {
     pub haze_layers: Option<[f32; 4]>,
     /// `Tone_R`, `Tone_G`, `Tone_B`: the clouds' tint, display values.
     pub tone: Vec3,
-    /// `DarknessK`, and `Thickness`: how dark thick cloud grows; the game's
-    /// cloud shader divides its light by `1 + mass * c`, `c` their product
-    /// times [`CLOUD_DARKNESS`].
+    /// `DarknessK`, and `Thickness` in metres: how dark thick cloud grows
+    /// and how far it hangs ([`m2_render::clouds`]).
     pub cloud_darkness: f32,
     pub cloud_thickness: f32,
     /// `PhaseK` and `PhaseScale`: the g and the scale of the phase the
@@ -136,12 +136,20 @@ pub struct Atmosphere {
     pub bloom: [f32; 4],
     /// `LightTime` and `LightTimeSpeed`: the time of day, probably.
     pub light_time: [f32; 2],
-    /// `Coverage`: how much of the sky is cloud.
+    /// `Coverage` and `Shape`: how much of the clouds' noise is cloud, and
+    /// how its edges thin.
     pub coverage: f32,
-    /// `Layer1_Scale`..`Layer3_Scale`: the cloud noise layers' scales.
-    pub cloud_scales: [f32; 3],
-    /// `WindDirection_X`, `WindDirection_Y`: the way the clouds drift.
-    pub wind: [f32; 2],
+    pub cloud_shape: f32,
+    /// `Layer1_Scale`..`Layer4_Scale`: how much each layer of the clouds'
+    /// noise counts.
+    pub cloud_layers: [f32; 4],
+    /// `Scroll_U`, `Scroll_V`: how fast the clouds' first layer slides
+    /// along the noise's u and their second along its v (repeats a second).
+    pub cloud_scroll: [f32; 2],
+    /// `OpacitySrcMin`, `OpacitySrcMax` and `OpacityDstMin`,
+    /// `OpacityDstMax`: how opaque a cloud's mass is.
+    pub cloud_opacity_src: [f32; 2],
+    pub cloud_opacity_dst: [f32; 2],
     /// `LightMultiplier_X`..`_Z`: the sunlight's colour (1, 0.85, 0.8 in
     /// the islands' evening records).
     pub light_color: Vec3,
@@ -427,11 +435,6 @@ fn towards_sun(t: f32) -> Vec3 {
 /// the searchlights' beams in full; below it they fade out (inferred).
 const BEAMS_FULL_RAMP: f32 = 0.3;
 
-/// The scale on `Thickness` times `DarknessK` in the clouds' darkening,
-/// from the 360 code (0x821CF750, constant at 0x820F8BE4), which hands it
-/// to its cloud pixel shader.
-const CLOUD_DARKNESS: f32 = 0.001;
-
 /// [`ToneMap::average_power`] for the game's own luminance average.
 const GAME_AVERAGE: f32 = -1.0;
 
@@ -573,9 +576,23 @@ impl Atmosphere {
             .map(|n| float(n).unwrap_or(0.0)),
             light_time: ["LightTime", "LightTimeSpeed"].map(|n| float(n).unwrap_or(0.0)),
             coverage: float("Coverage").unwrap_or(0.0),
-            cloud_scales: ["Layer1_Scale", "Layer2_Scale", "Layer3_Scale"]
-                .map(|n| float(n).unwrap_or(1.0)),
-            wind: ["WindDirection_X", "WindDirection_Y"].map(|n| float(n).unwrap_or(0.0)),
+            cloud_shape: float("Shape").unwrap_or(1.0),
+            cloud_layers: [
+                "Layer1_Scale",
+                "Layer2_Scale",
+                "Layer3_Scale",
+                "Layer4_Scale",
+            ]
+            .map(|n| float(n).unwrap_or(0.0)),
+            cloud_scroll: ["Scroll_U", "Scroll_V"].map(|n| float(n).unwrap_or(0.0)),
+            cloud_opacity_src: [
+                float("OpacitySrcMin").unwrap_or(0.0),
+                float("OpacitySrcMax").unwrap_or(1.0),
+            ],
+            cloud_opacity_dst: [
+                float("OpacityDstMin").unwrap_or(0.0),
+                float("OpacityDstMax").unwrap_or(1.0),
+            ],
             light_color: Vec3::new(
                 float("LightMultiplier_X").unwrap_or(1.0),
                 float("LightMultiplier_Y").unwrap_or(1.0),
@@ -730,8 +747,15 @@ impl Atmosphere {
             bloom: std::array::from_fn(|i| f(self.bloom[i], to.bloom[i])),
             light_time: std::array::from_fn(|i| f(self.light_time[i], to.light_time[i])),
             coverage: f(self.coverage, to.coverage),
-            cloud_scales: std::array::from_fn(|i| f(self.cloud_scales[i], to.cloud_scales[i])),
-            wind: std::array::from_fn(|i| f(self.wind[i], to.wind[i])),
+            cloud_shape: f(self.cloud_shape, to.cloud_shape),
+            cloud_layers: std::array::from_fn(|i| f(self.cloud_layers[i], to.cloud_layers[i])),
+            cloud_scroll: std::array::from_fn(|i| f(self.cloud_scroll[i], to.cloud_scroll[i])),
+            cloud_opacity_src: std::array::from_fn(|i| {
+                f(self.cloud_opacity_src[i], to.cloud_opacity_src[i])
+            }),
+            cloud_opacity_dst: std::array::from_fn(|i| {
+                f(self.cloud_opacity_dst[i], to.cloud_opacity_dst[i])
+            }),
             light_color: v(self.light_color, to.light_color),
             sun_emissive: v(self.sun_emissive, to.sun_emissive),
             interpolate_time: to.interpolate_time,
@@ -814,8 +838,11 @@ impl Atmosphere {
             bloom: [0.0; 4],
             light_time: [0.0; 2],
             coverage: 0.0,
-            cloud_scales: [1.0; 3],
-            wind: [0.0; 2],
+            cloud_shape: 1.0,
+            cloud_layers: [1.0; 4],
+            cloud_scroll: [0.0; 2],
+            cloud_opacity_src: [0.0, 1.0],
+            cloud_opacity_dst: [0.0, 1.0],
             light_color: Vec3::ONE,
             sun_emissive: Vec3::ZERO,
             interpolate_time: 0.0,
@@ -1031,7 +1058,8 @@ impl Atmosphere {
 
     /// Puts the ambient cube, sunlight strength, rim light, haze, bloom,
     /// grade and cloud settings into `lighting` (not the cloud noise
-    /// texture, which the world loads).
+    /// texture, which the world loads, nor how far the clouds have slid,
+    /// which [`AtmosphereMix::apply`] adds).
     pub fn apply(&self, lighting: &mut Lighting) {
         let decode = |c: Vec3| c.max(Vec3::ZERO).powf(GAMMA);
         lighting.ambient_cube = self.ambient_cube.map(decode);
@@ -1086,40 +1114,23 @@ impl Atmosphere {
         lighting.bloom = self.bloom[0];
         lighting.bloom_radius = self.bloom[3];
         lighting.bloom_threshold = self.bloom[2];
-        // Clouds are lit by the game's formula; `M2_CLOUDS=old` lights
-        // them as before.
-        lighting.clouds.darkness = (!env_is("M2_CLOUDS", "old"))
-            .then_some((self.cloud_thickness * self.cloud_darkness * CLOUD_DARKNESS).max(0.0));
-        lighting.clouds.phase = self.cloud_phase;
-        lighting.clouds.light_blend = self.cloud_light_blend;
-        // `M2_CLOUDS=off` leaves the sky to the haze alone.
-        lighting.clouds.coverage = if env_is("M2_CLOUDS", "off") {
+        // The clouds' own fields (from the 360 code: 0x8224C060 hands them
+        // to the sky, one for one). `M2_CLOUDS=off` leaves the sky to the
+        // haze alone.
+        let clouds = &mut lighting.clouds;
+        clouds.coverage = if env_is("M2_CLOUDS", "off") {
             0.0
         } else {
             self.coverage
         };
-        lighting.clouds.scales = self.cloud_scales;
-        // The deck runs on to the horizon, fully opaque where thickest, as
-        // in the town's footage (PC round P); `M2_CLOUD_FADE=on` fades it
-        // out towards the horizon.
-        lighting.clouds.horizon_fade = env_is("M2_CLOUD_FADE", "on");
-        lighting.clouds.opacity = 1.0;
-        // The air in front of the deck is reckoned no more than
-        // [`CLOUD_REACH`] deep, or `M2_CLOUD_REACH` metres (0: wherever the
-        // ray meets the deck).
-        let reach = std::env::var("M2_CLOUD_REACH")
-            .ok()
-            .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(CLOUD_REACH);
-        lighting.clouds.reach = (reach > 0.0).then_some(reach);
-        // `M2_CLOUD_OPACITY` overrides how opaque the thickest cloud is.
-        if let Some(o) = std::env::var("M2_CLOUD_OPACITY")
-            .ok()
-            .and_then(|v| v.parse::<f32>().ok())
-        {
-            lighting.clouds.opacity = o.clamp(0.0, 1.0);
-        }
-        lighting.clouds.wind = self.wind;
+        clouds.shape = self.cloud_shape;
+        clouds.weights = self.cloud_layers;
+        clouds.thickness = self.cloud_thickness;
+        clouds.darkness_k = self.cloud_darkness;
+        clouds.phase = self.cloud_phase;
+        clouds.light_blend = self.cloud_light_blend;
+        clouds.opacity_src = self.cloud_opacity_src;
+        clouds.opacity_dst = self.cloud_opacity_dst;
         lighting.water_ramp = self.water_ramp;
         lighting.tone_map = self.tone_map;
         // The post shader blends towards the monochrome ramp (see
@@ -1327,6 +1338,8 @@ pub struct AtmosphereMix {
     /// The region whose light was chosen last (`None`: the "no region"
     /// light).
     picked: Option<usize>,
+    /// How far the clouds have slid ([`Drift`]).
+    drift: Drift,
 }
 
 /// A script's light as it eases in and back out: eased from, the script's,
@@ -1409,6 +1422,8 @@ impl AtmosphereMix {
                 self.script = None;
             }
         }
+        // The clouds slide at whatever speed holds now (0x821CD800).
+        self.drift.step(self.current(default).cloud_scroll, dt);
         match &self.to {
             Some((k, _)) if *k == key => None,
             Some(_) => {
@@ -1433,6 +1448,15 @@ impl AtmosphereMix {
                 Some(key)
             }
         }
+    }
+
+    /// Puts the light now into `lighting` ([`Atmosphere::apply`]), and how
+    /// far the clouds' layers have slid. Returns that light.
+    pub fn apply(&self, default: &Atmosphere, lighting: &mut Lighting) -> Atmosphere {
+        let now = self.current(default);
+        now.apply(lighting);
+        lighting.clouds.offsets = self.drift.offsets();
+        now
     }
 
     /// Seconds into the latest change of region or record.
@@ -1591,14 +1615,6 @@ enum Lit {
     Post,
 }
 
-/// How deep the air in front of the cloud deck is reckoned (metres): the
-/// game's deck is a quad of some size, so near the horizon it is not the
-/// tens of kilometres away a plane would be. Fitted: at 4 km the night
-/// sky darkens only gently towards the horizon and far hills fade into
-/// it, as in footage of the mission's start (PC round N; unlimited, the
-/// horizon away from the moon was near black).
-const CLOUD_REACH: f32 = 4000.0;
-
 /// Whether environment variable `name` is set to `value`.
 fn env_is(name: &str, value: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v == value)
@@ -1678,8 +1694,11 @@ mod tests {
             bloom: [0.0; 4],
             light_time: [light_time, 0.0],
             coverage: 0.0,
-            cloud_scales: [1.0; 3],
-            wind: [0.0; 2],
+            cloud_shape: 1.0,
+            cloud_layers: [1.0; 4],
+            cloud_scroll: [0.0; 2],
+            cloud_opacity_src: [0.0, 1.0],
+            cloud_opacity_dst: [0.0, 1.0],
             light_color: Vec3::ONE,
             sun_emissive: Vec3::ZERO,
             interpolate_time,
@@ -2018,7 +2037,7 @@ mod tests {
 
     #[test]
     fn clouds_take_the_records_own_light_fields() {
-        // 0x821CF750 hands the cloud shader Thickness x DarknessK x 0.001,
+        // 0x821CEDD0 hands the cloud shader Thickness x DarknessK x 0.001,
         // PhaseK, PhaseScale and the tone blended by LightBlend.
         let clear = Atmosphere {
             cloud_darkness: 10.0,
@@ -2040,15 +2059,134 @@ mod tests {
             lighting.clouds
         };
         let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-4, "{a}, not {b}");
-        near(clouds(&clear).darkness.unwrap(), 0.5);
+        near(clouds(&clear).darkness(), 0.5);
         assert_eq!(clouds(&clear).phase, [0.8, 0.4], "not the haze's g");
-        near(clouds(&war).darkness.unwrap(), 30.0);
+        near(clouds(&war).darkness(), 30.0);
         near(clouds(&war).light_blend, 1.0);
         // The fields blend, and what they make follows.
         let half = clouds(&clear.lerp(&war, 0.5));
-        near(half.darkness.unwrap(), 75.0 * 155.0 * 0.001);
+        near(half.darkness(), 75.0 * 155.0 * 0.001);
         near(half.phase[0], 0.7);
         near(half.light_blend, 0.5);
+    }
+
+    // The record's cloud fields by name, as 0x8224C060 packs them, reach the
+    // renderer (0x821CD6A8, 0x821CEA28); two records blend field by field.
+    #[test]
+    fn clouds_take_their_shape_and_cover_from_the_record() {
+        let names = [
+            "Coverage",
+            "Shape",
+            "Layer1_Scale",
+            "Layer2_Scale",
+            "Layer3_Scale",
+            "Layer4_Scale",
+            "Scroll_U",
+            "Scroll_V",
+            "OpacitySrcMin",
+            "OpacitySrcMax",
+            "OpacityDstMin",
+            "OpacityDstMax",
+        ];
+        let component = Component {
+            name: "AtmosphereBase",
+            hash: 0,
+            version: 0,
+            count: 1,
+            flags: 0,
+            record_size: 4 * names.len() as u32,
+            fields: names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| m2_assets::layer::Field {
+                    ty: 0,
+                    name_hash: name_hash(n),
+                    unk_0x08: 0,
+                    offset: 4 * i as u16,
+                    bit_shift: 0,
+                    bit_width: 0,
+                })
+                .collect(),
+            data: &[],
+            grouped: false,
+        };
+        // Each field its own number: 0.01, 0.02, ...
+        let bytes: Vec<u8> = (1..=names.len())
+            .flat_map(|i| (i as f32 / 100.0).to_le_bytes())
+            .collect();
+        let read = Atmosphere::from_record(&component, &bytes);
+        let clouds = |a: &Atmosphere| {
+            let mut lighting = Lighting::default();
+            a.apply(&mut lighting);
+            lighting.clouds
+        };
+        let c = clouds(&read);
+        assert_eq!([c.coverage, c.shape], [0.01, 0.02]);
+        assert_eq!(c.weights, [0.03, 0.04, 0.05, 0.06]);
+        assert_eq!(read.cloud_scroll, [0.07, 0.08]);
+        assert_eq!(c.opacity_src, [0.09, 0.1]);
+        assert_eq!(c.opacity_dst, [0.11, 0.12]);
+        let none = Atmosphere {
+            coverage: 0.0,
+            cloud_shape: 0.0,
+            cloud_layers: [0.0; 4],
+            cloud_scroll: [0.0; 2],
+            cloud_opacity_src: [0.0; 2],
+            cloud_opacity_dst: [0.0; 2],
+            ..read
+        };
+        let half = none.lerp(&read, 0.5);
+        let c = clouds(&half);
+        assert_eq!([c.coverage, c.shape], [0.005, 0.01]);
+        assert_eq!(c.weights, [0.015, 0.02, 0.025, 0.03]);
+        assert_eq!(half.cloud_scroll, [0.035, 0.04]);
+        assert_eq!(c.opacity_src, [0.045, 0.05]);
+        assert_eq!(c.opacity_dst, [0.055, 0.06]);
+    }
+
+    // The clouds slide by the scroll of the light that holds (0x821CD800):
+    // crossing into a region changes how fast, not where they are. Read
+    // from the lighting the game hands to the renderer.
+    #[test]
+    fn clouds_slide_on_from_where_they_are_as_the_region_changes() {
+        let scrolling = |u: f32, v: f32| Atmosphere {
+            cloud_scroll: [u, v],
+            ..plain(0.2, 0.0)
+        };
+        let default = scrolling(0.01, 0.0);
+        let regions = [square(
+            1,
+            0.0,
+            0.0,
+            100.0,
+            vec![(name_hash("Default"), scrolling(0.0, 0.02))],
+        )];
+        let (outside, inside) = (Vec3::new(500.0, 0.0, 0.0), Vec3::ZERO);
+        let mut mix = AtmosphereMix {
+            immediate: true,
+            ..AtmosphereMix::default()
+        };
+        let near = |mix: &AtmosphereMix, u: f32, v: f32| {
+            let mut lighting = Lighting::default();
+            let now = mix.apply(&default, &mut lighting);
+            assert_eq!(now, mix.current(&default));
+            assert_eq!(lighting.clouds.tone, now.tone, "the light with it");
+            let o = lighting.clouds.offsets;
+            assert!(
+                (o[0][0] - u).abs() < 1e-5 && (o[1][1] - v).abs() < 1e-5,
+                "{o:?}, not {u} and {v}"
+            );
+        };
+        for _ in 0..10 {
+            mix.update(&default, &regions, outside, 1.0);
+        }
+        near(&mix, 0.1, 0.0);
+        mix.update(&default, &regions, inside, 0.0);
+        near(&mix, 0.1, 0.0);
+        for _ in 0..10 {
+            mix.update(&default, &regions, inside, 1.0);
+        }
+        near(&mix, 0.1, 0.2);
     }
 
     // From the 360 code (`End`, 0x82319288): a script's light goes over a

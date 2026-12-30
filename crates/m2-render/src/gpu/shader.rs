@@ -44,42 +44,38 @@ struct Frame {
     // x: extinction multiplier, y: Rayleigh scale height, z: Mie scale
     // height (metres), w: density of the air near the ground
     scatter: vec4<f32>,
-    // Clouds: xyz each layer's scale, w coverage
+    // Clouds: x the deck's underside over the eye and y its thickness
+    // (metres), z repeats of the mass map a metre, w: 1 when there are any
     clouds: vec4<f32>,
-    // xy: wind (x, z), z: clouds on (2: without fading towards the
-    // horizon), w: how fast they darken with mass
-    // (lit as the game's), negative for the earlier lighting
-    wind: vec4<f32>,
+    // Their light: x the phase's g, y its scale, z how far their tone goes
+    // to the sun's colour, w how fast they darken with mass
+    cloud_light: vec4<f32>,
     // The water's colour (rgb) and opacity (a) through none, a third, two
     // thirds and all of water_depth.y metres of it
     water_ramp: array<vec4<f32>, 4>,
     // x: the ramp is set, y: metres at its end
     water_depth: vec4<f32>,
-    // rgb: scale on the clouds' colour, a: the thickest cloud's opacity
+    // rgb: the clouds' own colour (display values), a: unused
     cloud_tone: vec4<f32>,
     // The game's haze: x, y the first layer's force and 1 / its limit,
     // z, w the second's (all 0: the earlier haze)
     haze_layers: vec4<f32>,
-    // x: the farthest the cloud deck is taken to be for the air in front
-    // of it (0: wherever the ray meets it), y: the clouds' phase g, z: the
-    // phase's scale, w: how far their tone goes to the sun's colour
-    deck: vec4<f32>,
+    // The clouds' mass to opacity: (mass * x + y) * z + w
+    cloud_opacity: vec4<f32>,
     // x: unused, y: scale on searchlight beams' alpha, z: ground
-    // is summed in linear light, w: scale on the air in front of clouds
+    // is summed in linear light, w: unused
     surface: vec4<f32>,
-    // x: the least cloud cover anywhere in the sky, y: a sky stage to
-    // paint alone (1: the cloud before the air, 2: the cloud tone / 2,
-    // 3: the sun's colour / 2, 5: the cloud after
-    // the air, 6: cover as grey), z: the sea mirrors the cloud deck too
+    // y: a sky stage to paint alone (1: the cloud before the air, 2: the
+    // cloud tone / 2, 3: the sun's colour / 2, 5: the cloud after the air,
+    // 6: cover as grey), the rest unused
     sky_fit: vec4<f32>,
     // Trial scales on the sea's glint: x strength, y power (0: the dusk
     // power), z least share of each wave kept however far, w the night
     // ramp's alpha
     glint_fit: vec4<f32>,
-    // xy: unused, z: half the width of the
-    // cloud quad whose corners the sky's haze is taken at (`quad_air`;
-    // 0: along each ray), w: the clouds take that haze too
-    deck_fit: vec4<f32>,
+    // The clouds' fade: x + y * d * d, d the distance from overhead in
+    // repeats of the mass map; zw unused
+    cloud_fade: vec4<f32>,
     // x: water mirrors the scene drawn before it (0: `M2_SEA_MIRROR=off`),
     // y: scale on what it mirrors, z: how far it looks (metres; see
     // `scene_mirror`)
@@ -408,36 +404,6 @@ fn game_sky(r: vec3<f32>) -> vec3<f32> {
     return clamp(game_air(p).add, vec3<f32>(0.0), vec3<f32>(32.0));
 }
 
-// The air in front of the cloud deck along the unit ray r as the game's
-// sky has it: its cloud quad's vertex shader (025) reckons the haze
-// (`game_air`) at the quad's vertices and the pixels between take it
-// blended across the quad, so the sky overhead is about as hazy as the
-// far corners, not the thin air straight up. The quad is taken as one
-// square centred under the eye at the deck's height, `frame.deck_fit.z`
-// metres each way from the middle (its vertices and size come from code:
-// fitted to footage's open sky); rays past its edge take the edge's.
-fn quad_air(r: vec3<f32>) -> Air {
-    let half = frame.deck_fit.z;
-    let up = max(r.y, 1e-3);
-    let at = clamp(r.xz * (CLOUD_HEIGHT / up), vec2<f32>(-half), vec2<f32>(half));
-    let t = at / (2.0 * half) + 0.5;
-    let e = frame.eye.xyz;
-    let y = e.y + CLOUD_HEIGHT;
-    let a00 = game_air(vec3<f32>(e.x - half, y, e.z - half));
-    let a10 = game_air(vec3<f32>(e.x + half, y, e.z - half));
-    let a01 = game_air(vec3<f32>(e.x - half, y, e.z + half));
-    let a11 = game_air(vec3<f32>(e.x + half, y, e.z + half));
-    return Air(
-        mix(mix(a00.add, a10.add, t.x), mix(a01.add, a11.add, t.x), t.y),
-        mix(mix(a00.keep, a10.keep, t.x), mix(a01.keep, a11.keep, t.x), t.y),
-    );
-}
-
-// Whether the sky's haze is the cloud quad's (`quad_air`).
-fn quad_sky() -> bool {
-    return game_haze() && frame.deck_fit.z > 0.0;
-}
-
 // The light at rgb seen through the air (`air_to`): with the game's haze,
 // in display values and held within 0 and 32, as its pixel shaders do.
 fn through_air(rgb: vec3<f32>, air: Air) -> vec3<f32> {
@@ -524,100 +490,15 @@ fn environment(r: vec3<f32>) -> vec3<f32> {
     let horizon = select(mix(frame.sky.rgb, vec3<f32>(1.0), 0.35), sky(vec3<f32>(r.x, 0.0, r.z)), hazy());
     if r.y >= 0.0 {
         if hazy() {
-            return mirrored_sky(r);
+            return sky(r);
         }
         return mix(horizon, frame.sky.rgb, sqrt(r.y));
     }
     return mix(horizon * 0.6, frame.ambient_cube[3].rgb, sqrt(-r.y));
 }
 
-// Height of the cloud deck (metres). Invented: the game's comes from
-// code.
-const CLOUD_HEIGHT: f32 = 1500.0;
-
 // The sea glint's power before night falls (see `fs_main`): fitted.
 const DUSK_GLINT_POWER: f32 = 20.0;
-
-// The cloud deck's own light along the unit ray r where the cloud there
-// has mass `mass` (0 to 1): sunlight through the game's phase, darkened by
-// the mass, in the record's cloud tone.
-fn deck_light(r: vec3<f32>, mass: f32) -> vec3<f32> {
-    let l = -normalize(frame.sun_dir.xyz);
-    let c = dot(r, l);
-    var cloud: vec3<f32>;
-    if frame.wind.w >= 0.0 {
-        // As the game's cloud pixel shader (`PgCloudRenderFP1`), in
-        // display values: the record's tone, taken towards the sun's
-        // colour by `LightBlend`, times 1 + `PhaseScale` times a
-        // Cornette-Shanks phase of the cloud's own g (`PhaseK`), over
-        // 1 + mass * darkness. The sun's light itself comes with the air
-        // (`through_air`), as its vertex shader has it. The mass here is
-        // the cloud's opacity before it fades towards the horizon
-        // (inferred: the game reads its own mass map).
-        let g = frame.deck.y;
-        let phase = 1.5 * (1.0 - g * g) / (2.0 + g * g) * (1.0 + c * c)
-            / pow(1.0 + g * g - 2.0 * g * c, 1.5);
-        let sun = light_to_display(frame.sun_color.rgb);
-        let tone = frame.cloud_tone.rgb * mix(vec3<f32>(1.0), sun, frame.deck.w);
-        return light_from_display(tone * (1.0 + frame.deck.z * phase) / (1.0 + mass * frame.wind.w));
-    } else {
-        // Lit by the sun, brighter looking towards it; thicker cloud
-        // is darker underneath.
-        let lit = frame.sun_color.rgb * (0.5 + 0.5 * pow(max(c, 0.0), 4.0)) * mix(1.0, 0.7, mass);
-        cloud = lit + frame.ambient_cube[2].rgb * 0.5;
-    }
-    cloud = cloud * frame.cloud_tone.rgb;
-    return cloud;
-}
-
-// The deck's light `cloud` along r as seen through the air in front of it.
-fn deck_through_air(cloud_in: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
-    var cloud = cloud_in;
-    let up = max(r.y, 0.03);
-    if frame.wind.w >= 0.0 && game_haze() {
-        // As the game's, the air between the eye and the deck dims the
-        // cloud and adds its own light in front of it.
-        var reach = CLOUD_HEIGHT / up;
-        if frame.deck.x > 0.0 {
-            reach = min(reach, frame.deck.x);
-        }
-        var air = game_air(frame.eye.xyz + r * reach);
-        if quad_sky() && frame.deck_fit.w > 0.5 {
-            air = quad_air(r);
-        }
-        // Thinned to `frame.surface.w` of itself (fitted: the quad's size
-        // is not traced); the sun's colour comes in whole.
-        let w = frame.surface.w;
-        let none = light_to_display(frame.sun_color.rgb) * frame.scatter.x;
-        air = Air(air.add * w, mix(none, air.keep, w));
-        cloud = through_air(cloud, air);
-    } else if frame.wind.w >= 0.0 {
-        cloud = cloud * frame.sun_color.rgb;
-        if hazy() {
-            let air = sky_below(r, CLOUD_HEIGHT);
-            cloud = cloud * air.a + air.rgb;
-        }
-    }
-    // Thin veils: the game's footage shows a hazy sky with little
-    // solid cloud.
-    return cloud;
-}
-
-// The sky along r as the sea mirrors it: the haze, and over it the cloud
-// deck at its mean cover (the coverage), its noise left out since ripples
-// blur the mirror. The game's water mirrors a render of the sky, deck
-// included; that the mean cover stands in for the blurred deck is
-// inferred, and it made the night sea 3-5x too bright, so the deck is
-// mirrored only with `M2_SEA_SKY=deck`.
-fn mirrored_sky(r: vec3<f32>) -> vec3<f32> {
-    var rgb = sky(r);
-    if frame.wind.z > 0.5 && r.y > 0.0 && frame.sky_fit.z > 0.5 {
-        let cover = clamp(frame.clouds.w, 0.0, 1.0);
-        let cloud = deck_through_air(deck_light(r, cover), r);
-        rgb = mix(rgb, cloud, cover * frame.cloud_tone.a);
-    }
-    return rgb;
-}
 
 // The scene drawn before the water as mirrored from p along the unit ray
 // r: its colour, and how much of it to take (0 where the ray finds
@@ -1244,21 +1125,90 @@ fn vs_sky(@builtin(vertex_index) i: u32) -> SkyVaryings {
     return out;
 }
 
-@group(1) @binding(2) var cloud_noise: texture_2d<f32>;
+@group(1) @binding(2) var cloud_mass: texture_2d<f32>;
 @group(1) @binding(3) var cloud_sampler: sampler;
 
-// The span one repeat of the noise covers at layer scale 1 and the
-// wind's speed (metres, m/s). Invented: the game's come from code. A layer's scale stretches its noise, so the scale-8
-// layer gives the broad masses and the others break them up.
-const CLOUD_SPAN: f32 = 6000.0;
-const CLOUD_SPEED: f32 = 6.0;
-// The least height (sine) of a ray met by the cloud deck: invented.
-const HORIZON_UP: f32 = 0.01;
+// The clouds' mass at `at` on their map, which repeats.
+fn mass_at(at: vec2<f32>) -> f32 {
+    return textureSampleLevel(cloud_mass, cloud_sampler, at, 0.0).r;
+}
+
+struct CloudHit {
+    // Where on the mass map the ray meets the cloud.
+    at: vec2<f32>,
+    // Whether it does.
+    met: bool,
+};
+
+const CLOUD_STEPS: i32 = 8;
+
+// The first cloud met by a ray that enters the deck's underside over `from_`
+// on the mass map and leaves its top `along` further on. As the game's
+// cloud pixel shader (`PgCloudRenderFP1`): the mass is how far the cloud
+// hangs down from the deck's top, 1 all the way to its underside. The ray
+// goes up through the deck in eight steps; where it passes into the cloud
+// within a step, both taken as straight, is where it meets it. The height
+// starts a thousandth past 1 so that mass 1 is met at once and mass 0 never.
+fn meet_cloud(from_: vec2<f32>, along: vec2<f32>) -> CloudHit {
+    let deep = 1.0 / f32(CLOUD_STEPS);
+    var at = from_;
+    var left = 1.001;
+    var mass = mass_at(at);
+    for (var i = 0; i < CLOUD_STEPS; i++) {
+        let next = at + along * deep;
+        let next_mass = mass_at(next);
+        let part = (left - mass) / (next_mass - mass + deep);
+        if part >= 0.0 && part <= 1.0 {
+            return CloudHit(at + along * deep * part, true);
+        }
+        at = next;
+        left -= deep;
+        mass = next_mass;
+    }
+    return CloudHit(at, false);
+}
+
+// The clouds' own light along the unit ray r where their mass is `mass`, in
+// display values, as `PgCloudRenderFP1` has it: the record's tone, taken
+// towards the sun's colour by `LightBlend`, times 1 + `PhaseScale` times a
+// Cornette-Shanks phase of the clouds' own g (`PhaseK`), over 1 + mass *
+// darkness. The sun's light itself comes with the air.
+fn cloud_light(r: vec3<f32>, mass: f32) -> vec3<f32> {
+    let c = dot(r, -normalize(frame.sun_dir.xyz));
+    let g = frame.cloud_light.x;
+    let phase = 1.5 * (1.0 - g * g) / (2.0 + g * g) * (1.0 + c * c)
+        / pow(max(1.0 + g * g - 2.0 * g * c, 1e-6), 1.5);
+    let sun = light_to_display(frame.sun_color.rgb);
+    let tone = frame.cloud_tone.rgb * mix(vec3<f32>(1.0), sun, frame.cloud_light.z);
+    return tone * (1.0 + frame.cloud_light.y * phase) / (1.0 + mass * frame.cloud_light.w);
+}
+
+// The clouds' light (display values) at `p` on the deck's underside, metres
+// from the eye, along r, as seen through the air: all of it, as the game's.
+// Its vertex shader (`PgCloudRenderVP1`) reckons the air between the eye's
+// place in the world and p taken as a place in the world too, though p is
+// measured from the eye: the point the deck is centred on is multiplied by 0
+// in the code (0x821CEDD0). So the clouds are hazier the farther the camera
+// is from the world's middle. Kept as the game has it.
+fn cloud_through_air(cloud: vec3<f32>, p: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
+    if game_haze() {
+        let air = game_air(p);
+        return clamp(cloud * air.keep + air.add, vec3<f32>(0.0), vec3<f32>(32.0));
+    }
+    var seen = light_from_display(cloud) * frame.sun_color.rgb;
+    if hazy() {
+        let air = sky_below(r, p.y);
+        seen = seen * air.a + air.rgb;
+    }
+    return light_to_display(seen);
+}
 
 @fragment
 fn fs_sky(v: SkyVaryings) -> @location(0) vec4<f32> {
-    // A point on the near plane, then the ray from the eye through it.
-    let p = frame.inv_view_proj * vec4<f32>(v.ndc, 1.0, 1.0);
+    // A point on the far plane, then the ray from the eye through it. (One
+    // on the near plane is so close that far from the world's middle the
+    // rounding of its place turns the ray by pixels.)
+    let p = frame.inv_view_proj * vec4<f32>(v.ndc, 0.0, 1.0);
     let r = normalize(p.xyz / p.w - frame.eye.xyz);
     // The game's sky dome (`game_sky`), drawn before its clouds.
     var rgb = sky(r);
@@ -1268,55 +1218,97 @@ fn fs_sky(v: SkyVaryings) -> @location(0) vec4<f32> {
     if max(disc.r, max(disc.g, disc.b)) > 0.0 && dot(r, -normalize(frame.sun_dir.xyz)) > disc.w {
         rgb = light_from_display(disc.rgb);
     }
-    // Where the ray meets the cloud deck, the deck moving with the eye so
-    // clouds stay overhead; sampled before any branch for mip selection.
-    // Rays below a floor all met the deck at one far point per column,
-    // which drew a band of vertical streaks along the horizon that
-    // shimmered as the camera turned (a play-test); the floor is
-    // now low and the deck fades out above it.
-    let up = max(r.y, HORIZON_UP);
-    let deck = frame.eye.xz + r.xz * (CLOUD_HEIGHT / up);
-    let drift = frame.wind.xy * CLOUD_SPEED * frame.view_dir.w;
-    let scale = max(frame.clouds.xyz, vec3<f32>(0.01)) * CLOUD_SPAN;
-    // The texture holds four octaves of noise, coarsest in alpha, then
-    // red, green and blue; the broad layer takes the coarsest.
-    let n1 = textureSample(cloud_noise, cloud_sampler, (deck + drift) / scale.x).a;
-    let n2 = textureSample(cloud_noise, cloud_sampler, (deck + drift * 1.3) / scale.y).g;
-    let n3 = textureSample(cloud_noise, cloud_sampler, (deck + drift * 1.15) / scale.z).b;
-    if frame.wind.z > 0.5 && r.y > 0.0 {
-        // The broad layer shapes, the finer ones erode the edges; the
-        // coverage sets how much of the sum clears a soft cut-off.
-        let density = n1 * 0.6 + n3 * 0.25 + n2 * 0.15;
-        let cut = 1.0 - frame.clouds.w;
-        var alpha = max(smoothstep(cut - 0.1, cut + 0.35, density), frame.sky_fit.x);
-        let mass = alpha;
-        // As the game's quad, which ends a finite way off, the deck is
-        // gone at the horizon whatever the record's fade.
-        alpha = alpha * smoothstep(HORIZON_UP, 4.0 * HORIZON_UP, r.y);
-        // Far deck fades into the haze towards the horizon.
-        if frame.wind.z < 1.5 {
-            alpha = alpha * smoothstep(0.02, 0.35, r.y);
-        }
-        var cloud = deck_light(r, mass);
-        let stage = u32(frame.sky_fit.y + 0.5);
-        if stage == 1u {
-            return vec4<f32>(cloud, 1.0);
-        } else if stage == 2u {
-            return vec4<f32>(frame.cloud_tone.rgb * 0.5, 1.0);
-        } else if stage == 3u {
-            return vec4<f32>(frame.sun_color.rgb * 0.5, 1.0);
-        } else if stage == 6u {
-            return vec4<f32>(vec3<f32>(alpha * frame.cloud_tone.a), 1.0);
-        }
-        cloud = deck_through_air(cloud, r);
-        if stage == 5u {
-            return vec4<f32>(cloud, 1.0);
-        }
-        rgb = mix(rgb, cloud, alpha * frame.cloud_tone.a);
+    if frame.clouds.w < 0.5 || r.y <= 1e-4 {
+        return vec4<f32>(rgb, 1.0);
     }
-    return vec4<f32>(rgb, 1.0);
+    // Where the ray meets the deck's underside, the deck staying with the
+    // eye wherever it goes.
+    let base = r * (frame.clouds.x / r.y);
+    let from_ = base.xz * frame.clouds.z;
+    // The deck is gone a finite way off, and the ray only goes farther out.
+    if frame.cloud_fade.x + frame.cloud_fade.y * dot(from_, from_) <= 0.0 {
+        return vec4<f32>(rgb, 1.0);
+    }
+    let hit = meet_cloud(from_, from_ * (frame.clouds.y / frame.clouds.x));
+    if !hit.met {
+        return vec4<f32>(rgb, 1.0);
+    }
+    let mass = mass_at(hit.at);
+    let ramp = frame.cloud_opacity;
+    let fade = clamp(frame.cloud_fade.x + frame.cloud_fade.y * dot(hit.at, hit.at), 0.0, 1.0);
+    let alpha = clamp((mass * ramp.x + ramp.y) * ramp.z + ramp.w, 0.0, 1.0) * fade;
+    let lit = cloud_light(r, mass);
+    let seen = cloud_through_air(lit, base, r);
+    let stage = u32(frame.sky_fit.y + 0.5);
+    if stage == 1u {
+        return vec4<f32>(light_from_display(lit), 1.0);
+    } else if stage == 2u {
+        return vec4<f32>(frame.cloud_tone.rgb * 0.5, 1.0);
+    } else if stage == 3u {
+        return vec4<f32>(frame.sun_color.rgb * 0.5, 1.0);
+    } else if stage == 5u {
+        return vec4<f32>(light_from_display(seen), 1.0);
+    } else if stage == 6u {
+        return vec4<f32>(vec3<f32>(alpha), 1.0);
+    }
+    // Laid over the sky in display values, which the game's frame holds.
+    return vec4<f32>(light_from_display(mix(light_to_display(rgb), seen, alpha)), 1.0);
 }
 "#;
+
+/// The clouds' mass map ([`crate::clouds`]), as the game's `PgCloudGenFP1`
+/// makes it: a triangle over the map, each texel's place on it 0 to 1.
+const CLOUD_MAP: &str = r#"
+struct CloudMap {
+    // Each layer's offset on the noise: the first two, the last two
+    offsets: array<vec4<f32>, 2>,
+    // Each layer's share of the sum
+    weights: vec4<f32>,
+    // x: what the sum must exceed, y: scale on what does, zw: the shares of
+    // the profile's two curves
+    cut_scale_shape: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> map: CloudMap;
+@group(0) @binding(1) var noise: texture_2d<f32>;
+@group(0) @binding(2) var noise_sampler: sampler;
+
+struct MapVaryings {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) at: vec2<f32>,
+};
+
+@vertex
+fn vs_cloud_map(@builtin(vertex_index) i: u32) -> MapVaryings {
+    let corner = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    var out: MapVaryings;
+    out.clip = vec4<f32>(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
+    out.at = corner;
+    return out;
+}
+
+@fragment
+fn fs_cloud_map(v: MapVaryings) -> @location(0) vec4<f32> {
+    let layers = vec4<f32>(
+        textureSample(noise, noise_sampler, v.at + map.offsets[0].xy).a,
+        textureSample(noise, noise_sampler, v.at + map.offsets[0].zw).r,
+        textureSample(noise, noise_sampler, v.at + map.offsets[1].xy).g,
+        textureSample(noise, noise_sampler, v.at + map.offsets[1].zw).b,
+    );
+    let sum = dot(layers, map.weights);
+    let x = max(sum - map.cut_scale_shape.x, 0.0) * map.cut_scale_shape.y;
+    // A curve that leaves the edge gently and a quarter circle that rises
+    // from it steeply, mixed.
+    let thin = x * x;
+    let domed = sqrt(abs(1.0 - (1.0 - x) * (1.0 - x)));
+    let mass = thin * map.cut_scale_shape.z + domed * map.cut_scale_shape.w;
+    return vec4<f32>(mass);
+}
+"#;
+
+/// The mass map's source.
+pub fn cloud_map_source() -> String {
+    CLOUD_MAP.to_owned()
+}
 
 /// The sky stage's source: the shared declarations and helpers plus its
 /// own entry points.
@@ -1527,15 +1519,55 @@ mod tests {
     }
 
     #[test]
-    fn clouds_take_the_quads_haze_and_the_sky_the_dome() {
-        // The clouds' air comes from the quad's corners when its size is
-        // set, as the game's cloud vertex shader reckons it; the sky
-        // between is the game's dome (0x821D0A28, shaders 417/416).
+    fn the_sky_is_the_dome() {
+        // Between the clouds it is the game's dome (0x821D0A28, shaders
+        // 417/416).
         let sky = sky_source();
-        assert!(sky.contains("fn quad_air("));
-        assert_eq!(sky.matches("quad_air(r)").count(), 1);
         assert!(sky.contains("vec3<f32>(20000.0, 10000.0, 20000.0)"));
         assert!(!sky.contains("SKY_FAR"));
+    }
+
+    /// The 360's `PgCloudGenFP1`: which channel each layer reads, the cut,
+    /// and the profile.
+    #[test]
+    fn the_mass_map_is_four_layers_cut_by_the_coverage() {
+        let src = cloud_map_source();
+        validate(&src);
+        let map = body(&src, "fs_cloud_map");
+        for (at, channel) in [
+            ("0].xy", 'a'),
+            ("0].zw", 'r'),
+            ("1].xy", 'g'),
+            ("1].zw", 'b'),
+        ] {
+            assert!(map.contains(&format!("map.offsets[{at}).{channel},")));
+        }
+        assert!(map.contains("max(sum - map.cut_scale_shape.x, 0.0) * map.cut_scale_shape.y"));
+        assert!(map.contains("let thin = x * x;"));
+        assert!(map.contains("sqrt(abs(1.0 - (1.0 - x) * (1.0 - x)))"));
+        assert!(map.contains("thin * map.cut_scale_shape.z + domed * map.cut_scale_shape.w"));
+    }
+
+    /// The 360's `PgCloudRenderFP1`: eight steps up through the deck, the
+    /// mass hanging from its top.
+    #[test]
+    fn a_ray_climbs_through_the_deck_until_it_meets_the_cloud() {
+        let sky = sky_source();
+        assert!(sky.contains("const CLOUD_STEPS: i32 = 8;"));
+        let meet = body(&sky, "meet_cloud");
+        assert!(meet.contains("var left = 1.001;"));
+        assert!(meet.contains("(left - mass) / (next_mass - mass + deep)"));
+        assert!(meet.contains("part >= 0.0 && part <= 1.0"));
+        let draw = body(&sky, "fs_sky");
+        // The deck stays with the eye: no place in the world comes in.
+        assert!(draw.contains("let base = r * (frame.clouds.x / r.y);"));
+        assert!(draw.contains("from_ * (frame.clouds.y / frame.clouds.x)"));
+        // Colour, cover and fade are taken where the cloud is met.
+        assert!(draw.contains("let mass = mass_at(hit.at);"));
+        assert!(draw.contains("dot(hit.at, hit.at)"));
+        assert!(draw.contains("(mass * ramp.x + ramp.y) * ramp.z + ramp.w"));
+        // Laid over in display values.
+        assert!(draw.contains("mix(light_to_display(rgb), seen, alpha)"));
     }
 
     /// The body of WGSL function `name` in `src`.
@@ -1581,15 +1613,23 @@ mod tests {
     #[test]
     fn clouds_are_lit_by_their_own_phase_and_blend() {
         let sky = sky_source();
-        let cloud = body(&sky, "deck_light");
-        assert!(cloud.contains("let g = frame.deck.y;"));
-        assert!(cloud.contains("frame.cloud_tone.rgb * mix(vec3<f32>(1.0), sun, frame.deck.w)"));
-        assert!(cloud.contains("(1.0 + frame.deck.z * phase) / (1.0 + mass * frame.wind.w)"));
-        // The sun comes in with the air: whole, however thin the air is
-        // taken, and without the game's haze by itself.
-        let seen = body(&sky, "deck_through_air");
-        assert!(seen.contains("Air(air.add * w, mix(none, air.keep, w))"));
-        assert!(seen.contains("cloud = cloud * frame.sun_color.rgb;"));
+        let cloud = body(&sky, "cloud_light");
+        assert!(cloud.contains("let g = frame.cloud_light.x;"));
+        assert!(
+            cloud.contains("frame.cloud_tone.rgb * mix(vec3<f32>(1.0), sun, frame.cloud_light.z)")
+        );
+        assert!(
+            cloud.contains(
+                "(1.0 + frame.cloud_light.y * phase) / (1.0 + mass * frame.cloud_light.w)"
+            )
+        );
+        // The sun comes in with the air, all of it, reckoned to the deck's
+        // own place as if it were one in the world; and without the game's
+        // haze by itself.
+        let seen = body(&sky, "cloud_through_air");
+        assert!(seen.contains("let air = game_air(p);"));
+        assert!(seen.contains("cloud * air.keep + air.add"));
+        assert!(seen.contains("light_from_display(cloud) * frame.sun_color.rgb"));
     }
 
     /// The 360's refracting shaders take no air: what they show has it.

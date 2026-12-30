@@ -880,6 +880,9 @@ pub struct HudState {
     /// Health, 0..=100: hers, or the vehicle's she is in.
     pub hp: f32,
     pub in_vehicle: bool,
+    /// She mans an emplaced gun: its weapon is the drawn one
+    /// ([`seat_gun`](Self::seat_gun)), her health stays her own.
+    pub at_gun: bool,
     /// Health as the health record holds it, (current, most): hers, or
     /// the vehicle's she rides, in its own units (`GuiHealthUpdate`).
     pub health: [f32; 2],
@@ -935,7 +938,7 @@ pub struct HudState {
     pub cannon: Option<(u32, u32)>,
     /// The weapon her seat fires, other than a tank's cannon: a tank's
     /// machine gun while she has it chosen, a helicopter's guns or rocket
-    /// pods, a gunner's gun ([`seat_gun`]).
+    /// pods, a gunner's gun ([`seat_gun`]); the emplaced gun's she mans.
     pub seat_gun: Option<SeatGun>,
     /// Which way the camera that draws the frame looks, degrees, growing
     /// as it turns left (`Player.GetCameraXZHeading`): hers in play, on
@@ -1245,6 +1248,11 @@ fn target_health(n: &crate::npc::Npc) -> (i32, i32, i32) {
 }
 
 impl HudState {
+    /// Whether she uses a seat's weapon, a vehicle's or an emplaced gun's.
+    fn seated(&self) -> bool {
+        self.in_vehicle || self.at_gun
+    }
+
     /// What the play shows now (the screen size and time step are the
     /// HUD's to fill in). Takes her hurts from `game`.
     pub fn of(game: &mut Game) -> Self {
@@ -1272,6 +1280,7 @@ impl HudState {
         Self {
             hp: vehicle.map_or(game.combat.hp_percent(), |v| v.health()),
             in_vehicle: vehicle.is_some(),
+            at_gun: vehicle.is_none() && game.combat.manned.is_some(),
             health: vehicle_health.unwrap_or([game.combat.hp, game.combat.max_hp]),
             vehicle_health,
             spread: vehicle
@@ -1316,12 +1325,17 @@ impl HudState {
                 .and_then(|v| Some((v.rounds()?, v.spec.tuning.gun?.rounds))),
             // Elsewhere, her seat's own weapon's (the 360's HUD counts the
             // weapon her seat fires, in any seat: `EvGuiAmmo_Test`
-            // 0x8234D030).
-            seat_gun: vehicle.and_then(|v| {
+            // 0x8234D030). An emplaced gun is such a seat: taking it puts
+            // its weapon where the drawn one is looked up (0x8242E380,
+            // 0x8228EAE8), letting go takes it out (0x8242E268).
+            seat_gun: match vehicle {
+                Some(v) => seat_gun(v, game.combat.seat, game.combat.vehicle_gun),
+                None => game.combat.manned.as_ref().map(manned_gun),
+            }
+            .map(|gun| {
                 let cones = game.scene.arms().map(|a| &a.lock_cones);
-                let gun = seat_gun(v, game.combat.seat, game.combat.vehicle_gun)?;
                 let cone = cones.and_then(|c| c.get(&gun.template).copied());
-                Some(SeatGun { cone, ..gun })
+                SeatGun { cone, ..gun }
             }),
             heading: game.view_heading().to_degrees(),
             target,
@@ -1438,6 +1452,18 @@ fn seat_gun(v: &crate::scene::ParkedVehicle, seat: usize, switch: usize) -> Opti
         left,
         cone: None,
     })
+}
+
+/// The weapon of the emplaced gun she mans, with every round it has left
+/// (the port keeps its clips together).
+fn manned_gun(m: &crate::combat::Manned) -> SeatGun {
+    SeatGun {
+        template: m.weapon.template,
+        name: m.weapon.name.clone(),
+        ui: m.weapon.ui,
+        left: m.rounds,
+        cone: None,
+    }
 }
 
 /// The bearing of `from` seen from `at`, as `GuiPlayerReceiveDamage`
@@ -1840,6 +1866,12 @@ impl GameHud {
             .iter()
             .filter(|p| p.texture == Some(hash))
             .count()
+    }
+
+    /// Every picture the HUD last drew, by hash (for
+    /// `--mounted-gun-check`, which looks for the guns' reticles).
+    pub fn pictures_drawn(&self) -> HashSet<u32> {
+        self.prims.iter().filter_map(|p| p.texture).collect()
     }
 
     /// How many pieces of her GPS route the minimap last drew (for
@@ -2621,8 +2653,8 @@ struct Told {
     ammo_shown: u32,
     /// The all-counters requests passed on.
     counters_shown: u32,
-    /// She was in a vehicle ([`HudState::in_vehicle`]).
-    in_vehicle: Option<bool>,
+    /// She used a seat's weapon ([`HudState::seated`]).
+    seated: Option<bool>,
     /// The clearings of her GPS passed on ([`HudState::gps_clears`]).
     gps_clears: u32,
     /// The gun box's icon widgets as last logged ([`Thread::gun_box`]).
@@ -2658,14 +2690,14 @@ struct Told {
 }
 
 impl Told {
-    /// She is `in_vehicle` now: got out of one, her gun and its rounds are
-    /// to be told again (as for a change of gun).
-    fn seat(&mut self, in_vehicle: bool) {
-        if self.in_vehicle == Some(true) && !in_vehicle {
+    /// She is `seated` in a vehicle or at an emplaced gun now: out of it,
+    /// her gun and its rounds are to be told again (as for a change of gun).
+    fn seat(&mut self, seated: bool) {
+        if self.seated == Some(true) && !seated {
             self.weapon = None;
             self.ammo = None;
         }
-        self.in_vehicle = Some(in_vehicle);
+        self.seated = Some(seated);
     }
 }
 
@@ -4249,7 +4281,26 @@ impl Thread {
                 }
             }
         }
+        self.hear_commands(commands, log);
+    }
+
+    /// Hands the movies' `fscommand`s (each with its widget) to who hears
+    /// them: the engine's side of the pause menu for a button of its own
+    /// box, then the scripts, then the engine for what they don't hear.
+    fn hear_commands(&mut self, commands: Vec<(u32, (String, String))>, log: &mut Vec<String>) {
+        let lua = self.mission.lua();
+        let Some(screen) = gui_runtime::screen(lua) else {
+            return;
+        };
         for (id, (command, arg)) in commands {
+            if self.pause_movie.is_some_and(|(pause, _)| pause == id)
+                && self.pause_native.own_button(&command)
+            {
+                log.push(format!(
+                    "pause: the engine's own box takes {command}({arg})"
+                ));
+                continue;
+            }
             let gps = gps_command(&command, &arg).filter(|_| self.mode != Mode::Shell);
             let character = self.native.character();
             let heard = match character {
@@ -4801,9 +4852,9 @@ impl Thread {
     fn feed_guns(&mut self, s: &HudState) -> mlua::Result<()> {
         let lua = self.mission.lua();
         let holding = s.support.designator.is_some();
-        // In a vehicle, the weapon her seat fires, else its cannon. One
-        // with no `WeaponUI` has no picture to show: her own stays.
-        let aboard = s.seat_gun.as_ref().filter(|_| s.in_vehicle);
+        // In a vehicle or at an emplaced gun, the weapon her seat fires,
+        // else the vehicle's cannon. One with no `WeaponUI` has no picture to show: her own stays.
+        let aboard = s.seat_gun.as_ref().filter(|_| s.seated());
         let seat_gun = aboard.and_then(|g| Some((g, g.ui?)));
         let mg = seat_gun.is_some();
         let cannon = s.in_vehicle && s.cannon.is_some() && !mg;
@@ -4812,7 +4863,7 @@ impl Thread {
         // gun box (shown by `GuiWeaponEquippedUpdate`) had been shown only
         // once, on the boat at the start, and never again on foot, as no
         // gun was changed after (PC playtest, 2026-10-08).
-        self.told.seat(s.in_vehicle);
+        self.told.seat(s.seated());
         let gun = s.gun.as_ref().map(|g| g.0);
         // A homing launcher in her hands (not the designator, nor a
         // vehicle's gun): its reticle is the lock-on one.
@@ -5733,12 +5784,12 @@ fn ammo(
 
 /// `GuiReticleUpdate`'s seven values for `s` (see [`Thread::feed`]): the
 /// standing, x, y, the spread twice, the target's health and most.
-fn reticle_values(s: &HudState) -> [Option<f32>; 7] {
+pub(crate) fn reticle_values(s: &HudState) -> [Option<f32>; 7] {
     let (standing, hp, most) = match s.target {
         Some((kind, hp, most)) => (if kind < 0 { -90.0 } else { 0.0 }, hp as f32, most as f32),
         None => (0.0, -1.0, -1.0),
     };
-    let at = s.reticle.filter(|_| s.in_vehicle);
+    let at = s.reticle.filter(|_| s.seated());
     [
         Some(standing),
         at.map(|a| a[0]),
@@ -8172,6 +8223,53 @@ mod tests {
         )
     }
 
+    /// The pause menu's scripts hear `messageButton` themselves, for their
+    /// Medevac box: the autosave's notice is closed on its button all the
+    /// same, and any other box's button is still the scripts'.
+    #[test]
+    fn the_autosaves_notice_closes_though_the_scripts_hear_its_button() {
+        let mut hud = bare_hud();
+        let lua = hud.mission.lua().clone();
+        // Their handler does nothing with no Medevac asked about; here it
+        // counts what it hears.
+        let menu: u32 = lua
+            .load(
+                r#"
+                local G = _GuiInternal
+                local menu = G.CreateFlashWidget()
+                heard = 0
+                G.SetFlashCallback(menu, "messageButton", function()
+                    heard = heard + 1
+                end, {})
+                return menu
+                "#,
+            )
+            .eval()
+            .unwrap();
+        let heard = || lua.globals().get::<u32>("heard").unwrap();
+        hud.pause_movie = Some((menu, 0));
+        let settings = crate::pause::Settings::default();
+        hud.pause_native.calls(&settings);
+        let mut log = Vec::new();
+        let mut say = |hud: &mut Thread, command: &str| -> Vec<&'static str> {
+            hud.hear_commands(vec![(menu, (command.into(), "1".into()))], &mut log);
+            hud.pause_answers(&mut log);
+            let calls = hud.pause_native.calls(&settings);
+            calls.into_iter().map(|c| c.0).collect()
+        };
+        assert!(say(&mut hud, "messageButton").is_empty());
+        assert_eq!(heard(), 1);
+        assert_eq!(
+            say(&mut hud, "messageCantOverwriteAutosave"),
+            ["onlineMessage"]
+        );
+        assert_eq!(say(&mut hud, "messageButton"), ["onlineMessageClose"]);
+        assert_eq!(heard(), 1);
+        // Closed: the next box's button is the scripts' again.
+        assert!(say(&mut hud, "messageButton").is_empty());
+        assert_eq!(heard(), 2);
+    }
+
     /// The log's account of the minimap's disc names a second minimap and a
     /// backdrop over it, and nothing beside it.
     #[test]
@@ -8339,6 +8437,147 @@ mod tests {
         // A weapon with no `WeaponUI` has no picture: hers stays.
         let bare = mg.map(|g| SeatGun { ui: None, ..g });
         assert_eq!(shown(state(bare, true), RIFLE_GUID), hers(5));
+    }
+
+    /// `--mounted-gun-check`'s verdict on three made-up guns: good, each
+    /// drawn on its mount and shown by the HUD's own feeding.
+    #[test]
+    fn the_mounted_gun_check_is_met() {
+        use crate::mounted_gun_check::{Mounted, game, judge};
+        use m2_engine::weapons::{Armament, GunUi, Mount};
+        use m2_math::glam::Mat4;
+        let armed = |k: u32| {
+            let mut w = crate::combat::tests::gun(k, 50, false);
+            w.model = Some(0xbb00 + k);
+            w.ui = Some(GunUi {
+                icon: 0x50 + k,
+                reticle: 0x40 + k,
+                crosshair: false,
+                reticle_type: 0,
+                health_type: 1,
+            });
+            w
+        };
+        let mut index = m2_engine::world::WorldIndex::default();
+        let mut guns = Vec::new();
+        for k in 1..=3 {
+            let (template, weapon) = (0x8000_0010 + k, armed(k));
+            let mount = Mount {
+                link: 1,
+                weapon: k,
+                hardpoint: 3,
+            };
+            let arms = &mut index.template_db.arms;
+            arms.weapons.insert(k, weapon.clone());
+            arms.armaments.insert(
+                template,
+                Armament {
+                    mounts: vec![mount],
+                    ..Armament::default()
+                },
+            );
+            guns.push(Mounted {
+                entity: k,
+                template,
+                at: Vec3::new(100.0 * k as f32, 50.0, 0.0),
+                weapon,
+                hardpoint: 3,
+            });
+        }
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        let mut backend = m2_render::RecordingBackend::new();
+        let mut scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let mut cpu = m2_engine::osprey::model();
+        cpu.pieces.truncate(1);
+        cpu.pieces[0].node = None;
+        for g in &guns {
+            let up = Mat4::from_translation(Vec3::Y);
+            let physics = &mut world.physics;
+            (scene.props).show_mount_for_test(physics, g.entity, g.at, g.template, (3, up));
+            let gpu =
+                m2_engine::GpuModel::upload(&mut backend, &mut scene.materials, &cpu).unwrap();
+            let hash = g.weapon.model.unwrap();
+            (scene.arsenal).add_model(hash, gpu, (Vec3::ZERO, None), None);
+        }
+        scene.world = Some(world);
+        let mut game = game(scene, &armed(9));
+        let mut hud = bare_hud();
+        hud.mission
+            .run(
+                "Event.__m2_fire = function(kind, t) \
+                 if kind == 'GuiWeaponEquippedUpdate' and t.uNewCurrentGun then \
+                 seen = t.uReticleTexture end return 1 end",
+                "listen",
+            )
+            .unwrap();
+        let mut asked = Vec::new();
+        let ok = judge(&mut game, &mut backend, &guns, &mut |s, want| {
+            asked.push(want);
+            hud.feed_guns(s).unwrap();
+            let seen: String = hud.mission.lua().globals().get("seen").unwrap();
+            s.reticle.is_some() && seen == by_hash(want)
+        });
+        assert!(ok.unwrap());
+        assert_eq!(asked, [0x41, 0x49, 0x42, 0x49, 0x43, 0x49]);
+    }
+
+    /// An emplaced gun she mans shows its own reticle, picture, rounds and
+    /// spread, each its own, and off it her carried gun's are told again
+    /// (PmcCon031, playtest of 2026-12-24: the reticle was missing at the
+    /// guns and after).
+    #[test]
+    fn a_mounted_gun_shows_its_own_reticle_and_hers_returns() {
+        let ui = |icon, reticle, crosshair| m2_engine::weapons::GunUi {
+            icon,
+            reticle,
+            crosshair,
+            reticle_type: 0,
+            health_type: 1,
+        };
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let camera = crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+        let mut game = Game::new(scene, camera);
+        game.combat.rifle.template = Some(9);
+        game.combat.rifle.ui = Some(ui(0x30, 0x31, true));
+        let mut hud = bare_hud();
+        hud.mission
+            .run(
+                "Event.__m2_fire = function(kind, t) \
+                 if kind == 'GuiWeaponEquippedUpdate' and t.uNewCurrentGun then \
+                 seen = t.uNewCurrentGun .. ' ' .. t.uReticleTexture .. ' ' .. \
+                 tostring(t.bReticleCrosshair) .. ' ' .. t.sReticleType end \
+                 if kind == 'GuiAmmoUpdate' then rounds = t.PrimaryCurrentAmmo end \
+                 return 1 end",
+                "listen",
+            )
+            .unwrap();
+        let mut shown = |game: &mut Game| {
+            let s = HudState::of(game);
+            assert!(!s.in_vehicle, "her health box stays hers");
+            hud.feed_guns(&s).unwrap();
+            let globals = hud.mission.lua().globals();
+            let seen: String = globals.get("seen").unwrap();
+            (seen, globals.get::<i64>("rounds").unwrap(), s.spread)
+        };
+        let told = |icon, reticle, cross| {
+            let (icon, reticle) = (by_hash(icon), by_hash(reticle));
+            format!("{icon} {reticle} {cross} Normal")
+        };
+        let hers = shown(&mut game);
+        assert_eq!(hers.0, told(0x30, 0x31, true));
+        for (k, reticle, cross) in [(1, 0x41, false), (2, 0x42, false), (3, 0x43, true)] {
+            let mut gun = crate::combat::tests::gun(k, 50 + k, false);
+            gun.ui = Some(ui(0x50 + k, reticle, cross));
+            gun.feel.scatter = [0.0, 0.0, 0.0, 0.0, k as f32, k as f32, 0.0];
+            game.combat.manned = Some(crate::mounted_gun_check::manned(k, gun, 3));
+            let at = shown(&mut game);
+            assert_eq!(at.0, told(0x50 + k, reticle, cross));
+            assert_eq!(at.1, i64::from(50 + k));
+            assert_ne!(at.2, hers.2, "gun {k}'s own spread");
+            game.combat.manned = None;
+            assert_eq!(shown(&mut game), hers, "off gun {k}");
+        }
     }
 
     /// The map movie's beacon commands reach the GUI as the engine's GPS
@@ -8806,6 +9045,13 @@ mod tests {
             super::reticle_values(&seat)[..5],
             [Some(0.0), Some(0.1), Some(-0.2), None, None]
         );
+        // An emplaced gun is a seat too.
+        let gun = HudState {
+            in_vehicle: false,
+            at_gun: true,
+            ..seat
+        };
+        assert_eq!(super::reticle_values(&gun)[1..3], [Some(0.1), Some(-0.2)]);
     }
 
     #[test]

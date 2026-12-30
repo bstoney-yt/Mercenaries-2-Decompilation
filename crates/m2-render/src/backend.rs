@@ -353,54 +353,57 @@ pub struct Adaptation {
     pub limits: [f32; 2],
 }
 
-/// Clouds drawn over the sky from a tiling noise texture, as the game's
-/// cloud shaders build them: three layers of noise at different scales
-/// drifting with the wind, summed and cut off by `coverage`.
+/// The sky's clouds, by the game's own rule: four layers of a tiling noise
+/// texture averaged into a map of mass, which hangs from a deck over the
+/// camera ([`crate::clouds`] has the rule and where it was read). The fields
+/// are the light record's as they stand; the methods there hold them to the
+/// game's limits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clouds {
     /// Four channels of tiling noise; `None` draws no clouds.
     pub noise: Option<crate::TextureHandle>,
-    /// How much of the sky is cloud, 0 to 1.
+    /// `Layer1_Scale`..`Layer4_Scale`: how much each layer counts.
+    pub weights: [f32; 4],
+    /// Where each layer stands on the noise, in repeats
+    /// ([`crate::clouds::Drift`]).
+    pub offsets: [[f32; 2]; 4],
+    /// `Coverage`: how much of the noise is cloud, 0 to 1.
     pub coverage: f32,
-    /// How many times each layer repeats the noise over the same span.
-    pub scales: [f32; 3],
-    /// The way the clouds drift (x, z).
-    pub wind: [f32; 2],
-    /// Scale on the clouds' colour.
+    /// `Shape`: 0 for full, domed clouds, 1 for ones thin at their edges.
+    pub shape: f32,
+    /// `Thickness`, metres.
+    pub thickness: f32,
+    /// `DarknessK`: with the thickness, how dark dense cloud is.
+    pub darkness_k: f32,
+    /// `Tone`: the clouds' own colour, display values.
     pub tone: Vec3,
-    /// Light the clouds as the game's cloud shader does, in display values:
-    /// `tone` through a forward-scattering phase, divided by
-    /// `1 + mass * this`, and by the sun with the air in front of them;
-    /// `None` keeps the earlier sun-and-sky lighting.
-    pub darkness: Option<f32>,
-    /// With `darkness`: the phase's g and its scale.
+    /// `PhaseK` and `PhaseScale`: the g and the scale of the phase that
+    /// brightens them towards the sun.
     pub phase: [f32; 2],
-    /// With `darkness`: how far `tone` goes to the sun's colour.
+    /// `LightBlend`: how far `tone` goes to the sun's colour.
     pub light_blend: f32,
-    /// Fade the deck out towards the horizon; off, it runs on to it, as
-    /// a large enough quad would.
-    pub horizon_fade: bool,
-    /// How opaque the thickest cloud is.
-    pub opacity: f32,
-    /// The farthest the deck is taken to be (metres) when reckoning the
-    /// air in front of it; `None`, wherever the ray meets it.
-    pub reach: Option<f32>,
+    /// `OpacitySrcMin`, `OpacitySrcMax`: the mass that becomes
+    /// `opacity_dst`.
+    pub opacity_src: [f32; 2],
+    /// `OpacityDstMin`, `OpacityDstMax`.
+    pub opacity_dst: [f32; 2],
 }
 
 impl Default for Clouds {
     fn default() -> Self {
         Self {
             noise: None,
+            weights: [1.0; 4],
+            offsets: [[0.0; 2]; 4],
             coverage: 0.0,
-            scales: [1.0; 3],
-            wind: [1.0, 0.0],
+            shape: 1.0,
+            thickness: 0.0,
+            darkness_k: 0.0,
             tone: Vec3::ONE,
-            darkness: None,
             phase: [0.0; 2],
             light_blend: 0.0,
-            horizon_fade: true,
-            opacity: 0.6,
-            reach: None,
+            opacity_src: [0.0, 1.0],
+            opacity_dst: [0.0, 1.0],
         }
     }
 }
