@@ -2834,8 +2834,8 @@ fn build_scene(
     mission: bool,
     hero: Hero,
     park: bool,
-) -> anyhow::Result<Game> {
-    let mut scene = Scene::new(backend)?;
+) -> anyhow::Result<Box<Game>> {
+    let mut scene = new_scene(backend)?;
     scene.hero = hero;
     // The catalogue's vehicles are no mission's, nor a check's of the
     // game's own placings (`park`).
@@ -2866,12 +2866,25 @@ fn build_scene(
         }
     }
     let (eye, target) = scene.focus;
-    let mut game = Game::new(scene, FlyCamera::looking_at(eye, target));
+    let mut game = new_game(scene, FlyCamera::looking_at(eye, target));
     if let (Some(_), Mode::Island(_)) = (install, mode) {
         // A state layer's people wait for the scripts to load it.
         game.scene.people.state_layers = Some(HashSet::new());
     }
     Ok(game)
+}
+
+/// An empty scene and the game made of one, on the heap. Not inlined: what
+/// they take of the stack to make them must not be held while
+/// [`build_scene`] opens the island.
+#[inline(never)]
+fn new_scene(backend: &mut dyn RenderBackend) -> anyhow::Result<Box<Scene>> {
+    Ok(Box::new(Scene::new(backend)?))
+}
+
+#[inline(never)]
+fn new_game(scene: Box<Scene>, camera: FlyCamera) -> Box<Game> {
+    Box::new(Game::new(*scene, camera))
 }
 
 /// The most fail fanfares autoplay answers with Retry in a run (invented:
@@ -4197,7 +4210,7 @@ fn screenshot_open(
     install: Option<&Install>,
     mode: &Mode,
     options: &Options,
-) -> anyhow::Result<(WgpuBackend, Game)> {
+) -> anyhow::Result<(WgpuBackend, Box<Game>)> {
     let (w, h) = (config.window.width, config.window.height);
     let mut backend = WgpuBackend::headless(w, h)?;
     eprintln!("adapter: {:?}", backend.adapter_summary());
@@ -16261,8 +16274,8 @@ fn gpu_line(g: &m2_render::gpu::timer::GpuTimes) -> String {
 
 struct Running {
     window: Arc<Window>,
-    backend: WgpuBackend,
-    game: Game,
+    backend: Box<WgpuBackend>,
+    game: Box<Game>,
     audio: sound::GameAudio,
     /// Online co-op, when hosting or joining.
     coop: Option<coop::Coop>,
@@ -16424,7 +16437,10 @@ struct App {
     quit_limit_check: Option<unload::Stuck>,
     /// `--restart-check`, as far as it is.
     restart_check: Option<restart_check::RestartCheck>,
-    state: Option<Running>,
+    /// On the heap, as `Running::game` is: every copy of either on the way
+    /// here took its size again of the main thread's stack, and Windows
+    /// gives that 1 MB (`docs/fidelity/gaps/quit-stack-overflow.md`).
+    state: Option<Box<Running>>,
     error: Option<anyhow::Error>,
 }
 
@@ -16543,6 +16559,11 @@ impl App {
     /// back to its main menu or loads a save: a second copy of the program
     /// was started for it before, whose window came up behind this one's
     /// while this one was still closing (playtest 2026-12-17).
+    ///
+    /// Not inlined, nor is what it calls to end play and to start it: the
+    /// window's every event would hold their stack, and the start that of
+    /// the end.
+    #[inline(never)]
     fn start_again(&mut self, event_loop: &ActiveEventLoop, what: &Again) {
         let Some(mut old) = self.state.take() else {
             return;
@@ -16583,23 +16604,37 @@ impl App {
     }
 
     /// Starts the game in `window`; after another's `unload`, as steps of
-    /// that, each with the time a step may take.
+    /// that, each with the time a step may take. In parts, none of which holds
+    /// the stack of another: the scene's goes deepest.
+    #[inline(never)]
     fn start(
         &mut self,
         (window, display): (Arc<Window>, display::Display),
         unload: Option<&unload::Unload>,
-    ) -> anyhow::Result<Running> {
+    ) -> anyhow::Result<Box<Running>> {
         let step = |step| {
             if let Some(unload) = unload {
                 unload.step(step);
             }
         };
+        let mut backend = self.start_renderer(&window, &display)?;
+        step("the new world's scene");
+        let game = self.start_game(&mut backend)?;
+        self.start_play((window, display), backend, game, &step)
+    }
+
+    /// The renderer of a start ([`Self::start`]).
+    #[inline(never)]
+    fn start_renderer(
+        &self,
+        window: &Arc<Window>,
+        display: &display::Display,
+    ) -> anyhow::Result<Box<WgpuBackend>> {
         let w = &self.config.window;
         let size = window.inner_size();
         let mut backend =
             WgpuBackend::for_window(window.clone(), size.width, size.height, w.vsync)?;
-        let adapter = backend.adapter_summary();
-        eprintln!("adapter: {adapter:?}");
+        eprintln!("adapter: {:?}", backend.adapter_summary());
         warmup::start(&mut backend, false);
         backend.set_render_scale(w.render_scale);
         backend.set_world_size(display.picture());
@@ -16614,9 +16649,14 @@ impl App {
                 w.render_scale
             );
         }
-        step("the new world's scene");
+        Ok(Box::new(backend))
+    }
+
+    /// The world and the game of a start ([`Self::start`]).
+    #[inline(never)]
+    fn start_game(&mut self, backend: &mut WgpuBackend) -> anyhow::Result<Box<Game>> {
         let mut game = build_scene(
-            &mut backend,
+            backend,
             self.install.as_ref(),
             &self.mode,
             self.double_sided,
@@ -16642,6 +16682,20 @@ impl App {
         if self.fly {
             game.on_foot = false;
         }
+        Ok(game)
+    }
+
+    /// The rest of a start ([`Self::start`]), on `backend` and with `game`.
+    #[inline(never)]
+    fn start_play(
+        &mut self,
+        (window, display): (Arc<Window>, display::Display),
+        backend: Box<WgpuBackend>,
+        game: Box<Game>,
+        step: &dyn Fn(&'static str),
+    ) -> anyhow::Result<Box<Running>> {
+        let adapter = backend.adapter_summary();
+        let size = window.inner_size();
         let focused = window.has_focus();
         step("the new world's HUD");
         let mut hud = ui::Hud::new();
@@ -16664,7 +16718,7 @@ impl App {
             None,
         );
         step("the new world's sound, scripts and front end");
-        let mut running = Running {
+        let mut running = Box::new(Running {
             title: format!(
                 "Mercenaries 2 (beta) - {} on {}",
                 adapter.name, adapter.backend
@@ -16796,7 +16850,7 @@ impl App {
                 _ => None,
             },
             start: self.once.start.take(),
-        };
+        });
         running.apply_options(&self.config);
         Ok(running)
     }
@@ -16837,8 +16891,9 @@ impl Running {
     /// the order the fields stand in (the order it all went in before).
     /// The window and how it is shown go to `window_to` once the renderer
     /// is gone; what it gives comes back.
+    #[inline(never)]
     fn let_go<T>(
-        self,
+        self: Box<Self>,
         unload: &unload::Unload,
         window_to: impl FnOnce((Arc<Window>, display::Display)) -> T,
     ) -> T {
@@ -16857,7 +16912,7 @@ impl Running {
             flow,
             // Plain values: nothing to wait for.
             ..
-        } = self;
+        } = *self;
         unload.run("the renderer", || drop(backend));
         let kept = window_to((window, display));
         unload.run("the streamed island and its loader", || {
@@ -18024,7 +18079,7 @@ impl Running {
     /// with its next state). What the scripts already chose by the old
     /// hero stays theirs.
     fn set_hero(&mut self, hero: Hero) {
-        self.game.set_hero(&mut self.backend, hero);
+        self.game.set_hero(&mut *self.backend, hero);
         self.audio.hero = hero;
         let max = self.game.combat.max_hp;
         if let Some(m) = &mut self.mission {
@@ -18381,7 +18436,7 @@ impl Running {
                 .game
                 .scene
                 .materials
-                .set_double_sided(&mut self.backend, !self.culling)
+                .set_double_sided(&mut *self.backend, !self.culling)
             {
                 eprintln!("culling toggle failed: {e}");
             }
@@ -18420,7 +18475,7 @@ impl Running {
         self.console_codes();
         cheats::keep_up(&mut self.game, self.cheats);
         if let Some(c) = &mut self.coop {
-            c.tick(&mut self.game, &mut self.backend, TICK.as_secs_f32());
+            c.tick(&mut self.game, &mut *self.backend, TICK.as_secs_f32());
         }
         if let Some(h) = &mut self.hijacks {
             h.place(&mut self.game, TICK.as_secs_f32());
@@ -18428,7 +18483,7 @@ impl Running {
         }
         if let Some(m) = &mut self.mission {
             spans::time("scripts", || m.tick(&mut self.game, TICK.as_secs_f32()));
-            self.game.dress(&mut self.backend);
+            self.game.dress(&mut *self.backend);
             mission_sounds(&mut self.audio, m);
         }
         self.answer_saves(config.options.autosave);
