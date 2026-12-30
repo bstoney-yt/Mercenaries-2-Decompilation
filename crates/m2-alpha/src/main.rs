@@ -115,6 +115,7 @@ mod knockdown_check;
 mod ladders;
 mod loading;
 mod local_time;
+mod low_health_check;
 mod low_roof_check;
 mod marker_models;
 mod mem_log;
@@ -664,6 +665,8 @@ struct Options {
     walk_seconds: Option<f32>,
     /// `--jump-check`: her feet at take-off ([`jump_check`]).
     jump_check: bool,
+    /// `--low-health-check`: the red at low health ([`low_health_check`]).
+    low_health_check: bool,
     /// `--low-roof-check`: swum in under a quay ([`low_roof_check`]).
     low_roof_check: bool,
     /// `--drown-check` with `--mission --skip-to OilCon020`: who dies in
@@ -1714,6 +1717,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--gates" => o.gates = true,
             "--marker-test" => o.marker_test = true,
             "--jump-check" => o.jump_check = true,
+            "--low-health-check" => (o.low_health_check, o.mission) = (true, true),
             "--low-roof-check" => o.low_roof_check = true,
             "--drown-check" => o.drown_check = true,
             "--passers-by-check" => o.passers_by_check = true,
@@ -7013,6 +7017,7 @@ fn mission_for_screenshot(
     let mut action_since: Option<u32> = None;
     let mut placed_tried = std::collections::HashSet::new();
     let mut pickup_check = options.pickup_event_check.then(PickupEventCheck::default);
+    let mut low_health = low_health_check::Check::asked(options, install, game);
     let mut death_check = options.death_check.then(DeathCheck::default);
     // Seconds she has been where --props-check hits the props.
     let mut props_ready = 0.0;
@@ -7258,6 +7263,7 @@ fn mission_for_screenshot(
             );
             game.combat.pending_hurt.push(damage);
         }
+        low_health_check::tick(&mut low_health, game, &link, (fov, aspect), tick);
         if let Some(c) = &mut death_check {
             c.tick(game, tick);
             // Her death cancels the contract under way (`PlayerDied`:
