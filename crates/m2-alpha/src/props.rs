@@ -891,6 +891,33 @@ impl Props {
         true
     }
 
+    /// `entity`, one of the island's objects put up to break a part at a
+    /// time, stands in the way whole, its own copy taken off the island.
+    pub fn stand_whole(&mut self, physics: &mut Physics, entity: u32) {
+        let Some(parts) = self.model_parts(entity).cloned() else {
+            return;
+        };
+        let wrecked = vec![false; parts.count()];
+        let own = self.shown.get(&entity).and_then(|p| {
+            let model = self.models.get(&p.model)?.as_ref()?;
+            model.collision.clone()
+        });
+        if let (Some(p), Some(shape)) = (
+            self.shown.get(&entity),
+            own.or_else(|| parts.collision(&wrecked)),
+        ) {
+            physics.add_static(StaticKey::Entity(entity), &shape, p.position, p.rotation);
+        }
+        self.parts_down.insert(
+            entity,
+            PartsDown {
+                hidden: parts.hidden(&wrecked),
+                wrecked,
+            },
+        );
+        self.changed();
+    }
+
     /// Those wrecked since this was last asked (for what falls with them,
     /// `DestructionLink`).
     pub fn take_fallen(&mut self) -> Vec<u32> {

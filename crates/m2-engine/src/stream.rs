@@ -1204,6 +1204,13 @@ impl World {
         Ok(Self::of(Arc::new(index), 0, settings, loader, sea))
     }
 
+    /// Its placed objects' model `model` is in, as `gpu`, for other
+    /// crates' tests.
+    #[doc(hidden)]
+    pub fn load_by_hand(&mut self, model: u32, gpu: GpuModel) {
+        self.models.insert(model, Slot::Ready(gpu));
+    }
+
     /// What the island holds besides its physics, for the memory log
     /// ([`crate::memory`]).
     pub fn memory(&self, seen: &mut Seen) -> Vec<Held> {

@@ -1900,7 +1900,7 @@ const BURNS_BELOW: u32 = 0x9a66_63a4;
 
 /// Template `id`'s whole `ModifierKey`: its record with no `Name` (the
 /// named ones are its parts').
-fn whole_key(modifier: &Table<'_>, id: u32) -> Option<u32> {
+pub(crate) fn whole_key(modifier: &Table<'_>, id: u32) -> Option<u32> {
     modifier
         .of_template(id)
         .iter()
