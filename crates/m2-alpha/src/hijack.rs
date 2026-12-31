@@ -4635,6 +4635,51 @@ pub(crate) mod tests {
         }
     }
 
+    /// Her entrance's door is there to open until it is torn off: then its
+    /// panel is hidden, its bone never, and she gets in and out without the
+    /// door's steps (0x8229DD28).
+    #[test]
+    fn she_opens_no_door_that_was_torn_off() {
+        use m2_engine::seats::{Entrance, EntranceParams, VehicleSeats};
+        const LEFT: u32 = 7;
+        let mut p = Play::new(&[]);
+        let h = hijacking(&mut p);
+        let v = &mut p.game.scene.vehicles[0];
+        crate::scene::tests::car_in_parts(v);
+        v.spec.seating = Some(std::sync::Arc::new(VehicleSeats {
+            entrances: vec![Entrance {
+                name: 1,
+                hardpoint: None,
+                params: EntranceParams {
+                    door: Some(LEFT),
+                    ..Default::default()
+                },
+            }],
+            doors: vec![Door {
+                name: LEFT,
+                kind: 0,
+                bone: 104,
+                axis: Vec3::Y,
+                open_angle: 1.0,
+                time_to_open: 0.5,
+                time_to_close: 0.5,
+                start_open: false,
+            }],
+            ..Default::default()
+        }));
+        let b = crate::boarding::Boarding::enter(0, None, Some(1));
+        let cos = |p: &Play| h.boarding_door(&p.game, &b).map(|(d, s)| s.cos(&d));
+        assert!(!h.torn_off(&p.game, &b));
+        assert_eq!(Step::enter(cos(&p)), Step::OpenToEnter);
+        assert_eq!(Step::exit(cos(&p)), Step::OpenToExit);
+        let v = &mut p.game.scene.vehicles[0];
+        let model = v.spec.damage.clone().unwrap();
+        (v.parts.as_mut().unwrap()).send(&model, 1, crate::scene::tests::HURT);
+        assert!(h.torn_off(&p.game, &b));
+        assert_eq!(Step::enter(cos(&p)), Step::Enter);
+        assert_eq!(Step::exit(cos(&p)), Step::Exit { door: false });
+    }
+
     /// Scripts that end as `tankhijack` does (made up): thrown off, she is
     /// let go of (`HijackAbort`) and got up 2 s later, and nothing calls
     /// `HijackAbortDone`. `late` keeps a second failure waiting for hers.

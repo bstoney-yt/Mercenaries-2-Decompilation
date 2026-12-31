@@ -74,7 +74,10 @@ data. **Nothing here has been seen in play.**
 `a_door_torn_off_is_no_door_to_open`,
 `a_lamp_is_dark_once_its_part_is_hurt_and_the_others_are_not`,
 `a_broken_lamp_stays_dark_while_braking`,
-`a_motorbikes_bars_turn_as_its_front_record_names_them`, on made-up models.
+`a_motorbikes_bars_turn_as_its_front_record_names_them`, on made-up models; and where
+the game uses them: `she_opens_no_door_that_was_torn_off`,
+`a_dented_cars_lamp_is_broken_as_it_is_drawn`,
+`a_car_wheel_is_read_with_the_node_its_steering_turns`.
 `--bike-bars-check` with the player's own data: six motorbikes' bars.
 
 **Play check:**
