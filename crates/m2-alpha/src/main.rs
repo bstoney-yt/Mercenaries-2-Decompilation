@@ -70,6 +70,7 @@ mod car_pad;
 mod carry_check;
 mod cheats;
 mod combat;
+mod combat_music_check;
 mod config;
 mod coop;
 mod cover;
@@ -374,6 +375,9 @@ struct Options {
     /// `--fanfare-check`: the contract-complete panel closed with Enter
     /// ([`fanfare_check`]).
     fanfare_check: bool,
+    /// `--combat-music-check`: the score by the scripts' own states, with
+    /// soldiers aware of her and without ([`combat_music_check`]).
+    combat_music_check: bool,
     /// `--sea-check`: the sea's foam over a flat bed, offscreen
     /// ([`sea_check`]).
     sea_check: bool,
@@ -1263,6 +1267,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--fuel-check" => o.fuel_check = true,
             "--ragdoll-check" => o.ragdoll_check = true,
             "--fanfare-check" => o.fanfare_check = true,
+            "--combat-music-check" => o.combat_music_check = true,
             "--sea-check" => o.sea_check = true,
             "--pda-check" => o.pda_check = true,
             "--gps-check" => o.gps_check = true,
@@ -2683,6 +2688,16 @@ fn run(
             anyhow::bail!("--fanfare-check needs the game (--install)");
         };
         errlog::exit(if fanfare_check::run(install) { 0 } else { 1 });
+    }
+    if options.combat_music_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--combat-music-check needs the game (--install)");
+        };
+        errlog::exit(if combat_music_check::run(install) {
+            0
+        } else {
+            1
+        });
     }
     if options.sea_check {
         let Some(install) = &install else {
@@ -18079,9 +18094,10 @@ impl Running {
             m.medevac();
         }
         if let Some(cue) = news.music {
-            self.audio.music_cue(cue.as_deref());
-            if let Some(m) = &mut self.mission {
-                m.music_heard(cue);
+            let audio = &mut self.audio;
+            match &mut self.mission {
+                Some(m) => m.pause_music(cue, |cue, at| audio.music_cue_at(cue, at)),
+                None => audio.music_cue(cue.as_deref()),
             }
         }
         for unused in &news.unused {

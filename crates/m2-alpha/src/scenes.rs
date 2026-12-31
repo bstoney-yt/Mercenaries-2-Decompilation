@@ -132,6 +132,7 @@ fn own_launch(o: &Options) -> Option<&'static str> {
                 || o.survival_check
                 || o.ragdoll_check
                 || o.sea_check
+                || o.combat_music_check
                 || o.knockdown_check
                 || o.beam_check
                 || o.round_check

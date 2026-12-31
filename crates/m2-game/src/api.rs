@@ -7449,11 +7449,13 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         });
         values([])
     })?;
-    // AddMusicTransition(from, to, weight, sync, kind) (0x823422A0).
+    // AddMusicTransition(from, to, weight, kind, sync): 0x823422A0 hands
+    // its fourth argument on as what 0x82362C78 keeps at +0xC, the kind,
+    // and its fifth as what goes to +8, the sync.
     add(&sound, "AddMusicTransition", |w, _, a| {
         if let (Some(Value::String(from)), Some(Value::String(to)), Some(weight)) =
             (a.first(), a.get(1), num(a.get(2)))
-            && let (Some(sync), Some(kind)) = (num(a.get(3)), num(a.get(4)))
+            && let (Some(kind), Some(sync)) = (num(a.get(3)), num(a.get(4)))
         {
             w.music.machine().add_transition(
                 &from.to_string_lossy(),

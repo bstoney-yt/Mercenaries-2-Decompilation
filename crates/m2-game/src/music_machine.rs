@@ -4,7 +4,7 @@
 //!
 //! `Sound.AddMusicState(name, length, level, delay, interval, flags
 //! [, least])` declares a state and `Sound.AddMusicTransition(from, to,
-//! weight, sync, kind)` a way out of one. With dynamic music on, the
+//! weight, kind, sync)` a way out of one. With dynamic music on, the
 //! engine follows the action around the player: every `interval` seconds
 //! a state is weighed against the action level, a state with a `length`
 //! is left when it has passed, and a state whose music has ended moves
@@ -276,8 +276,9 @@ impl Faction {
         }
     }
 
-    /// `Sound.AddMusicTransition`: false when either state is not there,
-    /// the kind is none of the four, or the state is full.
+    /// `Sound.AddMusicTransition` (which gives the kind before the sync):
+    /// false when either state is not there, the kind is none of the four,
+    /// or the state is full.
     pub fn add_transition(
         &mut self,
         from: &str,
@@ -318,6 +319,13 @@ impl Faction {
         self.asked = self.index(state);
         self.has_run = true;
         self.asked.is_some()
+    }
+
+    /// Whether `state` hands on to the state for the action level there is
+    /// as it is entered ([`flag::FOLLOWS_ACTION`]).
+    pub fn follows_action(&self, state: &str) -> bool {
+        self.index(state)
+            .is_some_and(|i| self.states[i].flags & flag::FOLLOWS_ACTION != 0)
     }
 
     /// The state it is in.
