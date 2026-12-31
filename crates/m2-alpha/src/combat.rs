@@ -2989,6 +2989,10 @@ pub struct Combat {
     reload: f32,
     /// Seconds until a tank's machine gun fires again.
     mg_reload: f32,
+    /// The burst she is firing from an emplaced gun, for the log: when it
+    /// began and its last round went ([`Combat::clock`]), and its rounds
+    /// between (start, rounds, last).
+    manned_run: Option<(f32, u32, f32)>,
     /// Seconds until a bomb bay drops again.
     bomb_reload: f32,
     /// Bombs dropped from a bomb bay, for the log.
@@ -3219,6 +3223,13 @@ pub struct Combat {
     /// seat idle reads it for its firing layer
     /// ([`m2_engine::seat_aim::SeatIdle::layers`]).
     pub fire_held: bool,
+    /// The mounted weapons whose trigger she held last frame, by the button
+    /// or switch that fires them (0 the seat's first, 1 its second): the
+    /// vehicle and armed seat, or `usize::MAX` and the emplaced gun. The
+    /// wait carried from frame to frame is each weapon's own on the 360
+    /// (its state's +0x2C, 0x8227F958), so a pull starts anew with a change
+    /// of weapon, seat or gun though her finger stays down.
+    mount_held: [Option<(usize, usize)>; 2],
     /// Soldiers' rounds that went on into the car she drives and hit her.
     pub into_her_car: u32,
     /// The riders seated in AI vehicles near her, as drawn
@@ -3700,6 +3711,7 @@ impl Default for Combat {
             heal_wait: 0.0,
             reload: 0.0,
             mg_reload: 0.0,
+            manned_run: None,
             bomb_reload: 0.0,
             bombs_dropped: 0,
             manned: None,
@@ -3788,6 +3800,7 @@ impl Default for Combat {
             scripted_mines: false,
             mine_guids: std::collections::HashMap::new(),
             fire_held: false,
+            mount_held: [None; 2],
             into_her_car: 0,
             rider_spots: Vec::new(),
             rider_kills: Vec::new(),
@@ -5739,9 +5752,7 @@ impl Combat {
         // At an emplaced gun: it fires, and nothing she carries.
         let on_foot = match self.manned {
             Some(_) if f.player.driving.is_none() && self.down <= 0.0 => {
-                if trigger.fire && self.reload <= 0.0 {
-                    self.manned_fire(f);
-                }
+                self.manned_step(f, trigger.fire);
                 false
             }
             _ => on_foot,
@@ -6033,7 +6044,18 @@ impl Combat {
         // it) are the driver's alone: a gunner fires only her seat's
         // (playtest: in a tank's gunner's seat the switch offered the
         // cannon, and the other gun fired the driver's machine gun).
-        let drives = self.seat == 0;
+        // Nor has the driver of a gun jeep any: its gun is its gunner's
+        // ([`ParkedVehicle::seat_fires`]).
+        let drives = self.seat == 0 && vehicle.is_some_and(|v| v.seat_fires(0));
+        if let Some(v) = vehicle.filter(|v| !v.seat_fires(self.seat))
+            && trigger.fire
+            && !self.fire_held
+        {
+            eprintln!(
+                "seat: no weapon in her seat of the {}: her trigger fires nothing",
+                v.spec.label
+            );
+        }
         if let Some(i) = f.player.driving
             && armed
             && self.down <= 0.0
@@ -6079,6 +6101,16 @@ impl Combat {
             });
         }
         self.fire_held = trigger.fire;
+        let pulls = match (f.player.driving, &self.manned) {
+            _ if self.down > 0.0 => None,
+            (Some(i), _) => {
+                let pulled = [trigger.fire && !mg, trigger.aim || (trigger.fire && mg)];
+                Some(((i, self.seat), pulled))
+            }
+            (None, Some(m)) => Some(((usize::MAX, m.entity as usize), [trigger.fire, false])),
+            _ => None,
+        };
+        self.mount_held = pulls.map_or([None; 2], |(at, on)| on.map(|on| on.then_some(at)));
         self.clock += dt;
         self.track_lock(f, dt);
         self.wire_hers(f);
@@ -6177,16 +6209,20 @@ impl Combat {
         people: &People,
         player: &Player,
     ) -> Option<(f32, Option<usize>)> {
+        Self::aim_probe_past(physics, people, player, None)
+    }
+
+    /// [`Combat::aim_probe`] seen past vehicle `own`, the one she rides:
+    /// along the line of its crosshair ([`Combat::aim_point`]).
+    pub fn aim_probe_past(
+        physics: &Physics,
+        people: &People,
+        player: &Player,
+        own: Option<VehicleId>,
+    ) -> Option<(f32, Option<usize>)> {
         let (from, dir) = Self::aim_ray(player);
-        cast_shot(
-            physics,
-            people,
-            from,
-            dir,
-            round_reach(from, dir),
-            None,
-            None,
-        )
+        let reach = round_reach(from, dir);
+        cast_shot(physics, people, from, dir, reach, None, own)
     }
 
     /// A weapon's muzzle in her hands, or her chest.
@@ -6297,6 +6333,53 @@ impl Combat {
         }
     }
 
+    /// One frame of the emplaced gun she mans, its trigger `held` or not:
+    /// as many rounds as its rate has come due.
+    ///
+    /// From the 360 code: a mounted weapon fires by the same shot loop as
+    /// one in the hand (`Gun_ShotLoop` 0x82283A10), which waits 60 /
+    /// `RateOfFire` a shot and carries what a frame came late into the
+    /// next, so it keeps its rate at any frame rate
+    /// ([`m2_engine::weapons::gun_shots`]). Until 2026-12-30 the port
+    /// waited whole frames: 400 rounds a minute of the heavy machine gun's
+    /// 450 at 60 fps, 180 of the grenade launcher's 200 at 30 fps.
+    fn manned_step(&mut self, f: &mut Field<'_>, held: bool) {
+        let Some(m) = &self.manned else { return };
+        let first = self.mount_held[0] != Some((usize::MAX, m.entity as usize));
+        if first && held {
+            self.manned_run = None;
+        }
+        let (gap, rounds, auto) = (m.weapon.gap(), m.rounds, !m.weapon.semi);
+        let shots = if held {
+            m2_engine::weapons::gun_shots(&mut self.reload, gap, rounds, first, auto)
+        } else {
+            Vec::new()
+        };
+        for _ in &shots {
+            self.manned_fire(f);
+        }
+        let fired = shots.len() as u32;
+        if fired > 0 {
+            let run = self.manned_run.get_or_insert((self.clock, 0, 0.0));
+            run.1 += fired;
+            run.2 = self.clock;
+        }
+        if (!held || fired == rounds)
+            && let Some((from, n, last)) = self.manned_run.take()
+            && n > 1
+            && let Some(m) = &self.manned
+        {
+            eprintln!(
+                "manned: {} fired {n} rounds in {:.2} s, {:.0} a minute (its record: {:.0}), {} left",
+                m.weapon.name,
+                last - from,
+                60.0 * (n - 1) as f32 / (last - from).max(1e-3),
+                m.weapon.rate_of_fire,
+                m.rounds
+            );
+        }
+    }
+
     /// Fires the emplaced gun she mans ([`Manned`]): a round of its
     /// weapon's from its barrel along the crosshair, held within its turn,
     /// as a vehicle's machine gun's rounds do (people, vehicles, crates
@@ -6315,7 +6398,6 @@ impl Combat {
         let aim = m.clamp(dir);
         let from = m.muzzle(aim);
         let w = &m.weapon;
-        self.reload = w.gap();
         let feel = w.feel;
         let case = case_behind(f.arsenal, w.model, from, aim);
         let ammo = w.ammo;
@@ -8274,11 +8356,17 @@ impl Combat {
         let Some(gap) = self.fire_mount(f, i, self.seat, priority, None) else {
             return false;
         };
-        if priority == 0 {
-            self.reload = gap;
+        // What the frame came late is carried into the next wait, as the
+        // 360's shot loop does (0x82283A10), so the weapon keeps its rate;
+        // no more than a round of it, and none from before the pull.
+        let first = self.mount_held.get(priority) != Some(&Some((i, self.seat)));
+        let wait = if priority == 0 {
+            &mut self.reload
         } else {
-            self.mg_reload = gap;
-        }
+            &mut self.mg_reload
+        };
+        let late = if first { 0.0 } else { wait.clamp(-gap, 0.0) };
+        *wait = late + gap;
         true
     }
 
@@ -14993,6 +15081,239 @@ pub(crate) mod tests {
         let mut combat = Combat::default();
         combat.sank_out();
         assert!(combat.hp < combat.max_hp);
+    }
+
+    /// Rounds gone after each second of ten, the trigger held on an
+    /// emplaced gun (`manned`) or a gunship's machine gun of `rate`
+    /// shots a minute with `clip` rounds, the frames taking `frames`
+    /// seconds in turn.
+    fn held_for_ten_seconds(manned: bool, rate: f32, clip: u32, frames: &[f32]) -> Vec<u32> {
+        let mut time = 0.0;
+        let mut ends = Vec::new();
+        let steps: Vec<_> = (frames.iter().cycle())
+            .map_while(|&dt| {
+                if ends.len() == 10 {
+                    return None;
+                }
+                time += dt;
+                if time >= ends.len() as f32 + 1.0 {
+                    ends.push(());
+                }
+                Some((dt, true, false, 0, ends.len()))
+            })
+            .collect();
+        let gone = rounds_gone(
+            manned,
+            rate,
+            clip,
+            steps.iter().map(|s| (s.0, s.1, s.2, s.3)),
+        );
+        (1..=10)
+            .map(|n| gone[steps.iter().position(|s| s.4 == n).unwrap()].0[0])
+            .collect()
+    }
+
+    /// The rounds gone from a gunship's two weapons (an emplaced gun's and
+    /// 0, `manned`) after each of `steps`: seconds, fire held, aim held,
+    /// where the weapon switch stands. Each weapon fires `rate` a minute
+    /// from a clip of `clip`. The bool: whether a round left that frame.
+    fn rounds_gone(
+        manned: bool,
+        rate: f32,
+        clip: u32,
+        steps: impl Iterator<Item = (f32, bool, bool, usize)>,
+    ) -> Vec<([u32; 2], bool)> {
+        let mut physics = ground();
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        let mut weapon = gun(1, clip, false);
+        weapon.rate_of_fire = rate;
+        let mut combat = Combat::default();
+        let mut vehicles = Vec::new();
+        if manned {
+            combat.manned = Some(crate::mounted_gun_check::manned(1, weapon, 3));
+        } else {
+            let mut heli = gunship(0.0);
+            for (k, m) in (1..).zip(&mut heli.spec.armed) {
+                m.nodes = vec![None];
+                m.weapon = weapon.clone();
+                m.weapon.template = k;
+            }
+            heli.id = Some(physics.add_vehicle(&heli.spec, Vec3::Y * 60.0, 0.0));
+            vehicles.push(heli);
+            player.driving = Some(0);
+            player.seated = true;
+        }
+        let (mut people, arsenal) = (People::default(), Arsenal::default());
+        let mut gone: Vec<([u32; 2], bool)> = Vec::new();
+        for (dt, fire, aim, switch) in steps {
+            let held = Trigger {
+                fire,
+                aim,
+                ..Trigger::default()
+            };
+            combat.vehicle_gun = switch;
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            combat.step(&mut field, held, dt);
+            let now = match &combat.manned {
+                Some(m) => [clip - m.rounds, 0],
+                None => [0, 1].map(|k| clip - vehicles[0].seat_rounds(0, k).unwrap().1),
+            };
+            let before = gone.last().map_or([0; 2], |g| g.0);
+            gone.push((now, now != before));
+        }
+        gone
+    }
+
+    /// A vehicle seat's second weapon keeps its rate too, held on the aim
+    /// button or on fire with the switch on it; and the wait it carries is
+    /// its own: with fire long held on the first weapon, its first two
+    /// rounds are a full gap apart.
+    #[test]
+    fn a_seats_second_weapon_keeps_its_rate_and_saves_up_no_round() {
+        let dt = 1.0 / 60.0;
+        for (fire, aim, switch) in [(false, true, 0), (true, false, 1), (true, true, 1)] {
+            let steps = (0..600).map(|_| (dt, fire, aim, switch));
+            let n = rounds_gone(false, 450.0, 300, steps).last().unwrap().0;
+            assert_eq!(n[0], 0);
+            assert!((75..=76).contains(&n[1]), "{n:?}: {fire} {aim} {switch}");
+        }
+        // Two seconds of the first weapon, then the second as well, by the
+        // aim button or the switch: 7 or 8 frames of 60 to a round.
+        for (aim, switch) in [(true, 0), (false, 1)] {
+            let steps = (0..160).map(|k| {
+                let second = k >= 120;
+                (dt, true, second && aim, if second { switch } else { 0 })
+            });
+            let gone = rounds_gone(false, 450.0, 300, steps);
+            let at = |n: u32| gone.iter().position(|g| g.0[1] == n).unwrap();
+            assert_eq!(at(1), 120, "at once");
+            assert!(
+                (7..=9).contains(&(at(2) - at(1))),
+                "{} {aim}",
+                at(2) - at(1)
+            );
+        }
+    }
+
+    /// She takes an emplaced gun with fire still down from an empty rifle:
+    /// it fires at its rate, not the shots of the time before.
+    #[test]
+    fn an_emplaced_gun_taken_with_fire_held_saves_up_no_round() {
+        let (mut physics, arsenal) = (ground(), Arsenal::default());
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        player.landed = true;
+        let mut people = People::default();
+        let mut combat = Combat {
+            rifle_rounds: Rounds { clip: 0, stored: 0 },
+            ..Combat::default()
+        };
+        for k in 0..121 {
+            if k == 120 {
+                let mut weapon = gun(1, 50, false);
+                weapon.rate_of_fire = 200.0;
+                combat.manned = Some(crate::mounted_gun_check::manned(1, weapon, 3));
+            }
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut Vec::new(),
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            let fire = Trigger {
+                fire: true,
+                ..Trigger::default()
+            };
+            combat.step(&mut field, fire, 1.0 / 60.0);
+        }
+        assert_eq!(combat.manned.map(|m| m.rounds), Some(49));
+    }
+
+    /// Playtest item 5: a mounted gun fires as many rounds a minute as its
+    /// record says, at any frame rate and an uneven one, and stops at its
+    /// clip. The records are the 360's: the grenade launcher's 200 a minute
+    /// and 50 rounds, the heavy machine gun's 450 and 300.
+    #[test]
+    fn a_mounted_gun_keeps_its_records_rate_at_any_frame_rate() {
+        let frames: [&[f32]; 5] = [
+            &[1.0 / 60.0],
+            &[1.0 / 30.0],
+            &[1.0 / 24.0],
+            &[1.0 / 144.0],
+            &[0.011, 0.034, 0.017, 0.052],
+        ];
+        for (rate, clip) in [(200.0, 50), (450.0, 300)] {
+            for frames in frames {
+                for manned in [true, false] {
+                    let gone = held_for_ten_seconds(manned, rate, clip, frames);
+                    for (s, n) in (1..).zip(&gone) {
+                        let due = s as f32 * rate / 60.0;
+                        assert!(
+                            (*n as f32 - due).abs() <= 1.6,
+                            "{n} rounds of {due} after {s} s, {rate} a minute, frames {frames:?}, manned {manned}"
+                        );
+                    }
+                }
+            }
+        }
+        for manned in [true, false] {
+            let gone = held_for_ten_seconds(manned, 450.0, 50, &[1.0 / 60.0]);
+            assert!(gone[5] < 50, "{gone:?}");
+            assert_eq!(gone[6..], [50; 4], "empty, manned {manned}");
+        }
+    }
+
+    /// Playtest item 31: the driver of a jeep whose gun is its gunner's has
+    /// no weapon: a pull there fires nothing, the gunner's fires.
+    #[test]
+    fn a_gun_jeeps_driver_fires_nothing_and_its_gunner_fires() {
+        let mut db = gun_templates(&[
+            ("Jeep Gun", 1, Some(600.0), true),
+            ("Tank (Full)", 2, Some(45.0), true),
+        ]);
+        db.arms.weapons.insert(1, gun(1, 300, false));
+        let shots = |kind: &str, label: &str, model: u32, seat: usize| {
+            let mut physics = ground();
+            let mut v = crate::scene::tests::parked(None, None);
+            v.spec = from_templates(&db, kind, label, model);
+            v.id = Some(physics.add_vehicle(&v.spec, Vec3::new(0.0, 0.1, 0.0), 0.0));
+            let fires = v.seat_fires(seat);
+            let mut vehicles = vec![v];
+            let mut player = Player::new(0.0, 0.0, 0.0, None);
+            player.driving = Some(0);
+            player.seated = true;
+            let (mut people, arsenal) = (People::default(), Arsenal::default());
+            let mut combat = Combat {
+                seat,
+                ..Combat::default()
+            };
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            let fire = Trigger {
+                fire: true,
+                ..Trigger::default()
+            };
+            combat.step(&mut field, fire, 1.0 / 60.0);
+            (fires, !combat.sounds.is_empty())
+        };
+        assert_eq!(shots("car", "Jeep Gun", 1, 0), (false, false), "driver");
+        assert_eq!(shots("car", "Jeep Gun", 1, 1), (true, true), "gunner");
+        assert_eq!(shots("car", "Jeep Gun", 1, NO_GUN), (false, false));
+        assert_eq!(shots("tank", "Tank (Full)", 2, 0), (true, true), "a tank's");
     }
 
     /// Synthetic templates, no game data: (name, model, its main gun's
