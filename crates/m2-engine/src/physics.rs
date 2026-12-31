@@ -321,6 +321,14 @@ fn max_speed_fade(top: f32, speed: f32) -> f32 {
     ((top - speed.abs()) / (0.1 * top).max(1e-3)).clamp(0.0, 1.0)
 }
 
+/// A car's push with no player's character aboard, m/s² for each newton-metre
+/// its engine gives. From the 360 code (0x82DE8C38, read at 0x8219C6E8).
+const UNRIDDEN_PUSH: f32 = 0.025;
+
+/// How hard a car's brake (0 to 1) is held from which that push is left out.
+/// From the 360 code (0x820D3254, 0x8219C648..0x8219C650).
+const UNRIDDEN_BRAKE: f32 = 0.9;
+
 /// Whether two colliders are of one object's system group, so never meet:
 /// a broken model's pieces, a tank's hull, turret and gun.
 ///
@@ -2815,7 +2823,13 @@ pub struct VehicleId(usize);
 pub struct VehicleControls {
     pub throttle: f32,
     pub steer: f32,
+    /// The handbrake.
     pub brake: bool,
+    /// How hard its brake is held, 0 to 1, where its driver sends that
+    /// beside the throttle (the 360's message 0x55B8E0A1); a driver who
+    /// brakes with the throttle back leaves it 0. Only the push of a car no
+    /// player is aboard goes by it ([`UNRIDDEN_BRAKE`]).
+    pub foot_brake: f32,
     /// Nobody at the wheel: it brakes to a stop (gently while it still
     /// rolls fast) and then holds, even on a hill. A tank instead rolls on
     /// its tracks' grip with no throttle until its body sleeps ([`Rest`]).
@@ -2870,6 +2884,9 @@ struct VehicleBody {
     /// The torque its engine drives its wheels with now, newton-metres,
     /// through its gear and eased by its top speed ([`drive_axles`]).
     drive: f32,
+    /// The same engine's push with no player's character aboard, m/s² along
+    /// its hull before its footing ([`push_unridden`]); then `drive` is 0.
+    unridden: f32,
     /// Its driver has the throttle open (its engine driving it, or about
     /// to once its clutch delay is out).
     pulling: bool,
@@ -4986,7 +5003,8 @@ fn push_axles(v: &VehicleBody, bodies: &mut r::RigidBodySet, dt: f32) {
     }
 }
 
-/// Drives a wheeled vehicle as its engine turns its wheels ([`Physics::drive`]
+/// Drives a wheeled vehicle a player's character is aboard as its engine
+/// turns its wheels (one with none: [`push_unridden`]; [`Physics::drive`]
 /// sets the torque; from the 360 code, 0x8219CAE8 to 0x8219CDEC): each
 /// wheel on the ground pushes with its share of the torque over its
 /// template radius ([`EngineTuning::wheel_radius`]; 0x8219CAE8 divides
@@ -4997,9 +5015,10 @@ fn drive_axles(v: &VehicleBody, bodies: &mut r::RigidBodySet, dt: f32) {
     let Some(e) = v.engine.filter(|_| v.tyres.is_some() && v.drive != 0.0) else {
         return;
     };
-    // Its engine's push is held at 0 while a strike's timer runs (the
-    // 360's push 0x8219C518, which the drive here stands for;
-    // [`PitTuning::pushes`]).
+    // Its engine's push is held at 0 while a strike's timer runs, as the
+    // 360's is with no player aboard ([`push_unridden`]). Inferred here:
+    // no read of the timer was found in 0x8219C7A8, the 360's push of a
+    // player's car.
     if v.pit.is_some_and(|p| !PitTuning::pushes(p.left)) {
         return;
     }
@@ -5043,6 +5062,26 @@ fn drive_axles(v: &VehicleBody, bodies: &mut r::RigidBodySet, dt: f32) {
         let push = way * pull * v.footing * dt;
         body.apply_impulse_at_point(vector(push), vector(at), true);
     }
+}
+
+/// Pushes a wheeled vehicle no player's character is aboard with its engine
+/// ([`Physics::drive`] sets the push). From the 360 code (0x8219C518, which
+/// the car's step 0x8219EBF0 runs in place of 0x8219C7A8 when its vtable
+/// +0x30 says no player is aboard, 0x8219EDA0..0x8219EDF4): its body's mass
+/// x the push x how well it stands ([`Tyres::footing`]) x the step, along
+/// its hull's ahead axis, on a line through its centre of mass, so it turns
+/// nothing. Nothing while a strike's timer runs ([`PitTuning::pushes`];
+/// 0x8219C6D4..0x8219C70C).
+fn push_unridden(v: &VehicleBody, bodies: &mut r::RigidBodySet, dt: f32) {
+    if v.unridden == 0.0 || v.pit.is_some_and(|p| !PitTuning::pushes(p.left)) {
+        return;
+    }
+    let Some(body) = bodies.get_mut(v.controller.chassis) else {
+        return;
+    };
+    let ahead = Quat::from_array(body.position().rotation.to_array()) * Vec3::Z;
+    let push = ahead * (body.mass() * v.unridden * v.footing * dt);
+    body.apply_impulse(vector(push), true);
 }
 
 /// What [`steady_player_car`] reads of a car's inputs, as its axles have
@@ -6205,6 +6244,7 @@ impl Physics {
                 }
                 push_axles(v, &mut w.bodies, dt);
                 drive_axles(v, &mut w.bodies, dt);
+                push_unridden(v, &mut w.bodies, dt);
                 steady_player_car(v, &mut w.bodies, dt);
             }
             if v.car_hull
@@ -8677,6 +8717,7 @@ impl Physics {
             tank,
             gearbox: Gearbox::default(),
             drive: 0.0,
+            unridden: 0.0,
             pulling: false,
             braking: false,
             backing: false,
@@ -8861,7 +8902,14 @@ impl Physics {
         // km/h) with the brake held over 0.9 and the throttle under 0.1
         // for a tenth of a second, and back out once that has stopped for
         // as long (as the other drive path has it, 0x8219C490).
+        //
+        // That is with a player's character aboard. With none, the 360 runs
+        // 0x8219C518 instead: the same engine step behind the same half of
+        // its wheels (0x8219C614..0x8219C644), then its torque pushes the
+        // body itself ([`push_unridden`]), whatever its gear, its clutch
+        // and its handbrake, unless its brake is held at 0.9 or over.
         v.drive = 0.0;
+        v.unridden = 0.0;
         if let Some(e) = v.engine {
             let slow = speed.abs() * 3.6 < 2.0;
             let asks = slow && pressed > 0.9 && open < 0.1;
@@ -8895,7 +8943,11 @@ impl Physics {
                 // +0x184 at set-up (0x8219B5A0, 0x8219BCA8), is read by
                 // nothing in the car code.
                 let ease = max_speed_fade(v.top, level);
-                if gb.clutch < 0.0 && !controls.brake {
+                if !v.player_aboard {
+                    if pressed.max(controls.foot_brake) < UNRIDDEN_BRAKE {
+                        v.unridden = UNRIDDEN_PUSH * torque * ease;
+                    }
+                } else if gb.clutch < 0.0 && !controls.brake {
                     v.drive = e.ratio(gb.gear).abs() * torque * ease;
                 }
             }
@@ -9469,8 +9521,9 @@ impl Physics {
     /// Says whether a player's character rides a vehicle, in any seat (the
     /// 360's byte at the vehicle's +0x40, set by 0x8217DC38 as its riders
     /// change). A car or motorbike with one aboard has its steering shaped
-    /// and is steadied and turned as [`PlayerCar`] tells; one an AI drives
-    /// alone is not. Nothing else goes by it here.
+    /// and is steadied and turned as [`PlayerCar`] tells, and its engine
+    /// drives its wheels ([`drive_axles`]); one with none is not, and its
+    /// engine pushes its body ([`push_unridden`]).
     pub fn set_player_aboard(&mut self, id: VehicleId, aboard: bool) {
         if let Some(v) = self.vehicles.get_mut(id.0).and_then(Option::as_mut) {
             v.player_aboard = aboard;
@@ -10302,7 +10355,8 @@ impl Physics {
 
     /// A wheeled vehicle's engine's drive at its wheels this step, N
     /// (the gear's torque over a wheel's radius, twice: the shares of its
-    /// wheels sum to 2), its footing, and how many wheels are down: for
+    /// wheels sum to 2), or on its body with no player aboard
+    /// ([`push_unridden`]), its footing, and how many wheels are down: for
     /// the coast log.
     pub fn vehicle_drive_force(&self, id: VehicleId) -> (f32, f32, usize) {
         let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
@@ -10314,7 +10368,9 @@ impl Physics {
             .iter()
             .filter(|w| w.raycast_info().is_in_contact)
             .count();
-        (2.0 * v.drive / r, v.footing, down)
+        let body = self.world.bodies.get(v.controller.chassis);
+        let unridden = v.unridden * body.map_or(0.0, |b| b.mass());
+        (2.0 * v.drive / r + unridden, v.footing, down)
     }
 
     /// The gear a wheeled vehicle's engine drives in (0 reverse, 1 first)
@@ -16354,6 +16410,7 @@ mod tests {
             VehicleControls {
                 throttle,
                 brake,
+                foot_brake: 0.0,
                 steer,
                 parked: throttle == 0.0 && !brake,
             },
@@ -17503,8 +17560,9 @@ mod tests {
 
     /// A two-wheeled bike on the Offroad's record, steering by `handling`,
     /// brought up to `kmh` and then steered `stick` left with the throttle
-    /// open for `seconds`: its front wheel's angle, radians, and how fast
-    /// it turns, degrees a second, both left positive.
+    /// open for `seconds`, driven by its wheels as hers is but without what
+    /// she adds ([`PlayerCar`]): its front wheel's angle, radians, and how
+    /// fast it turns, degrees a second, both left positive.
     fn bike_turn(
         handling: crate::tuning::Handling,
         kmh: f32,
@@ -17535,6 +17593,8 @@ mod tests {
         bike.tuning.handling = Some(handling);
         assert!(bike.is_bike());
         let id = p.add_vehicle(&bike, Vec3::new(0.0, 0.2, -1500.0), 0.0);
+        p.set_player_aboard(id, true);
+        p.vehicles[id.0].as_mut().unwrap().player_car = None;
         let ride = |p: &mut Physics, steer: f32| {
             p.drive(
                 id,
@@ -17760,15 +17820,19 @@ mod tests {
 
     /// Rides `bike` from a standstill, throttle open, with the steering
     /// `asked` (right positive) for a second from `kmh` on, then let go:
-    /// with a player's character `aboard`, or not, as an AI's. The game
+    /// with a player's character aboard, `steadied` as one is ([`PlayerCar`])
+    /// or not, as in our builds before that. The game
     /// draws `fps` frames a second and reads the stick once in each; what
     /// time they bring is stepped in whole ticks of 1/60 s, as `m2_alpha`'s
     /// main loop does.
-    fn chopper_push(bike: &VehicleSpec, kmh: f32, asked: f32, aboard: bool, fps: f64) -> Push {
+    fn chopper_push(bike: &VehicleSpec, kmh: f32, asked: f32, steadied: bool, fps: f64) -> Push {
         let mut p = Physics::new();
         floor(&mut p, 1, 0.0, 0.0, 0.0, 2000.0);
         let id = p.add_vehicle(bike, Vec3::new(0.0, 0.1, -900.0), 0.0);
-        p.set_player_aboard(id, aboard);
+        p.set_player_aboard(id, true);
+        if !steadied {
+            p.vehicles[id.0].as_mut().unwrap().player_car = None;
+        }
         let (mut lag, mut ticks) = (0.0f64, 0);
         let mut out = Push::default();
         let mut turns = Vec::new();
@@ -19340,9 +19404,228 @@ mod tests {
         );
     }
 
+    /// The test car, a tonne, on the 360's default engine, and its engine's
+    /// torque at a standstill flat out, newton-metres: all of its 500, as
+    /// its wheels, still, give it no drag (0x821A0528).
+    fn engine_car() -> (VehicleSpec, f32) {
+        let spec = VehicleSpec {
+            mass: 1000.0,
+            tuning: crate::VehicleTuning {
+                max_speed: Some(100.0 / 3.6),
+                engine: Some(EngineTuning::DEFAULT),
+                ..Default::default()
+            },
+            ..car()
+        };
+        (spec, EngineTuning::DEFAULT.torque)
+    }
+
+    /// What the engine of `spec`, stood on flat ground, gives its body over
+    /// one step as `controls` ask, with a player's character `aboard` or
+    /// not, `ready` having set it up: the change of its velocity and of its
+    /// spin against the same step without its engine's push.
+    fn engine_push(
+        spec: &VehicleSpec,
+        aboard: bool,
+        controls: VehicleControls,
+        ready: impl Fn(&mut Physics, VehicleId),
+    ) -> (Vec3, Vec3) {
+        let run = |pushed: bool| {
+            let mut p = Physics::new();
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
+            p.step(DT);
+            let id = p.add_vehicle(spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+            p.set_player_aboard(id, aboard);
+            for _ in 0..120 {
+                p.drive(id, VehicleControls::default());
+                p.step(DT);
+            }
+            ready(&mut p, id);
+            p.drive(id, controls);
+            let v = p.vehicles[id.0].as_mut().expect("a vehicle");
+            if !pushed {
+                (v.drive, v.unridden) = (0.0, 0.0);
+            }
+            let chassis = v.controller.chassis;
+            p.step(DT);
+            let b = &p.world.bodies[chassis];
+            (vec3(b.linvel()), vec3(b.angvel()))
+        };
+        let (with, without) = (run(true), run(false));
+        (with.0 - without.0, with.1 - without.1)
+    }
+
+    const FLAT_OUT: VehicleControls = VehicleControls {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+        foot_brake: 0.0,
+        parked: false,
+    };
+
+    // With no player aboard its engine pushes its body 0.025 m/s² a
+    // newton-metre (0x8219C518), whatever it weighs, its gearing and its
+    // wheels' size, and turns it no way; with her aboard its wheels push it
+    // by its gear over their radius as before (0x8219C7A8).
+    #[test]
+    fn a_car_no_player_is_aboard_is_pushed_by_its_engine_not_its_wheels() {
+        let (spec, torque) = engine_car();
+        let mut other = spec.clone();
+        other.mass = 7000.0;
+        other.tuning.engine = Some(EngineTuning {
+            primary: 2.0,
+            radius: 0.6,
+            front_radius: 0.6,
+            ..EngineTuning::DEFAULT
+        });
+        for s in [&spec, &other] {
+            let (push, turn) = engine_push(s, false, FLAT_OUT, |_, _| {});
+            assert!(
+                (push.z / DT - 0.025 * torque).abs() < 0.1,
+                "{} m/s²",
+                push.z / DT
+            );
+            assert!(turn.length() < 1e-3, "{turn}");
+        }
+        let (push, _) = engine_push(&spec, true, FLAT_OUT, |_, _| {});
+        let e = EngineTuning::DEFAULT;
+        let wheels = 2.0 * torque * e.ratio(1) / e.radius / spec.mass;
+        assert!(
+            (push.z / DT / wheels - 1.0).abs() < 0.02,
+            "{} m/s², {wheels} by its wheels",
+            push.z / DT
+        );
+    }
+
+    // Neither its clutch delay nor its handbrake stops that push:
+    // 0x8219C518 reads neither, where her car's wheels get nothing.
+    #[test]
+    fn a_clutch_or_handbrake_stops_a_players_push_only() {
+        let (spec, torque) = engine_car();
+        let clutch = |p: &mut Physics, id: VehicleId| {
+            p.vehicles[id.0].as_mut().expect("a vehicle").gearbox.clutch = 0.4;
+        };
+        let held = VehicleControls {
+            brake: true,
+            ..FLAT_OUT
+        };
+        for aboard in [false, true] {
+            let want = if aboard { 0.0 } else { 0.025 * torque };
+            let (push, _) = engine_push(&spec, aboard, FLAT_OUT, clutch);
+            assert!((push.z / DT - want).abs() < 0.1, "clutch {aboard}: {push}");
+            let (push, _) = engine_push(&spec, aboard, held, |_, _| {});
+            assert!((push.z / DT - want).abs() < 0.1, "held {aboard}: {push}");
+        }
+    }
+
+    // Its brake held at 0.9 or more leaves the push out (0x8219C648); under
+    // it, its engine drags it with the throttle shut.
+    #[test]
+    fn a_brake_held_at_nine_tenths_leaves_out_the_push_with_no_player() {
+        let (spec, _) = engine_car();
+        let rolling = |p: &mut Physics, id: VehicleId| {
+            p.set_vehicle_velocity(id, Vec3::Z * 10.0);
+        };
+        let braked = |brake: f32| {
+            let asked = VehicleControls {
+                throttle: -brake,
+                ..FLAT_OUT
+            };
+            engine_push(&spec, false, asked, rolling).0.z / DT
+        };
+        assert!(braked(0.89) < -0.5, "{}", braked(0.89));
+        assert_eq!(braked(0.9), 0.0);
+        assert_eq!(braked(1.0), 0.0);
+        // Sent beside an open throttle, as road traffic's drivers do.
+        let sent = |foot_brake: f32| {
+            let asked = VehicleControls {
+                foot_brake,
+                brake: true,
+                ..FLAT_OUT
+            };
+            engine_push(&spec, false, asked, |_, _| {}).0.z / DT
+        };
+        assert!(sent(0.89) > 5.0, "{}", sent(0.89));
+        assert_eq!(sent(0.9), 0.0);
+    }
+
+    // With half its wheels on the ground it is pushed, with fewer not
+    // (0x8219C624).
+    #[test]
+    fn a_car_with_under_half_its_wheels_down_has_no_push_with_no_player() {
+        let (spec, torque) = engine_car();
+        let pushed = |down: usize| {
+            let mut p = Physics::new();
+            let tile = CollisionShape::cuboid(Vec3::new(0.3, 0.5, 0.3));
+            for (i, w) in spec.wheels.iter().take(down).enumerate() {
+                let at = Vec3::new(w.centre.x, -0.5, w.centre.z);
+                p.add_static(StaticKey::Cell(i as u32), &tile, at, Quat::IDENTITY);
+            }
+            p.step(DT);
+            let id = p.add_vehicle(&spec, Vec3::new(0.0, 0.05, 0.0), 0.0);
+            p.step(DT);
+            p.drive(id, FLAT_OUT);
+            let v = p.vehicles[id.0].as_ref().expect("a vehicle");
+            let on = v.controller.wheels().iter();
+            let on = on.filter(|w| w.raycast_info().is_in_contact).count();
+            assert_eq!((on, v.controller.wheels().len()), (down, 4));
+            v.unridden
+        };
+        assert!((pushed(2) - 0.025 * torque).abs() < 0.1, "{}", pushed(2));
+        assert_eq!(pushed(1), 0.0);
+        assert_eq!(pushed(0), 0.0);
+    }
+
+    // While another car's strike holds it (the PIT manoeuvre's timer) it has
+    // no push, and has it again once that is out (0x8219C6D4..0x8219C70C).
+    #[test]
+    fn a_struck_car_has_no_push_with_no_player_till_its_timer_is_out() {
+        let (spec, torque) = engine_car();
+        let struck = |left: f32| {
+            engine_push(&spec, false, FLAT_OUT, |p, id| {
+                let pit = &mut p.vehicles[id.0].as_mut().expect("a vehicle").pit;
+                pit.as_mut().expect("a car's").left = left;
+            })
+            .0
+            .z / DT
+        };
+        assert_eq!(struck(0.5), 0.0);
+        assert!((struck(0.5 * DT) - 0.025 * torque).abs() < 0.1);
+    }
+
+    // That push fades over the last tenth of its `MaxSpeed` (0x8219C66C..
+    // 0x8219C6E0) and by how well it stands on a slope (0x8219C6CC).
+    #[test]
+    fn a_push_with_no_player_fades_by_max_speed_and_slope() {
+        let (spec, _) = engine_car();
+        let at = |share: f32| {
+            let v = Vec3::Z * share * 100.0 / 3.6;
+            let push = engine_push(&spec, false, FLAT_OUT, |p, id| {
+                p.set_vehicle_velocity(id, v);
+                // Its engine within its speeds: in fifth.
+                let gears = &mut p.vehicles[id.0].as_mut().expect("a vehicle").gearbox;
+                (gears.gear, gears.clutch) = (5, 1.0);
+            });
+            push.0.z / DT
+        };
+        let (whole, half) = (at(0.9), at(0.95));
+        assert!(whole > 5.0, "{whole}");
+        assert!((half / whole - 0.5).abs() < 0.05, "{half} of {whole}");
+        assert_eq!(at(1.01), 0.0);
+
+        let mut p = Physics::new();
+        let id = p.add_vehicle(&spec, Vec3::ZERO, 0.0);
+        let v = p.vehicles[id.0].as_mut().expect("a vehicle");
+        (v.unridden, v.footing) = (8.0, 0.25);
+        push_unridden(v, &mut p.world.bodies, DT);
+        let speed = vec3(p.world.bodies[v.controller.chassis].linvel());
+        assert!((speed - Vec3::Z * 2.0 * DT).length() < 1e-4, "{speed}");
+    }
+
     // With its template's clutch delay, its gearbox changes up one gear at
     // a time as it speeds up, no sooner than that long after the last
-    // change, its engine driving nothing meanwhile (0x821A0528).
+    // change, its engine driving nothing meanwhile (0x821A0528), with her
+    // aboard (0x8219C518 pushes any other car through the delay).
     #[test]
     fn a_change_of_gear_takes_its_clutch_delay() {
         let engine = crate::tuning::EngineTuning {
@@ -19374,6 +19657,7 @@ mod tests {
         floor(&mut p, 1, 0.0, 0.0, 0.0, 600.0);
         p.step(DT);
         let id = p.add_vehicle(&spec, Vec3::new(0.0, 0.1, -500.0), 0.0);
+        p.set_player_aboard(id, true);
         let mut steps = Vec::new();
         for _ in 0..(12.0 / DT) as usize {
             p.drive(

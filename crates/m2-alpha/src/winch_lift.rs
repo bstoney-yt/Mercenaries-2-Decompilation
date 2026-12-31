@@ -343,6 +343,7 @@ mod tests {
                     throttle: ahead,
                     steer: 0.0,
                     brake: false,
+                    foot_brake: 0.0,
                     parked: false,
                 },
             );
