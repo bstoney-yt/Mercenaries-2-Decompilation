@@ -396,6 +396,9 @@ struct Asleep {
     /// Whom they were made as ([`People::who`]).
     kind: usize,
     soldier: bool,
+    /// Asleep while she passed for one of their faction: they stood down
+    /// for that alone, if their faction fights her once she no longer does.
+    fooled: bool,
     /// Which of their spawner's list they are ([`Who::Kind`]).
     listed: Option<usize>,
     post_at: Option<Vec3>,
@@ -2009,7 +2012,8 @@ pub struct Npc {
     shot_by: Option<u32>,
     /// Who of another army they last heard fire ([`People::heard_shot`]).
     heard: Option<u32>,
-    /// She hurt them: they fight her while her pursuit lasts.
+    /// She hurt them: they fight her while her pursuit lasts, but not while
+    /// she passes for one of theirs ([`People::set_disguise`]).
     pub provoked: bool,
     /// Their attitude to her from an infraction the scripts added
     /// (`Ai.AddInfraction`: their record of her's +0xE4): they fight her
@@ -7774,7 +7778,8 @@ pub struct People {
     /// ([`People::set_disguise`]).
     pub disguised_as: Option<&'static str>,
     /// Factions she provoked (hurt one of theirs): their soldiers fight her
-    /// for this many seconds more ([`PURSUIT_SECONDS`]).
+    /// for this many seconds more ([`PURSUIT_SECONDS`]), but not while she
+    /// passes for one of theirs.
     pub pursuit: HashMap<&'static str, f32>,
     /// What she did to the factions' people since the mission last took
     /// them ([`People::take_infractions`]), for their reporters.
@@ -8698,6 +8703,9 @@ impl People {
         n.soldier = true;
         n.template = Some(template.to_owned());
         n.faction = faction_of(template);
+        if n.faction.is_some_and(|f| self.passes_for(f)) {
+            n.soldier = false;
+        }
         (n.gun, n.launcher) = self.weapons_of(kind, template);
         eprintln!("people: the scripts' {template} ({guid:#x}) comes into play at {at:.1}");
         self.npcs.push(n);
@@ -8718,15 +8726,30 @@ impl People {
         });
     }
 
+    /// Whether faction `f` takes her for one of its own: she is disguised in
+    /// its vehicle. Then none of it fights her, whatever she did to it before.
+    /// On the 360 a mind that perceives a disguised player judges by its
+    /// relation to the player's vehicle (0x822D57A8), read in place of its own
+    /// feeling (0x822CED18), and drops a target that relation does not let it
+    /// attack (0x822E0D68). Its own feeling is kept and counts again after.
+    /// Left out: there one who already had her as a person for a target, with
+    /// her in a zone of his faction, keeps it a while
+    /// (`docs/fidelity/gaps/provoked-faction-and-disguise.md`).
+    fn passes_for(&self, f: &str) -> bool {
+        self.disguised_as == Some(f)
+    }
+
     /// Whether soldiers of faction `f` fight her now: their faction is
     /// hostile to her (the scripts' attitudes; before they say, only the
-    /// Venezuelans), or she provoked them a while ago ([`PURSUIT_SECONDS`]).
+    /// Venezuelans), or she provoked them a while ago ([`PURSUIT_SECONDS`]);
+    /// but not while she passes for one of theirs, provoked or not.
     pub fn fights_for(&self, f: &str) -> bool {
-        // Disguised as one of theirs, she is let be by a hostile faction
-        // too, but not by one she provoked.
-        if self.disguised_as == Some(f) && !self.pursuit.contains_key(f) {
-            return false;
-        }
+        !self.passes_for(f) && self.at_odds(f)
+    }
+
+    /// Whether soldiers of faction `f` fight her when she passes for none of
+    /// them: [`fights_for`](Self::fights_for) but for her disguise.
+    fn at_odds(&self, f: &str) -> bool {
         self.hostile_faction(f) || self.pursuit.contains_key(f)
     }
 
@@ -8777,7 +8800,7 @@ impl People {
     }
 
     /// The faction she passes for in its vehicle ([`crate::disguise`]):
-    /// its soldiers stand down while it holds.
+    /// its soldiers stand down while it holds, those she provoked too.
     pub fn set_disguise(&mut self, faction: Option<&'static str>) {
         if self.disguised_as != faction {
             eprintln!("people: she passes for {faction:?}");
@@ -10262,17 +10285,20 @@ impl People {
 
     /// Faction soldiers fight her or stand down as their faction now
     /// does ([`fights_for`](Self::fights_for)), one she hurt fights on;
-    /// the scripts' targets always fight.
+    /// the scripts' targets always fight. None of a faction she passes for
+    /// does, those included ([`passes_for`](Self::passes_for)); nor do they
+    /// keep her as their target.
     fn refresh_sides(&mut self) {
         let fights: Vec<bool> = self
             .npcs
             .iter()
             .map(|n| match n.faction {
                 Some(f) => {
-                    n.provoked
-                        || n.her_attitude.is_some_and(|a| a.attacks())
-                        || self.fights_for(f)
-                        || n.spawn.is_some_and(|s| self.mission_soldiers.contains(&s))
+                    !self.passes_for(f)
+                        && (n.provoked
+                            || n.her_attitude.is_some_and(|a| a.attacks())
+                            || self.fights_for(f)
+                            || n.spawn.is_some_and(|s| self.mission_soldiers.contains(&s)))
                 }
                 None => n.soldier,
             })
@@ -10281,7 +10307,15 @@ impl People {
             if n.soldier != fights {
                 n.soldier = fights;
                 if !fights {
+                    // Up from his crouch or cover, the fight forgotten.
+                    if n.alert && n.foe_at.is_none() {
+                        n.calm();
+                    }
                     n.alert = false;
+                    // Else he goes on wanting to attack and chase her.
+                    if n.slot.who == Some(HER) {
+                        n.slot.clear();
+                    }
                 }
             }
         }
@@ -10419,7 +10453,9 @@ impl People {
     /// fights her instead (inferred: from the 360 code their goal is only
     /// `exit`, with her percept held, 0x822D8F10; out, they are a hostile
     /// mind like any other; a soldier pulled from the wheel too, though that
-    /// code is only for passengers and gunners). False when their kind isn't in.
+    /// code is only for passengers and gunners). While she passes for that
+    /// faction he only stands there, as its others do, and fights her after
+    /// (inferred). False when their kind isn't in.
     pub(crate) fn put_out(
         &mut self,
         template: &str,
@@ -10445,9 +10481,9 @@ impl People {
         n.voice = self.voice_of(kind, template, &n.outfit);
         n.put_out = true;
         n.template = Some(template.to_owned());
-        if let Some(f) = faction_of(template).filter(|f| self.fights_for(f)) {
+        if let Some(f) = faction_of(template).filter(|f| self.at_odds(f)) {
             n.faction = Some(f);
-            n.soldier = true;
+            n.soldier = !self.passes_for(f);
             n.gun = self.kinds[kind].gun;
         }
         n.panic(from);
@@ -13229,6 +13265,7 @@ impl People {
         let following = &self.following;
         let view = self.view.as_ref();
         let mut walkers_taken = 0;
+        let passes_for = self.disguised_as;
         // Going to sleep: past their wake radius and the margin.
         let asleep = &mut self.asleep;
         let sleeps = |n: &Npc| {
@@ -13292,6 +13329,7 @@ impl People {
                             hp: n.hp,
                             kind: n.kind,
                             soldier: n.soldier,
+                            fooled: n.faction.is_some() && n.faction == passes_for,
                             listed: n.listed_spawn,
                             post_at: n.post_at,
                             subdued: n.down == Some(Down::Subdued),
@@ -13340,9 +13378,13 @@ impl People {
             }
         }
         // One the scripts made a mission's target after they stood (a
-        // guard whose objective comes later) fights from then on.
+        // guard whose objective comes later) fights from then on; one she
+        // passes for, once she no longer does.
         for n in &mut self.npcs {
-            if !n.soldier && n.spawn.is_some_and(|e| self.mission_soldiers.contains(&e)) {
+            if !n.soldier
+                && (n.faction.is_none() || n.faction != passes_for)
+                && n.spawn.is_some_and(|e| self.mission_soldiers.contains(&e))
+            {
                 n.soldier = true;
                 n.held = false;
                 eprintln!(
@@ -13625,6 +13667,16 @@ impl People {
                     .chain(s.list.first().map(|(t, _, _)| t.as_str()))
                     .find_map(faction_of),
             };
+            // None of a faction she passes for fights her; one who went to
+            // sleep while she did, and wakes when she no longer does, fights
+            // as his faction does. Any other sleeper fights if he did as he
+            // went to sleep, or is a mission's target by now; what she did to
+            // him alone is not kept, so the next change of sides goes by who he
+            // is ([`Self::refresh_sides`]).
+            if let Some(f) = npc.faction {
+                npc.soldier = !self.passes_for(f)
+                    && (fights || (slept.is_some_and(|a| a.fooled) && self.fights_for(f)));
+            }
             // A story character the layers place is the scripts': where
             // they are put, they stay.
             npc.held = !fights && listed.is_none() && npc.faction.is_none();
@@ -14891,20 +14943,193 @@ pub(crate) mod tests {
         assert_eq!(people.gunner_aims(), [(0.9, 0.75)]);
     }
 
+    // The 360 has a mind judge a disguised player by the player's vehicle,
+    // not by its own feeling (0x822CED18), and drops the target that forbids
+    // (0x822E0D68): so nobody of that faction fights her, provoked or not.
     #[test]
-    fn her_disguise_stands_down_its_faction_till_she_provokes_them() {
+    fn her_disguise_stands_down_its_faction_provoked_or_not() {
         let mut people = People::default();
         people.set_hostile(["Vza", "Oil"].into_iter().collect());
         assert!(people.fights_for("Oil") && people.fights_for("Vza"));
         // In an OC vehicle she passes for OC: they let her be, the rest not.
         people.set_disguise(Some("Oil"));
         assert!(!people.fights_for("Oil") && people.fights_for("Vza"));
-        // Provoked, they see through it.
         people.pursuit.insert("Oil", 10.0);
-        assert!(people.fights_for("Oil"));
-        people.pursuit.clear();
+        people.pursuit.insert("Vza", 10.0);
+        assert!(!people.fights_for("Oil") && people.fights_for("Vza"));
+        // The disguise gone, they are after her again.
+        people.set_hostile(["Vza"].into_iter().collect());
         people.set_disguise(None);
         assert!(people.fights_for("Oil"));
+    }
+
+    // Each reason a soldier has to fight her gives way to her disguise as
+    // his faction, and counts again after it.
+    #[test]
+    fn soldiers_with_a_grudge_stand_down_while_she_passes_for_theirs() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.set_hostile(HashSet::new());
+        let oc = |entity, x| SpawnPoint {
+            template: Some("OC Soldier".into()),
+            ai: Some(AiProfile::default()),
+            model: Some(0x0d0b),
+            ..spawn(entity, "OC Soldier 0x0011055e", x)
+        };
+        // 5 she hurts, 6 has a low attitude to her, 7 is the scripts'
+        // target, 8 saw nothing; 9 is a target too, and comes later.
+        let mut spawns = vec![oc(5, 10.0), oc(6, 12.0), oc(7, 14.0), oc(8, 16.0)];
+        let tick = |people: &mut People, physics: &mut Physics, spawns: &[SpawnPoint]| {
+            people.update(physics, spawns, Vec3::ZERO, None, 1.0 / 60.0);
+        };
+        people.mission_soldiers.extend([7, 9]);
+        tick(&mut people, &mut physics, &spawns);
+        people.add_kind(kind("OC Soldier", true));
+        tick(&mut people, &mut physics, &spawns);
+        let fights = |p: &People| -> Vec<(u32, bool)> {
+            let mut all: Vec<_> = (p.npcs.iter())
+                .filter_map(|n| Some((n.spawn?, n.soldier)))
+                .collect();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!(
+            fights(&people),
+            [(5, false), (6, false), (7, true), (8, false)]
+        );
+        for n in &mut people.npcs {
+            match n.spawn {
+                Some(5) => _ = n.hurt(1.0, Vec3::ZERO),
+                Some(6) => n.her_attitude = Some(m2_engine::ai_target::Attitude(-100.0)),
+                _ => {}
+            }
+        }
+        tick(&mut people, &mut physics, &spawns);
+        assert!(fights(&people).iter().all(|f| f.1));
+        for n in &mut people.npcs {
+            n.alert = true;
+            n.rig.crouched = true;
+            n.slot.offer(HER, 1.0);
+            assert_eq!(n.slot.who, Some(HER));
+        }
+        people.set_disguise(Some("Oil"));
+        // At once, and up from their crouch, with her no target to chase.
+        assert!(
+            (people.npcs.iter())
+                .all(|n| !n.soldier && !n.alert && !n.rig.crouched && n.slot.who.is_none())
+        );
+        // And they stay so, the target who comes in now with them.
+        spawns.push(oc(9, 18.0));
+        for _ in 0..3 {
+            tick(&mut people, &mut physics, &spawns);
+            assert_eq!(fights(&people), [5, 6, 7, 8, 9].map(|e| (e, false)));
+        }
+        // So one the scripts bring in themselves.
+        assert!(people.bring_scripted(10, "OC Soldier", Some(0x0d0b), Vec3::X * 20.0));
+        assert!(!people.npcs.last().unwrap().soldier);
+        people.mission_soldiers.insert(10);
+        people.set_disguise(None);
+        assert_eq!(fights(&people), [5, 6, 7, 8, 9, 10].map(|e| (e, true)));
+    }
+
+    // Asleep while she passed for his faction, awake after: he fights as
+    // his faction does, not as he stood when he went to sleep.
+    #[test]
+    fn one_who_slept_through_her_disguise_wakes_a_foe() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.set_hostile(["Oil"].into_iter().collect());
+        let spawns = [SpawnPoint {
+            template: Some("OC Soldier".into()),
+            ai: Some(AiProfile::default()),
+            model: Some(0x0d0b),
+            ..spawn(5, "OC Soldier 0x0011055e", 10.0)
+        }];
+        let mut at = |people: &mut People, x: f32| {
+            people.update(&mut physics, &spawns, Vec3::X * x, None, 1.0 / 60.0);
+        };
+        at(&mut people, 0.0);
+        people.add_kind(kind("OC Soldier", true));
+        at(&mut people, 0.0);
+        assert!(people.npcs[0].soldier);
+        people.set_disguise(Some("Oil"));
+        at(&mut people, 5000.0);
+        assert!(people.npcs.is_empty() && people.asleep.contains_key(&5));
+        // Awake while she still passes for theirs: he lets her be.
+        at(&mut people, 0.0);
+        assert!(!people.npcs[0].soldier);
+        at(&mut people, 5000.0);
+        people.set_disguise(None);
+        at(&mut people, 0.0);
+        assert!(people.npcs[0].soldier);
+    }
+
+    // Put out of his seat while she passes for his faction, at odds with her
+    // by the scripts or for what she did: he lets her be, and fights her once
+    // the disguise is gone. One of a faction at peace with her never does.
+    #[test]
+    fn one_put_out_during_her_disguise_fights_her_after_it() {
+        for (hostile, provoked) in [(false, true), (true, false), (false, false)] {
+            let mut people = People::default();
+            people.add_kind(kind("VZ Heavy", true));
+            people.set_hostile(hostile.then_some("Vza").into_iter().collect());
+            if provoked {
+                people.pursuit.insert("Vza", 10.0);
+            }
+            people.set_disguise(Some("Vza"));
+            assert!(people.put_out("VZ Heavy", Some(1), None, Vec3::X * 5.0, Vec3::ZERO));
+            assert!(!people.npcs[0].soldier);
+            people.pursue(1.0 / 60.0);
+            assert!(!people.npcs[0].soldier);
+            people.set_disguise(None);
+            assert_eq!(people.npcs[0].soldier, hostile || provoked);
+        }
+    }
+
+    // Asleep with no disguise about, he wakes fighting only if he did before or
+    // is a mission's target by now, whatever his faction makes of her by then.
+    // The next change of sides goes by who he is: a grudge of his own is gone.
+    #[test]
+    fn one_who_slept_with_no_disguise_wakes_as_he_was() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.set_hostile(HashSet::new());
+        let spawns = [SpawnPoint {
+            template: Some("OC Soldier".into()),
+            ai: Some(AiProfile::default()),
+            model: Some(0x0d0b),
+            ..spawn(5, "OC Soldier 0x0011055e", 10.0)
+        }];
+        let mut at = |people: &mut People, x: f32| {
+            people.update(&mut physics, &spawns, Vec3::X * x, None, 1.0 / 60.0);
+        };
+        at(&mut people, 0.0);
+        people.add_kind(kind("OC Soldier", true));
+        at(&mut people, 0.0);
+        assert!(!people.npcs[0].soldier);
+        at(&mut people, 5000.0);
+        people.set_hostile(["Oil"].into_iter().collect());
+        at(&mut people, 0.0);
+        assert!(!people.npcs[0].soldier);
+        people.set_hostile(["Oil", "Vza"].into_iter().collect());
+        assert!(people.npcs[0].soldier);
+        people.set_hostile(HashSet::new());
+        assert!(!people.npcs[0].soldier);
+        // One who has it in for her alone: awake he fights on, till then.
+        let grudge = m2_engine::ai_target::Attitude(-100.0);
+        people.npcs[0].her_attitude = Some(grudge);
+        people.refresh_sides();
+        assert!(people.npcs[0].soldier);
+        at(&mut people, 5000.0);
+        at(&mut people, 0.0);
+        assert!(people.npcs[0].soldier && people.npcs[0].her_attitude.is_none());
+        people.set_hostile(["Vza"].into_iter().collect());
+        assert!(!people.npcs[0].soldier);
+        // A mission's target by the time he wakes: he fights.
+        at(&mut people, 5000.0);
+        people.mission_soldiers.insert(5);
+        at(&mut people, 0.0);
+        assert!(people.npcs[0].soldier);
     }
 
     // `Ai.AddInfraction(her, faction, amount)` (0x822F6FB8): only those of

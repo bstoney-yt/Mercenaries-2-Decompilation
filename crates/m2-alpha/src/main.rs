@@ -549,6 +549,9 @@ struct Options {
     /// `--disguise-check`: her vehicle disguise and a run-over
     /// ([`disguise_check`]).
     disguise_check: bool,
+    /// `--provoked-disguise-check`: soldiers she provoked, and her disguise
+    /// as their faction ([`provoked_disguise_check`]).
+    provoked_disguise_check: bool,
     /// With `--screenshot` on foot: hits she takes just before the
     /// picture, from these directions (degrees clockwise from where the
     /// camera looks), to see the HUD's hit arcs.
@@ -1736,6 +1739,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--stagger-check" => o.stagger_check = true,
             "--stumble-check" => o.stumble_check = true,
             "--disguise-check" => o.disguise_check = true,
+            "--provoked-disguise-check" => o.provoked_disguise_check = true,
             "--look-pickup" => {
                 o.look_pickup = Some(value()?.parse().context("--look-pickup expects metres")?)
             }
@@ -4723,6 +4727,8 @@ fn screenshot_scene(
             }
             Ok(())
         })?;
+    } else if options.provoked_disguise_check {
+        provoked_disguise_check();
     } else if options.disguise_check {
         disguise_check();
     } else if options.pda_pause_check && game.on_foot && game.scene.player.is_some() {
@@ -10333,6 +10339,58 @@ fn disguise_check() -> bool {
         );
     }
     eprintln!("disguise-check: {}", if all { "PASS" } else { "FAIL" });
+    all
+}
+
+/// `--provoked-disguise-check`: whether soldiers she provoked let her be
+/// while she is disguised as their faction, on the game's own people code,
+/// offscreen. A VZ soldier she hurt and one who saw nothing of it fight
+/// her; disguised as VZ, neither does (the 360 judges a disguised player
+/// by her vehicle's faction in place of a mind's own feeling, 0x822CED18);
+/// the disguise gone, both do again. Prints a line each and PASS or FAIL.
+fn provoked_disguise_check() -> bool {
+    use crate::npc::{Brain, Npc, People};
+    use m2_math::glam::Vec3;
+    let mut people = People::default();
+    for k in 0..2u32 {
+        let mut n = Npc::new(
+            0,
+            &crate::npc::empty_rig(),
+            Vec3::X * 5.0 * k as f32,
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(9 + k),
+        );
+        n.landed = true;
+        n.soldier = false;
+        n.faction = Some("Vza");
+        people.npcs.push(n);
+    }
+    // VZ at peace with her: only the provocation turns them on her.
+    people.set_hostile(Default::default());
+    people.npcs[0].hurt(1.0, Vec3::ZERO);
+    let mut all = true;
+    for (what, disguise, want) in [
+        ("one hurt, no disguise", None, true),
+        ("then disguised as VZ", Some("Vza"), false),
+        ("then the disguise gone", None, true),
+    ] {
+        people.set_disguise(disguise);
+        people.pursue(1.0 / 60.0);
+        let fight = [people.npcs[0].soldier, people.npcs[1].soldier];
+        let ok = fight == [want; 2];
+        all &= ok;
+        eprintln!(
+            "provoked-disguise-check: {what}: the one she hurt {}, the other {}: {}",
+            if fight[0] { "fights" } else { "lets her be" },
+            if fight[1] { "fights" } else { "lets her be" },
+            if ok { "PASS" } else { "FAIL" }
+        );
+    }
+    eprintln!(
+        "provoked-disguise-check: {}",
+        if all { "PASS" } else { "FAIL" }
+    );
     all
 }
 
@@ -22483,6 +22541,12 @@ mod disguise_check_tests {
     #[test]
     fn the_disguise_check_passes() {
         assert!(super::disguise_check());
+    }
+
+    /// The `--provoked-disguise-check` cases pass on the game's own code.
+    #[test]
+    fn the_provoked_disguise_check_passes() {
+        assert!(super::provoked_disguise_check());
     }
 }
 
