@@ -6781,7 +6781,7 @@ pub(crate) mod tests {
     }
 
     /// A rig of `clips` clips, each of 100 frames of one node.
-    fn rig_of(clips: u32) -> Rig {
+    pub(crate) fn rig_of(clips: u32) -> Rig {
         use m2_assets::animation::{Clip, Transform};
         let mut rig = crate::npc::tests::rig();
         let skeleton = Skeleton {
