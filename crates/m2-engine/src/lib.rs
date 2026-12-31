@@ -81,6 +81,7 @@ pub mod hibernation;
 pub mod hijack;
 pub mod human_state;
 pub mod infractions;
+pub mod initial_velocity;
 pub mod ladder;
 pub mod lights;
 pub mod lip_sync;
