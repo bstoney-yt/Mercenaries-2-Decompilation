@@ -3510,6 +3510,7 @@ impl Scene {
         self.people.mixer_profiles = world.index.template_db.mixer_profiles.clone();
         self.people.voices = world.index.template_db.voices.clone();
         self.people.carried = npc::carried(&world.index.template_db);
+        self.arsenal.magazines = world.index.template_db.magazines.clone();
         self.world = Some(world);
 
         // The hero, to walk the island as.
@@ -3552,6 +3553,8 @@ impl Scene {
                 let arms = &w.index.template_db.arms;
                 let mut m = arms.hand_models();
                 m.extend(arms.mounted_models());
+                // And the magazines she takes in her left hand.
+                m.extend(w.index.template_db.magazines.values());
                 // And every weapon a person is handed: no other is drawn
                 // for one whose model is missing.
                 m.extend(self.people.carried.values().flat_map(|c| {
@@ -5365,8 +5368,14 @@ impl Scene {
                     rig.two_handed && !fight.designator,
                 )
             {
-                // The RPG's rocket shows only while one is loaded.
-                let loaded = fight.weapon != Weapon::Rpg || fight.launcher.clip > 0;
+                // The RPG's rocket shows only while one is loaded, a gun's
+                // magazine only while it is in ([`crate::magazine`]).
+                let gun = match fight.weapon {
+                    Weapon::Rifle => &fight.rifle,
+                    _ => &fight.launcher,
+                };
+                let loaded = (fight.weapon != Weapon::Rpg || fight.launcher.clip > 0)
+                    && (fight.designator || !fight.magazines.is_out(gun.template));
                 w.draw(queue, at, loaded);
             }
             if !player.down
@@ -5386,6 +5395,14 @@ impl Scene {
                 if let Some(w) = model {
                     w.model.draw(queue, body * *at);
                 }
+            }
+            // A reload's new magazine is in her left hand.
+            if !player.down
+                && let Some(w) = (fight.magazines.in_hand()).and_then(|m| self.arsenal.of_model(m))
+                && let Some(node) = crate::combat::left_attach(&rig.skeleton)
+                && let Some(at) = nodes.get(node)
+            {
+                w.model.draw(queue, body * *at);
             }
             // Setting the C4 off, the detonator is in her left hand
             // ([`crate::combat::Combat::detonator_model`]).
@@ -5418,7 +5435,12 @@ impl Scene {
                 if let Some(w) = model
                     && let Some(at) = self.arsenal.on_back(w, body, &nodes, slot)
                 {
-                    let loaded = slung != Some(Weapon::Rpg) || fight.launcher.clip > 0;
+                    let gun = match slung {
+                        Some(Weapon::Rifle) => &fight.rifle,
+                        _ => &fight.launcher,
+                    };
+                    let loaded = (slung != Some(Weapon::Rpg) || fight.launcher.clip > 0)
+                        && !fight.magazines.is_out(gun.template);
                     w.draw(queue, at, loaded);
                 }
             }
@@ -5508,6 +5530,16 @@ impl Scene {
                 .draw_posed_as(backend, queue, r.frame, &nodes, &skin, outfit)?;
         }
         queue.moved(true);
+        // The magazines thrown out of her guns, each a part of its gun's
+        // model ([`crate::magazine`]).
+        for f in fight.magazines.falling() {
+            if let Some(w) = self.arsenal.of_model(f.gun)
+                && let Some(states) = &w.model.part_states
+                && let Some(rest) = m2_engine::magazine::all_but_the_thrown(&states.0, &states.1)
+            {
+                w.model.draw_hiding(queue, f.at, &rest);
+            }
+        }
         for (what, at, velocity) in fight.projectiles() {
             let model = self.arsenal.flying(what);
             if let combat::Flying::Shot(m) = what {
@@ -6079,6 +6111,131 @@ pub(crate) mod tests {
         assert!(drawn(&mut scene) > 0, "its weapon on its mount");
         scene.arsenal.by_model.clear();
         assert_eq!(drawn(&mut scene), 0, "that was the weapon's model");
+    }
+
+    /// While she reloads, her gun is drawn without its loaded magazine (and
+    /// still without what its model hides whole), the new one at her left
+    /// hand's attach point, and of the gun's model the part that falls
+    /// where that has fallen to.
+    #[test]
+    fn a_reloads_magazine_is_drawn_out_of_the_gun_in_her_hand_and_falling() {
+        use m2_assets::model::{PartMachine, PartStates, StateActs};
+        use m2_engine::anim::Local;
+        use m2_math::glam::{Mat4, Quat, Vec3};
+        use m2_render::{DrawQueue, RenderBackend};
+        const GUN: u32 = 0x8000_0021;
+        let (gun_model, magazine_model) = (0xbb21, 0xbb22);
+        let mut backend = m2_render::RecordingBackend::new();
+        let mut scene = super::Scene::new(&mut backend).unwrap();
+        // A model of `n` pieces, piece `i` at node `i`.
+        let mut model = |n: usize, hash: u32, hidden: Vec<bool>, states| {
+            let mut cpu = m2_engine::osprey::model();
+            cpu.pieces.truncate(n);
+            assert_eq!(cpu.pieces.len(), n);
+            for (i, p) in cpu.pieces.iter_mut().enumerate() {
+                (p.node, p.at, p.local) = (None, i as u16, Mat4::IDENTITY);
+                p.ranges.truncate(1);
+            }
+            (cpu.hash, cpu.hidden) = (hash, [hidden, Vec::new()]);
+            cpu.part_states = states;
+            let mut materials = m2_engine::MaterialCache::new();
+            m2_engine::GpuModel::upload(&mut backend, &mut materials, &cpu).unwrap()
+        };
+        // The gun's nodes: itself, the loaded magazine, the one that falls
+        // and one more its whole model hides.
+        let (eject, thrown) = (10, 11);
+        let hash = m2_assets::name_hash;
+        let debris = hash(m2_engine::magazine::DEBRIS);
+        let states = PartStates {
+            machines: vec![PartMachine {
+                node: Some(1),
+                states: vec![(1, vec![]), (eject, vec![]), (thrown, vec![(2, true)])],
+                acts: vec![
+                    StateActs {
+                        on: vec![(hash("WeaponEjectMag"), eject)],
+                        ..StateActs::default()
+                    },
+                    StateActs {
+                        creates: vec![(thrown, 1, debris, None)],
+                        ..StateActs::default()
+                    },
+                    StateActs::default(),
+                ],
+                ..PartMachine::default()
+            }],
+            ..PartStates::default()
+        };
+        let states = Some(std::sync::Arc::new((states, vec![1, 2, 3, 4])));
+        let gun = model(4, gun_model, vec![false, false, true, true], states);
+        let magazine = model(1, magazine_model, Vec::new(), None);
+        let none = (Vec3::ZERO, None);
+        scene.arsenal.add_model(gun_model, gun, none, None);
+        scene
+            .arsenal
+            .add_model(magazine_model, magazine, none, None);
+        let round = vec![false, true, true, false];
+        scene.arsenal.set_round(None, Some(gun_model), round);
+        scene.arsenal.hand = Some(0);
+        // Her two hands, half a metre apart.
+        let node = |x: f32| Local {
+            translation: Vec3::new(x, 1.0, 0.0),
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        };
+        let left_attach = 0xfa76_1573;
+        let mut rig = crate::npc::tests::rig();
+        rig.skeleton = std::sync::Arc::new(m2_engine::Skeleton {
+            name_hashes: vec![1, left_attach],
+            parents: vec![None, None],
+            rest: vec![node(-0.25), node(0.25)],
+            inverse_bind: vec![Mat4::IDENTITY; 2],
+        });
+        let nodes = rig.posed().0;
+        let body = Some((crate::npc::tests::empty_model(), rig));
+        let mut player = crate::player::Player::new(0.0, 0.0, 0.0, body);
+        player.landed = true;
+        let place = player.model_matrix();
+        scene.player = Some(player);
+        let fell = Mat4::from_translation(Vec3::new(1.0, 0.5, 0.0));
+        let mut fight = crate::combat::Combat::default();
+        fight.rifle.template = Some(GUN);
+        fight.rifle.model_hash = Some(gun_model);
+        let view = m2_render::View {
+            view: Mat4::look_at_rh(Vec3::new(0.0, 1.0, 10.0), Vec3::Y, Vec3::Y),
+            projection: Mat4::perspective_rh(1.0, 1.0, 0.1, 1000.0),
+            near: 0.1,
+            far: 1000.0,
+            ..m2_render::View::default()
+        };
+        // Draws (in her right hand, in her left, where it fell).
+        let mut drawn = |fight: &crate::combat::Combat| {
+            let mut queue = DrawQueue::new();
+            backend.take_commands();
+            backend.begin_frame(&view).unwrap();
+            scene.draw(&mut backend, &mut queue, &view, fight).unwrap();
+            queue.flush(&view, &mut backend).unwrap();
+            backend.end_frame().unwrap();
+            [place * nodes[0], place * nodes[1], fell].map(|want| {
+                let there = |d: &&m2_render::DrawCall| d.world.abs_diff_eq(want, 1e-4);
+                backend.draws().filter(there).count()
+            })
+        };
+        assert_eq!(drawn(&fight), [2, 0, 0], "the gun and its magazine");
+        let held = crate::magazine::Gun {
+            template: GUN,
+            magazine: magazine_model,
+            full: false,
+        };
+        let events = ["weaponejectmag", "weaponcreatemag"].map(str::to_owned);
+        fight.magazines.step(0.0, Some(held), true, &events, || {
+            Some(crate::magazine::Falling::new(gun_model, fell, Vec3::ZERO))
+        });
+        assert_eq!(drawn(&fight), [1, 1, 1], "out, in her hand and falling");
+        let events = ["weapondestroymag", "weaponshowmag"].map(str::to_owned);
+        fight
+            .magazines
+            .step(0.0, Some(held), true, &events, || None);
+        assert_eq!(drawn(&fight), [2, 0, 1], "the new one in the gun");
     }
 
     /// A vehicle of `Distance` 250 (wakes within 300 m) and default
