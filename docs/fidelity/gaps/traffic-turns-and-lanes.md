@@ -6,8 +6,9 @@ Refs #1755 and #1741. Follows
 are those of [README.md](../README.md). "Read" means read in the 360 program
 on 2026-12-27 and 28 for this step.
 
-Class: Functional bug. Priority: P1. **Not measured in the game yet**, so this
-does not claim the jam is cleared.
+Class: Functional bug. Priority: P1. **The jam is not cleared**: measured in the
+game since, provisionally, cars still stood 65 to 68 % of the time against the
+original's 32 % ([the reports](traffic-along-the-road.md#what-was-measured-before-it)).
 
 ## What was measured in the game
 
