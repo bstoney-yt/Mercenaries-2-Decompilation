@@ -330,6 +330,9 @@ pub struct Seat {
     pub toss_speed: f32,
     /// `MinDitchSpeed`, m/s.
     pub min_ditch_speed: f32,
+    /// `SeatDieAction`: what becomes of a rider killed in it
+    /// ([`DieAction`]).
+    pub die_action: DieAction,
     pub rows: Vec<EntranceToSeatRow>,
     /// Its template's `SeatToSeat` rows' `SeatLinkName`s: the seats its
     /// rider may move over to, in order.
@@ -345,6 +348,56 @@ pub struct Seat {
     /// Its turret camera, when the vehicle template has a `CameraTurret`
     /// record whose `SeatName` names it ([`SeatCamera`]).
     pub camera: Option<SeatCamera>,
+}
+
+/// What becomes of a rider killed in a seat: its `SeatParameters`
+/// `SeatDieAction` (an enum field, read by 0x823F1988).
+///
+/// From the 360 code: the death handler (0x82289F40) hands one who dies in
+/// the `InVehicle` stance to 0x82287EC0, which goes by this field. From
+/// the 360's data: 0 on 378 of its seat templates (the drivers' and
+/// passengers' of the VZ jeeps, the `M151`s, among them), 1 on 9 (their
+/// gunners' among them), 2 on 6 (the emplaced guns'). The names here but
+/// the first, the schema's default, are ours.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DieAction {
+    /// 0, or no record: the seat's `InVehicle` `Die` plays, then they
+    /// are taken out of the seat and of the world (0x822A5820).
+    #[default]
+    AnimThenDisappear,
+    /// 1: the seat's `InVehicle` `DieAnimatedRagdoll` plays, then they
+    /// leave the seat where they are, limp.
+    AnimThenRagdoll,
+    /// 2: out of the seat where they sit at once, to die as on foot
+    /// (0x82287F98).
+    OutAtOnce,
+    /// Above 2: 0x82287EC0 does nothing.
+    Nothing,
+}
+
+impl DieAction {
+    pub fn from_word(word: u32) -> Self {
+        match word {
+            0 => Self::AnimThenDisappear,
+            1 => Self::AnimThenRagdoll,
+            2 => Self::OutAtOnce,
+            _ => Self::Nothing,
+        }
+    }
+
+    /// The `InVehicle` action their death plays in the seat.
+    pub fn plays(self) -> Option<&'static str> {
+        match self {
+            Self::AnimThenDisappear => Some("Die"),
+            Self::AnimThenRagdoll => Some("DieAnimatedRagdoll"),
+            Self::OutAtOnce | Self::Nothing => None,
+        }
+    }
+
+    /// Whether their body is left in the world afterwards.
+    pub fn leaves_body(self) -> bool {
+        matches!(self, Self::AnimThenRagdoll | Self::OutAtOnce)
+    }
 }
 
 /// A seat's `CameraTurret` record: the camera its rider looks through
@@ -1091,6 +1144,10 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
                     }),
                     toss_speed: float("TossSpeedChange", -1.0),
                     min_ditch_speed: float("MinDitchSpeed", DEFAULT_DITCH_SPEED),
+                    die_action: DieAction::from_word(
+                        p.and_then(|p| seat_params.word(p, h("SeatDieAction")))
+                            .unwrap_or(0),
+                    ),
                     rows: rows_of(&to_seat, template),
                     links: seat_to_seat
                         .of_template(template)
@@ -1783,6 +1840,7 @@ mod tests {
             player_use: true,
             toss_speed: -1.0,
             min_ditch_speed: DEFAULT_DITCH_SPEED,
+            die_action: Default::default(),
             rows: rows
                 .iter()
                 .map(|&(e, can_enter, can_exit)| EntranceToSeatRow {
@@ -1854,6 +1912,8 @@ mod tests {
         entrance_links: Vec<(u32, Vec<u32>)>,
         /// `bIsDriverSeat`, `bCanPlayerUse`.
         seats: Vec<(u32, Vec<u32>)>,
+        /// Their `SeatDieAction`s, where not 0.
+        die: HashMap<u32, u32>,
         /// `UseDistance` (a float's bits), `bHijackOnly`.
         entrances: Vec<(u32, Vec<u32>)>,
         /// `EntranceLinkName`, `CanEnter`, `CanExit`.
@@ -1878,6 +1938,7 @@ mod tests {
                     (PILLION_SEAT, vec![0, 1]),
                     (BARRED_SEAT, vec![0, 0]),
                 ],
+                die: HashMap::new(),
                 entrances: vec![(SIDE, vec![near, 0]), (HIJACK_SIDE, vec![near, 1])],
                 rows: vec![
                     (RIDER_SEAT, vec![h("entrance_driver"), 1, 1]),
@@ -1892,6 +1953,12 @@ mod tests {
             let mut data: [Vec<u8>; 6] = Default::default();
             let [a, b, c, d, e, f] = &mut data;
             let link = [LINK, h("Name"), h("Hardpoint")];
+            let die = |t: u32| self.die.get(&t).copied().unwrap_or(0);
+            let seats: Vec<_> = self
+                .seats
+                .iter()
+                .map(|(t, w)| (*t, [&w[..], &[die(*t)]].concat()))
+                .collect();
             read(&Layer {
                 header: [0, 0],
                 enums: &[],
@@ -1900,8 +1967,8 @@ mod tests {
                     component("EntranceLink", &link, &self.entrance_links, b),
                     component(
                         "SeatParameters",
-                        &[h("bIsDriverSeat"), h("bCanPlayerUse")],
-                        &self.seats,
+                        &[h("bIsDriverSeat"), h("bCanPlayerUse"), h("SeatDieAction")],
+                        &seats,
                         c,
                     ),
                     component(
@@ -1949,6 +2016,30 @@ mod tests {
                     )
             })
         })
+    }
+
+    // `SeatDieAction` (0x82287EC0): 0 or none, the clip and gone; 1, the
+    // clip and a limp body; 2, a limp body at once; more, nothing.
+    #[test]
+    fn a_seat_says_what_becomes_of_its_dead_rider() {
+        let mut b = Bike::new();
+        b.die.insert(PILLION_SEAT, 1);
+        let v = b.read();
+        assert_eq!(v.seats[0].die_action, DieAction::AnimThenDisappear);
+        assert_eq!(v.seats[1].die_action, DieAction::AnimThenRagdoll);
+        let all: Vec<_> = (0..4)
+            .map(DieAction::from_word)
+            .map(|a| (a.plays(), a.leaves_body()))
+            .collect();
+        assert_eq!(
+            all,
+            [
+                (Some("Die"), false),
+                (Some("DieAnimatedRagdoll"), true),
+                (None, true),
+                (None, false)
+            ]
+        );
     }
 
     /// The play log's name for the Chopper's right side (2026-12-26).

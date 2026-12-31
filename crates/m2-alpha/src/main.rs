@@ -86,6 +86,7 @@ mod drown_check;
 mod entrance_marker;
 mod errlog;
 mod fanfare_check;
+mod fence_sight_check;
 mod flicker;
 mod flights;
 mod flow;
@@ -173,6 +174,7 @@ mod spray_check;
 mod stack;
 mod startup;
 mod strikes;
+mod stumble_check;
 mod subtitles;
 mod support;
 mod support_press;
@@ -187,6 +189,7 @@ mod unload;
 mod vehicle_lines;
 mod vehicle_round_check;
 mod walk_check;
+mod walk_over_check;
 mod warmup;
 mod winch_check;
 mod winch_lift;
@@ -513,6 +516,9 @@ struct Options {
     /// on foot at set speeds, against the 360's proxy contact damage
     /// ([`runover_check`]).
     runover_check: bool,
+    /// `--slow-push-check`: (turns on --drive) her vehicle driven slowly
+    /// into someone standing ([`slow_push_check`]).
+    slow_push_check: bool,
     /// `--ditch-check`: (turns on --drive) out of her car at 18 m/s and
     /// what she plays on foot after ([`ditch_check`]).
     ditch_check: bool,
@@ -521,6 +527,9 @@ struct Options {
     autoplay_check: Option<String>,
     /// `--stagger-check`: her stagger's exemptions ([`stagger_check`]).
     stagger_check: bool,
+    /// `--stumble-check`: what her body plays while a blast moves her
+    /// ([`stumble_check`]).
+    stumble_check: bool,
     /// `--disguise-check`: her vehicle disguise and a run-over
     /// ([`disguise_check`]).
     disguise_check: bool,
@@ -833,6 +842,9 @@ struct Options {
     /// `--cargo-check`: Xenia's El Grande drive with its crates aboard
     /// ([`cargo_check`]): each crate's shift, phase by phase.
     cargo_check: bool,
+    /// `--fence-sight-check`: people see through a chain-link fence
+    /// ([`fence_sight_check`]).
+    fence_sight_check: bool,
     /// `--raised-vehicle-check`: AllCon003's tank authored over the ground
     /// comes into play ([`raised_vehicle_check`]).
     raised_vehicle_check: bool,
@@ -866,6 +878,8 @@ struct Options {
     /// then a helicopter set down on the sea, each held past its
     /// `Buoyancy` delay; PASS when each sinks and she is put out.
     sink_check: bool,
+    /// `--walk-over-check`: pickups walked over ([`walk_over_check`]).
+    walk_over_check: bool,
     /// `--roof-check`: a car is laid on its roof near her and left
     /// ([`roof_check`]).
     roof_check: bool,
@@ -1403,6 +1417,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.cargo_check = true;
                 o.mission = true;
             }
+            "--fence-sight-check" => {
+                o.fence_sight_check = true;
+                o.mission = true;
+            }
             "--raised-vehicle-check" => {
                 o.raised_vehicle_check = true;
                 o.mission = true;
@@ -1440,6 +1458,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--sink-check" => {
                 o.sink_check = true;
+                o.drive = true;
+            }
+            "--walk-over-check" => {
+                o.walk_over_check = true;
                 o.drive = true;
             }
             "--roof-check" => {
@@ -1682,7 +1704,12 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.runover_check = true;
                 o.drive = true;
             }
+            "--slow-push-check" => {
+                o.slow_push_check = true;
+                o.drive = true;
+            }
             "--stagger-check" => o.stagger_check = true,
+            "--stumble-check" => o.stumble_check = true,
             "--disguise-check" => o.disguise_check = true,
             "--look-pickup" => {
                 o.look_pickup = Some(value()?.parse().context("--look-pickup expects metres")?)
@@ -4582,6 +4609,16 @@ fn screenshot_scene(
         )?;
     } else if options.stagger_check && game.on_foot && game.scene.player.is_some() {
         stagger_check(&mut game);
+    } else if options.stumble_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        stumble_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
     } else if options.jump_check && game.on_foot && game.scene.player.is_some() {
         let mut i = 0u32;
         jump_check::run(&mut game, tick, |game, intent| {
@@ -7018,6 +7055,7 @@ fn mission_for_screenshot(
     let mut props_ready = 0.0;
     let mut cargo_wait =
         (options.cargo_check || options.cargo_settle_check).then(CargoWait::default);
+    let mut fence_sight = (options.fence_sight_check).then(fence_sight_check::Check::default);
     let mut raised = (options.raised_vehicle_check).then(raised_vehicle_check::Check::default);
     let mut parked_sleep = options.parked_car_sleeps_check.then(ParkedSleep::default);
     let mut shop_check = options.shop_check.clone().map(shopcheck::ShopCheck::new);
@@ -7827,6 +7865,12 @@ fn mission_for_screenshot(
             } else {
                 cargo_check(game, tick);
             }
+            break;
+        }
+        // With --fence-sight-check, she is put by the oil base's fence.
+        if let Some(c) = &mut fence_sight
+            && c.tick(game, tick)
+        {
             break;
         }
         // With --raised-vehicle-check, she is put by the contract's tank.
@@ -10644,6 +10688,10 @@ fn drive_for_screenshot(
         sink_check(game, tick, options.sink_jennifer);
         return Ok(());
     }
+    if options.walk_over_check {
+        walk_over_check::run(game, tick);
+        return Ok(());
+    }
     if options.roof_check {
         roof_check(game, tick);
         return Ok(());
@@ -10709,6 +10757,10 @@ fn drive_for_screenshot(
     }
     if options.runover_check {
         let ok = runover_check(game, tick);
+        errlog::exit(if ok { 0 } else { 1 });
+    }
+    if options.slow_push_check {
+        let ok = slow_push_check(game, tick);
         errlog::exit(if ok { 0 } else { 1 });
     }
     if let Some(scene) = options.autoplay_check.as_deref() {
@@ -19218,6 +19270,45 @@ mod tests {
 
     use super::*;
 
+    /// `--slow-push-check` in a world made by hand: it passes with the
+    /// vehicle pushing the soldier on, and fails when a wall holds the
+    /// vehicle just short of him, or him under the vehicle.
+    #[test]
+    fn the_slow_push_check_wants_him_moved() {
+        use m2_math::glam::{Quat, Vec3};
+        // Nose at 3 m, him 3 m on from it: a wall half a metre short of his
+        // middle holds a nose, not him.
+        for (walled, passes) in [(true, false), (false, true)] {
+            let mut index = m2_engine::WorldIndex::default();
+            index.template_db.names.insert(1, "VZ Soldier".to_owned());
+            let mut world = m2_engine::World::by_hand(index).unwrap();
+            world.physics = npc::tests::ground();
+            if walled {
+                let shape = m2_engine::CollisionShape::cuboid(Vec3::new(6.0, 1.0, 0.04));
+                let key = m2_engine::StaticKey::Cell(2);
+                let at = Vec3::new(0.0, 1.0, 5.54);
+                world.physics.add_static(key, &shape, at, Quat::IDENTITY);
+            }
+            let spec = npc::tests::tank(Default::default());
+            let id = world.physics.add_vehicle(&spec, Vec3::Y * 0.1, 0.0);
+            let mut backend = m2_render::NullBackend::new();
+            let scene = scene::Scene::new(&mut backend).unwrap();
+            let camera = camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+            let mut game = Game::new(scene, camera);
+            let mut her = player::Player::new(0.0, 0.0, 0.0, None);
+            her.driving = Some(0);
+            game.scene.player = Some(her);
+            game.scene.vehicles = vec![traffic::tests::parked(spec, id, 0x50)];
+            game.scene.world = Some(world);
+            (game.scene.people).add_kind(npc::tests::kind("vz_hum_soldier", false));
+            assert_eq!(slow_push_check(&mut game, 1.0 / 60.0), passes);
+        }
+        // Held up just short of him, over him, and as it should be.
+        assert!(!slow_push_ok(true, 0.0, 0.0));
+        assert!(!slow_push_ok(true, 0.6, 1.5));
+        assert!(slow_push_ok(true, 0.6, 0.2));
+    }
+
     /// The use press that takes the support menu's item starts no hijack as
     /// well, though the menu is shut by the time the hijack is asked.
     #[test]
@@ -20662,6 +20753,127 @@ fn toss_check(game: &mut Game, tick: f32, mode: &str) {
         }
         _ => println!("toss-check: FAIL unknown mode {mode:?} (crash or exit)"),
     }
+}
+
+/// `--slow-push-check`: a soldier who neither fights nor runs is stood 3 m
+/// ahead of her vehicle, which is driven straight at him for 4 s at 2 and
+/// at 4 m/s, under the 6 m/s of closing from which a vehicle hurts
+/// ([`m2_engine::run_over::PERSON_CLOSING`]).
+///
+/// Pass: the vehicle reaches him each time, moves him on from where he
+/// stood when it did, and his middle is never more than half a metre inside
+/// its hull ([`slow_push_ok`]).
+fn slow_push_check(game: &mut Game, tick: f32) -> bool {
+    use m2_math::glam::Vec3;
+    const WHO: &str = "VZ Soldier";
+    const GUID: u32 = 0x7E57_0051;
+    let Some((i, id)) = (game.scene.player.as_ref())
+        .and_then(|p| p.driving)
+        .and_then(|i| Some((i, game.scene.vehicles[i].id?)))
+    else {
+        println!("slow-push-check: FAIL not in a vehicle");
+        return false;
+    };
+    let label = game.scene.vehicles[i].spec.label.clone();
+    let (lo, hi) = game.scene.vehicles[i].spec.hull;
+    let place = |game: &Game| {
+        let world = game.scene.world.as_ref()?;
+        world.physics.vehicle_transform(id)
+    };
+    let Some(start) = place(game) else {
+        println!("slow-push-check: FAIL the {label} has no place");
+        return false;
+    };
+    let (_, facing, home) = start.to_scale_rotation_translation();
+    let ahead = (start.transform_vector3(Vec3::Z).with_y(0.0)).normalize_or(Vec3::Z);
+    let mut all = true;
+    for speed in [2.0f32, 4.0] {
+        if let Some(w) = game.scene.world.as_mut() {
+            w.physics.place_vehicle(id, home + Vec3::Y * 0.2, facing);
+        }
+        let spot = home + ahead * (hi.z + 3.0);
+        let ground = (game.scene.world.as_ref())
+            .and_then(|w| w.physics.cast_ray(spot + Vec3::Y * 3.0, -Vec3::Y, 10.0))
+            .map_or(spot.y, |(d, _)| spot.y + 3.0 - d);
+        let spot = Vec3::new(spot.x, ground + 0.05, spot.z);
+        // His model may still have to load.
+        let mut waited = 0.0;
+        let stood = loop {
+            let model =
+                (game.scene.world.as_ref()).and_then(|w| w.index.template_db.get(WHO)?.model);
+            let people = &mut game.scene.people;
+            if people.stand_scripted(GUID, WHO, model, None, spot, 0.0) {
+                break true;
+            }
+            if waited > 30.0 {
+                break false;
+            }
+            game.step(Intent::default(), tick);
+            waited += tick;
+        };
+        let him = |game: &Game| {
+            let mut people = game.scene.people.npcs.iter();
+            let n = people.find(|n| n.spawn == Some(GUID))?;
+            Some(n.character.position)
+        };
+        if !stood || him(game).is_none() {
+            println!("slow-push-check: FAIL no {WHO} came in to stand there");
+            return false;
+        }
+        if let Some(n) = (game.scene.people.npcs.iter_mut()).find(|n| n.spawn == Some(GUID)) {
+            n.character.position = spot;
+        }
+        let (mut t, mut met, mut deepest) = (0.0, false, 0.0f32);
+        // Where he stood as it reached him, and how far on from there he
+        // was moved.
+        let (mut stood, mut moved) = (spot, 0.0f32);
+        while t < 4.0 {
+            if let Some(w) = game.scene.world.as_mut() {
+                let v = w.physics.vehicle_velocity(id);
+                let v = ahead * speed + Vec3::Y * v.y.min(0.0);
+                w.physics.set_vehicle_velocity(id, v);
+            }
+            game.step(Intent::default(), tick);
+            t += tick;
+            let (Some(at), Some(p)) = (place(game), him(game)) else {
+                println!("slow-push-check: FAIL he or the {label} is gone after {t:.1} s");
+                return false;
+            };
+            if met {
+                moved = moved.max((p - stood).dot(ahead));
+            } else {
+                stood = p;
+            }
+            let p = at.inverse().transform_point3(p);
+            // How far inside the hull his middle is, from its nearest side.
+            let inside = (p.x - lo.x).min(hi.x - p.x).min(p.z - lo.z).min(hi.z - p.z);
+            met |= inside > -0.6;
+            deepest = deepest.max(inside);
+        }
+        let ok = slow_push_ok(met, moved, deepest);
+        all &= ok;
+        println!(
+            "slow-push-check: the {label} at {speed:.0} m/s: {}, moved him {moved:.2} m on, at most \
+             {deepest:.2} m inside its hull: {}",
+            if met {
+                "reached him"
+            } else {
+                "never reached him"
+            },
+            if ok { "good" } else { "bad" }
+        );
+    }
+    println!("slow-push-check: {}", if all { "PASS" } else { "FAIL" });
+    all
+}
+
+/// Whether a run of [`slow_push_check`] is as it should be: the vehicle
+/// `met` him, `moved` him on by more than half a metre, and he was never
+/// more than half a metre inside it (`deepest`). One that stops just short
+/// of him does not move him, one that goes over him has him inside. Both
+/// half metres are ours: the hull's box is a little more than its shapes.
+fn slow_push_ok(met: bool, moved: f32, deepest: f32) -> bool {
+    met && moved > 0.5 && deepest <= 0.5
 }
 
 /// `--runover-check`: she gets out of her vehicle, stands 7 m ahead of

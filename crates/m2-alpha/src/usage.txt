@@ -408,6 +408,10 @@ m2-alpha [options]
                          clips: a blast behind her staggers her standing,
                          not aimed in, not while invincible; a bash aimed
                          in does; PASS/FAIL
+  --stumble-check        check: (on foot) a grenade's blast and a wrecked
+                         car's 3.2 m from her, standing and walking: her
+                         body plays the stagger to its end while it moves
+                         her; PASS/FAIL
   --low-roof-check       check: (on foot, --spawn 1918.5,1567.5) swum in under
                          GurCon005's quay, she can get out again; PASS/FAIL
   --walk-check           check: (on foot) the stick held 10 s walking, running

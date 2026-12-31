@@ -578,6 +578,9 @@ pub struct Templates {
     pub guns: HashMap<u32, HandGun>,
     /// What each template's `EquipmentLink`s hand it, by id.
     pub equipment: HashMap<u32, Vec<u32>>,
+    /// The gun in each template's hands, by id
+    /// ([`crate::tuning::primaries`]).
+    pub primaries: HashMap<u32, u32>,
     /// Each template's `LocalizedName` key, by id: the string table's key
     /// for the name the game shows (the `Chopper`'s 1177c0fc reads
     /// "Chopper"; `M151 Softtop (VZ)`'s is `vehicle.m151softtopvz`; PC
@@ -1885,6 +1888,7 @@ impl Templates {
             turret_cameras: crate::tuning::turret_cameras(&db),
             guns: crate::tuning::hand_guns(&db),
             equipment: crate::tuning::equipment(&db),
+            primaries: crate::tuning::primaries(&db),
             arms: crate::weapons::read(&db),
             localized: localized_names(&db),
             faction_markers: faction_markers(&db),
@@ -5314,6 +5318,7 @@ mod tests {
             player_use: true,
             toss_speed: -1.0,
             min_ditch_speed: 0.0,
+            die_action: Default::default(),
             rows: Vec::new(),
             links: Vec::new(),
             turret: None,

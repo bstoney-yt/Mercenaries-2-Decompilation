@@ -2777,6 +2777,7 @@ mod tests {
             player_use: true,
             toss_speed: -1.0,
             min_ditch_speed: 5.0,
+            die_action: Default::default(),
             rows: Vec::new(),
             links: Vec::new(),
             turret,
