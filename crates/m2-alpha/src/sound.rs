@@ -5263,6 +5263,61 @@ impl GameAudio {
         }
     }
 
+    /// Whether sound set `set` has a row for a fly-past
+    /// (`--flyby-sound-check`, as the next four).
+    pub fn has_flyby(&self, set: u32) -> bool {
+        (self.gun_cues)
+            .cue_of(set, m2_engine::spawn_sound::FLYBY_EVENT)
+            .is_some()
+    }
+
+    /// How many tracks of set `set`'s fly-past cue loop (0: it plays once,
+    /// [`object_cue_loops`]) and its longest sound, seconds: `None` while it is being read, `Some(None)`
+    /// for one with no sound.
+    pub fn flyby_cue(&mut self, set: u32) -> Option<Option<(usize, f32)>> {
+        self.keys_loaded();
+        let cue = (self.gun_cues).cue_of(set, m2_engine::spawn_sound::FLYBY_EVENT);
+        let Some(cue) = cue else {
+            return Some(None);
+        };
+        let Some(found) = self.keys.get(&cue) else {
+            if self.install.is_none() {
+                return Some(None);
+            }
+            self.ask_key(cue);
+            return None;
+        };
+        Some(found.as_ref().map(|k| {
+            let seconds = k.sounds.iter().map(|(s, _)| s.seconds());
+            let tracks = match &k.layers {
+                Some(l) => l.iter().filter(|l| l.sounds.plays_on()).count(),
+                None => usize::from(object_cue_loops(k, "").is_some()),
+            };
+            (tracks, seconds.fold(0.0, f32::max))
+        }))
+    }
+
+    /// The voices strike aircraft `guid` was given.
+    pub fn flyby_voices(&self, guid: u32) -> Vec<VoiceId> {
+        self.flybys
+            .get(&guid)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// How many of `voices` are heard: with a wave, near enough and past
+    /// their wait.
+    pub fn heard_of(&self, voices: &[VoiceId]) -> usize {
+        (self.out).with(|m| voices.iter().filter(|&&v| m.is_heard(v)).count())
+    }
+
+    /// How many of `voices` are not over yet, heard or not.
+    pub fn playing_of(&self, voices: &[VoiceId]) -> usize {
+        (self.out).with(|m| voices.iter().filter(|&&v| m.is_playing(v)).count())
+    }
+
     /// Keeps the strike aircraft in the air (`flying`: each one's guid,
     /// where it is and its sound set) heard where they are: each plays
     /// the cue the `Sounds` table gives its set for a fly-past
