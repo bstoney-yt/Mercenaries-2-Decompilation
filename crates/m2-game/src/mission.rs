@@ -4617,6 +4617,47 @@ mod tests {
         );
     }
 
+    // The version (0x82344050) has the scripts name the states a radio may
+    // take over from (0x82341E88): they do so from version 11 only. Without
+    // them no radio starts over the score (0x82362E30). The script is ours,
+    // with the steps the game's music script takes.
+    #[test]
+    fn the_scripts_name_the_states_a_radio_may_take_over_from() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.run(
+            r#"
+            Sound.AddFactionMusic("field")
+            for _, state in ipairs({ "none", "silence", "explore", "action", "source" }) do
+                Sound.AddMusicState(state, 0, 0, 0, 0, 0)
+                Sound.BindMusicCue("mu_" .. state, state)
+            end
+            Sound.SetSourceMusic("source")
+            local over = { "none", "silence", "explore" }
+            if Sound._GetLibVersion() >= 11 then
+                Sound.ClearSourceMusicEntryStates()
+                for _, state in ipairs(over) do Sound.AddSourceMusicEntryState(state) end
+            else
+                Sound.ClearSourceMusicTransitions()
+                for _, state in ipairs(over) do Sound.SetSourceMusicTransition(state, state) end
+            end
+            "#,
+            "music",
+        )
+        .unwrap();
+        for (state, may) in [
+            ("none", true),
+            ("silence", true),
+            ("explore", true),
+            ("action", false),
+            ("source", true),
+        ] {
+            m.run(&format!("Sound.TransitionMusic('{state}')"), "music")
+                .unwrap();
+            assert_eq!(m.music_state(), state);
+            assert_eq!(m.radio_may_play(), may, "{state}");
+        }
+    }
+
     // 0x8220F0D0: more than 10 updates and nothing loading, or 30 s.
     #[test]
     fn the_streaming_wait_lasts_until_the_place_is_in() {

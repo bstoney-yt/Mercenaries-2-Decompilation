@@ -6308,11 +6308,14 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         values([Value::Boolean(true)])
     })?;
 
-    // The sound library's version: the bootstrap picks named reverb
-    // presets from version 10.
+    // The sound library's version, 12 (from the 360 code, 0x82344050).
+    // The scripts ask it three times: from 10 the bootstrap picks its
+    // reverb preset by name, from 11 the music script names the states a
+    // radio may take over from (below that no radio song starts), and from
+    // 12 an ambience bank is asked for (docs/fidelity/gaps/radio-songs.md).
     let sound = lib("Sound")?;
     add(&sound, "_GetLibVersion", |_, _, _| {
-        values([Value::Integer(10)])
+        values([Value::Integer(12)])
     })?;
     // Where the sound banks are, relative to the install (`data\Audios`
     // holds `music.pws` and the rest), and the language of the voice
@@ -11954,7 +11957,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (pilot.as_str(), riders, fuel, slots, version),
-            (PILOT, 1, 40.0, 1, 10)
+            (PILOT, 1, 40.0, 1, 12)
         );
     }
 
