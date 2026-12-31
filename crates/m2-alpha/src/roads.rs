@@ -1279,8 +1279,11 @@ impl RoadTraffic {
                     ..VehicleControls::default()
                 }
             } else if want < road_driver::HOLD {
+                // The 360 posts throttle 0, then brake 1 (0x822AB04C,
+                // 0x822AB058). Invented: the handbrake, which it lets go.
                 VehicleControls {
                     brake: true,
+                    foot_brake: 1.0,
                     ..VehicleControls::default()
                 }
             } else {
@@ -2597,6 +2600,53 @@ mod tests {
         assert!(pushed(3) > 1000.0, "on its handbrake {}", pushed(3));
     }
 
+    // It holds with something in its way (it wants 0 m/s, under
+    // `road_driver::HOLD`): the 360 posts brake 1 there (0x822AB058), so
+    // its engine gives it no push (0x8219C648), whichever way it still
+    // rolls. The same car with its way clear is pushed.
+    #[test]
+    fn a_car_that_holds_gets_no_push_whichever_way_it_rolls() {
+        let roads = [one_way(10, &[(0.0, -100.0), (0.0, 100.0)], 0)];
+        let pushed = |walled: bool, rolls: f32| {
+            let mut physics = crate::npc::tests::ground();
+            let mut t = RoadTraffic::default();
+            t.index(&roads, &[]);
+            let car = Car {
+                road: 0,
+                forward: true,
+                next: 1,
+                lane: 0,
+            };
+            let vehicles = cars_at(&mut t, &mut physics, &[(car, (0.0, 0.0), 0.0)]);
+            if walled {
+                physics.add_static(
+                    StaticKey::Object(9),
+                    &m2_engine::CollisionShape::cuboid(Vec3::new(4.0, 3.0, 0.5)),
+                    Vec3::new(0.0, 1.5, 5.0),
+                    Quat::IDENTITY,
+                );
+            }
+            for _ in 0..60 {
+                physics.step(1.0 / 60.0);
+            }
+            let id = vehicles[0].id.unwrap();
+            for _ in 0..2 {
+                physics.set_vehicle_velocity(id, Vec3::Z * rolls);
+                physics.step(1.0 / 60.0);
+            }
+            let speed = physics.vehicle_speed(id);
+            assert!(speed * rolls > 0.0, "rolls at {speed}, not {rolls}");
+            t.drive(&mut physics, &vehicles, &roads, None, None, 1.0 / 60.0);
+            assert_eq!(t.looks[&BASE].blocked, walled);
+            assert!(t.reactions.is_empty());
+            physics.vehicle_drive_force(id).0
+        };
+        for rolls in [1.0, -0.5] {
+            assert_eq!(pushed(true, rolls), 0.0, "rolling at {rolls}");
+            assert!(pushed(false, rolls) > 100.0, "way clear, at {rolls}");
+        }
+    }
+
     // Two that came to be side by side in one lane, each before the other's
     // nose: only one is further along the road (0x822B8710), so that goes
     // and the other after it. By their noses each waited for the other.
@@ -2827,20 +2877,16 @@ mod tests {
     }
 
     // Traffic at a junction moves on again, with a one-way road in and
-    // another out: after two minutes all four still drive, but for at most
-    // one seed of the eight. Cars can still jam here by chance: of seeds 1
-    // to 100, 4 did with the engine's old push of an AI's car and 2 do now
-    // (issue 1741, docs/fidelity/gaps/car-push-with-no-player.md).
+    // another out: after two minutes all four still drive.
     #[test]
     fn traffic_at_a_junction_of_one_way_roads_keeps_moving() {
-        let mut jammed = Vec::new();
         for seed in 1..=8 {
             let (went, told) = round_the_one_way_pair(seed * 7919, 120);
-            if went.iter().any(|&m| m <= 30.0) {
-                jammed.push(format!("seed {seed}: {went:?} {told:#?}"));
-            }
+            assert!(
+                went.iter().all(|&m| m > 30.0),
+                "seed {seed}: {went:?} {told:#?}"
+            );
         }
-        assert!(jammed.len() <= 1, "{jammed:#?}");
     }
 
     // Each that stands five seconds is told of once, with what for.

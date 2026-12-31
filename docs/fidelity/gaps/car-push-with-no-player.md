@@ -50,10 +50,18 @@ driver or passenger, keeps the wheel drive as it was.
 
 The brake the gate reads is the stick held against the gear, or the amount a
 driver sends beside the throttle (`VehicleControls::foot_brake`). Road traffic
-sends that: for a car close ahead its reactions 1, 2 and 5 hold the brake at 1
-(Recovered code: message 0x55B8E0A1, for 2 at 0x822AB358 and for 5 at
-0x822AB488 by 0x822D3148; for 1 see [ai-driving.md](../ai-driving.md)).
-How such a car is stopped is as before, by the port's handbrake.
+sends that brake at 1 (Recovered code: message 0x55B8E0A1, posted by
+0x822D3148) in two places:
+
+- **For a car close ahead**: its reactions 1, 2 and 5 (for 2 at 0x822AB358,
+  for 5 at 0x822AB488; for 1 see [ai-driving.md](../ai-driving.md)).
+- **When it holds**: it wants under 0.5 m/s (0x822AB038, `road_driver::HOLD`),
+  as at its road's dead end or with something just ahead of it. The 360 posts
+  throttle 0 (0x822AB04C), then brake 1 (0x822AB058).
+
+How such a car is stopped is as before, by the port's handbrake. That is
+**invented** for the hold: the 360 lets the handbrake go there (0x822D3058
+posts 0x37086E0A at 0 before the throttle) and stops the car by its brake.
 
 The examples `drivetest`, `handlingtest`, `steertest` and `biketest` and the
 drive off a ledge in `--gravity-check` measure her vehicle, so they say she is
@@ -91,14 +99,16 @@ of the change, not a match in the game.
 - **The player's push and the PIT timer.** The port holds the player's push
   too while that timer runs. No read of the timer was found in 0x8219C7A8.
   Not changed.
-
 - Road traffic can still jam at a junction by chance. In the headless pair of
   one-way roads (`round_the_one_way_pair`, seeds 1 to 100, 2 minutes) one car
-  or more stood at the end for 4 seeds with the old push and 2 with this one.
-  `traffic_at_a_junction_of_one_way_roads_keeps_moving` asked for none in its
-  eight seeds and now allows one (its fifth jams). It no longer tells the
-  old one-way rules from the new: with those put back no seed of 40 jams, with
-  the old push as with this. That was so before this change.
+  or more stood at the end for 4 seeds with the old push, for 2 with this one
+  while the hold sent no brake, and for none since it does. That is few enough
+  to be chance; it doesn't show that jams are gone.
+  `traffic_at_a_junction_of_one_way_roads_keeps_moving` asks for none in its
+  eight seeds, as before; its fifth jams without the hold's brake. It no
+  longer tells the old one-way rules from the new: with those put back no seed
+  of 40 jammed, with the old push as with this one before the hold sent its
+  brake.
 
 ## Verification
 
@@ -110,7 +120,8 @@ In `physics.rs`:
 `a_struck_car_has_no_push_with_no_player_till_its_timer_is_out`,
 `a_push_with_no_player_fades_by_max_speed_and_slope`. In `traffic.rs`:
 `a_truck_on_its_patrol_gathers_speed_by_its_engines_own_push`. In
-`roads.rs`: `a_car_braking_for_one_ahead_gets_no_push_as_it_rolls_back`.
+`roads.rs`: `a_car_braking_for_one_ahead_gets_no_push_as_it_rolls_back`,
+`a_car_that_holds_gets_no_push_whichever_way_it_rolls`.
 
 In play: watch the trucks in OilCon002's hostage part, watch road traffic and
 a pursuit, and drive a car, which must feel as before.
