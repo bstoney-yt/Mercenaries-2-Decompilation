@@ -293,6 +293,13 @@ pub struct Gunships {
     /// Paths ended since they were last taken: whose goal, and whether it
     /// was done (else it failed).
     ended: Vec<(u32, bool)>,
+    /// The faction she passes for in its vehicle
+    /// ([`crate::npc::People::disguised_as`]): its pursuit's gunships let her
+    /// be while she does. A mind keeps no target the disguise forbids
+    /// (0x822E0D68), so `HeliAttack` gives way to `HeliIdle` as when she is
+    /// lost ([`lost_her`]). Those flown for the scripts' orders are not
+    /// touched: whether an order outranks the disguise is not traced.
+    pub disguised_as: Option<&'static str>,
     rng: u32,
 }
 
@@ -618,7 +625,8 @@ impl Gunships {
                         physics.line_clear(a, end, Some(id))
                     })
             });
-            if unseen == 0.0 {
+            let fooled = g.ordered.is_none() && self.disguised_as == Some(g.faction);
+            if unseen == 0.0 && !fooled {
                 g.last_seen = Some(her);
             }
             let round_speed = v
@@ -637,10 +645,12 @@ impl Gunships {
                 if g.leaving {
                     let ahead = Vec3::new(pilot.heading.sin(), 0.0, pilot.heading.cos());
                     pilot.fly_round_to(at + ahead * 1000.0, 1.0, true, true, size, &mut sight, dt)
-                } else if lost_her(unseen) {
+                } else if fooled || lost_her(unseen) {
                     // No target: the planner's one task left for a pilot
                     // at the controls is `HeliIdle` (goal 54); it goes to
                     // where it last saw her and hovers there.
+                    // Fooled by her disguise, to where it last had her as its
+                    // target (inferred).
                     let goal = g.last_seen.unwrap_or(at);
                     pilot.idle(goal, None, None, &mut rand, dt)
                 } else {
@@ -727,6 +737,44 @@ mod tests {
         };
         assert_eq!(after(100.0), (false, true));
         assert_eq!(after(5000.0), (true, false));
+    }
+
+    /// A pursuit's gunship lets her be while she passes for its faction, as
+    /// if it had lost her, and attacks again after; one of another faction,
+    /// or flown for the scripts' order, is not fooled.
+    #[test]
+    fn a_pursuits_gunship_lets_her_be_while_she_passes_for_its_faction() {
+        let entity = FIRST_ENTITY;
+        let mut physics = Physics::new();
+        let mut g = Gunships::default();
+        let from = Vec3::new(0.0, 40.0, 0.0);
+        assert_eq!(g.send("Vza", "x".into(), from, Vec3::Z), entity);
+        let mut v = crate::scene::tests::parked(Some(entity), None);
+        let id = physics.add_vehicle(&v.spec, from, 0.0);
+        v.id = Some(id);
+        g.out[0].pilot = Some(pilot_of(&v.spec));
+        let mut vehicles = [v];
+        // Shots asked for in 20 s, and where it has her after.
+        let mut run = |g: &mut Gunships, disguised_as, her: Vec3| {
+            g.disguised_as = disguised_as;
+            let mut shots = 0;
+            for _ in 0..200 {
+                let still = Vec3::ZERO;
+                g.fly(&mut physics, &mut vehicles, her, still, None, || 0.5, 0.1);
+                shots += g.shots.len();
+            }
+            (shots, g.out[0].last_seen)
+        };
+        let (a, b) = (Vec3::new(0.0, 0.0, 100.0), Vec3::new(5.0, 0.0, 100.0));
+        let (shots, last) = run(&mut g, None, a);
+        assert!(shots > 0 && last == Some(a), "{shots}");
+        assert_eq!(run(&mut g, Some("Vza"), b), (0, Some(a)));
+        assert!(!g.out[0].leaving && g.out("Vza") == 1);
+        let (shots, last) = run(&mut g, None, b);
+        assert!(shots > 0 && last == Some(b), "{shots}");
+        assert!(run(&mut g, Some("Chi"), a).0 > 0);
+        g.out[0].ordered = Some((1, Duty::AtHer));
+        assert!(run(&mut g, Some("Vza"), a).0 > 0);
     }
 
     /// JetCon001's attack helicopter: the scripts' own, flown at her for
