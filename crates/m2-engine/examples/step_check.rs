@@ -51,6 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let (mass, attract, swirl, drag, wind, gravity) = (sp(), sp(), sp(), sp(), sp(), sp());
         let e = EmitterSpec {
+            name: 0,
             offset: Vec3::ZERO,
             pose: Quat::IDENTITY,
             axis: Vec3::Y,

@@ -448,6 +448,9 @@ pub struct Templates {
     /// The emitter each `EffectModel` template draws as a model, by its
     /// name hash.
     pub effect_models: HashMap<u32, crate::vehicle_parts::ModelEmitter>,
+    /// The names of the emitters each template draws as models, by id
+    /// ([`crate::vehicle_parts::model_emitters`]).
+    pub model_emitters: HashMap<u32, Vec<u32>>,
     /// How near a player wakes each template that says so, by id: its
     /// `HibernationControl` `Distance` ([`crate::population::hibernation`]).
     pub hibernation: HashMap<u32, f32>,
@@ -1806,6 +1809,7 @@ impl Templates {
             connect_points: crate::winch::connect_points(&db),
             car_wheels: crate::tuning::car_wheels(&db),
             fake_wheels: crate::fake_wheel::read(&db),
+            model_emitters: crate::vehicle_parts::model_emitters(&db),
             effect_models: crate::vehicle_parts::effect_models(&db)
                 .into_iter()
                 .filter_map(|(name, model, emitter, fx)| {
