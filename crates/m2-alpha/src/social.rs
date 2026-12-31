@@ -38,7 +38,8 @@ use std::io::BufReader;
 
 use m2_assets::animation_table::{self as table, AnimationTable};
 use m2_engine::social_use::{self, UseTimer};
-use m2_engine::{AssetSource, WorldIndex};
+use m2_engine::world::ObjectPlacement;
+use m2_engine::{AssetSource, StaticKey, WorldIndex};
 use m2_math::glam::{Mat4, Vec3};
 
 use crate::npc::{People, UseJob};
@@ -76,6 +77,16 @@ struct SeatPlace {
     seat_yaw: f32,
 }
 
+/// The placed thing `key`: one of the island's objects, or of a state
+/// layer's, which the scripts' orders name ([`Social::send`]).
+fn thing(index: &WorldIndex, key: StaticKey) -> Option<&ObjectPlacement> {
+    match key {
+        StaticKey::Object(i) => index.objects.get(i),
+        StaticKey::Entity(e) => index.state_objects.get(&e),
+        _ => None,
+    }
+}
+
 /// The heading (radians clockwise from `+z` seen from above) a node's
 /// matrix faces along its own `+z`.
 fn yaw_of(m: &Mat4) -> f32 {
@@ -84,6 +95,20 @@ fn yaw_of(m: &Mat4) -> f32 {
 }
 
 impl Social {
+    /// Tests: with `model`'s nodes and the two animation tables read.
+    #[cfg(test)]
+    pub(crate) fn by_hand(
+        model: u32,
+        nodes: Vec<(u32, Mat4)>,
+        tables: (AnimationTable, AnimationTable),
+    ) -> Self {
+        Self {
+            nodes: HashMap::from([(model, Some(nodes))]),
+            tables: Some(Some(tables)),
+            ..Default::default()
+        }
+    }
+
     fn placed(&mut self, index: &WorldIndex) -> &[usize] {
         self.placed.get_or_insert_with(|| {
             let db = &index.template_db;
@@ -108,16 +133,15 @@ impl Social {
         })
     }
 
-    /// Where seat `seat` of placed object `i` is got on and sat on, when
-    /// its model has the nodes.
+    /// Where seat `seat` of the thing `o` is got on and sat on, when its
+    /// model has the nodes.
     fn seat_place(
         &mut self,
         index: &WorldIndex,
         source: Option<&mut AssetSource<BufReader<File>>>,
-        i: usize,
+        o: &ObjectPlacement,
         seat: usize,
     ) -> Option<SeatPlace> {
-        let o = &index.objects[i];
         let s = index.template_db.vehicle_seats.get(&o.template)?;
         let seat = s.seats.get(seat)?;
         let nodes = self.nodes.entry(o.model).or_insert_with(|| {
@@ -181,7 +205,8 @@ impl Social {
         // A thing destroyed is no longer usable: those on it or on
         // their way give it up.
         for n in &mut people.npcs {
-            if n.using().is_some_and(|u| destroyed.contains(&u.0)) {
+            let gone = |key| matches!(key, StaticKey::Object(i) if destroyed.contains(&i));
+            if n.using().is_some_and(|u| gone(u.0)) {
                 n.drop_use();
             }
         }
@@ -212,7 +237,7 @@ impl Social {
                 index,
                 source.as_deref_mut(),
                 people,
-                i,
+                StaticKey::Object(i),
                 who,
                 record.duration,
             ) {
@@ -275,7 +300,8 @@ impl Social {
                     d(a.1).total_cmp(&d(b.1))
                 })
                 .map(|(k, _)| k)?;
-            match self.job(index, source.as_deref_mut(), people, i, who, duration) {
+            let key = StaticKey::Object(i);
+            match self.job(index, source.as_deref_mut(), people, key, who, duration) {
                 Some(job) => {
                     eprintln!(
                         "use-check: object {i} (template {:08x}, {d:.0} m from her) calls person {who} over to seat {:08x}, {:.1} m off",
@@ -296,48 +322,51 @@ impl Social {
         None
     }
 
-    /// Person `who` is ordered to sit at placed object `i`
+    /// Person `who` is ordered to sit at the thing `key`
     /// ([`crate::orders`]): whether it has a seat for them.
     pub fn send(
         &mut self,
         index: &WorldIndex,
         source: Option<&mut AssetSource<BufReader<File>>>,
         people: &mut People,
-        i: usize,
+        key: StaticKey,
         who: usize,
     ) -> bool {
         let use_of = &index.template_db.social_use;
-        let Some(record) = use_of.get(&index.objects[i].template) else {
+        let Some(record) = thing(index, key).and_then(|o| use_of.get(&o.template)) else {
             return false;
         };
-        let job = self.job(index, source, people, i, who, record.duration);
+        let job = self.job(index, source, people, key, who, record.duration);
         let found = job.is_some();
         if let Some(job) = job {
-            people.npcs[who].start_use(job);
+            people.npcs[who].start_use(UseJob {
+                ordered: true,
+                ..job
+            });
         }
         found
     }
 
-    /// The job of person `who` called over to placed object `i`: its
-    /// first seat nobody uses, with a place and a seated clip on their
+    /// The job of person `who` called over to the thing `key`: its first
+    /// seat nobody uses, with a place and a seated clip on their
     /// rig.
     fn job(
         &mut self,
         index: &WorldIndex,
         mut source: Option<&mut AssetSource<BufReader<File>>>,
         people: &People,
-        i: usize,
+        key: StaticKey,
         who: usize,
         duration: f32,
     ) -> Option<UseJob> {
-        let o = &index.objects[i];
+        let o = thing(index, key)?;
         let db = &index.template_db;
         let seats = db.vehicle_seats.get(&o.template)?;
         let set = db.animation_sets.get(&o.template).copied()?;
         let taken: Vec<u32> = people
             .npcs
             .iter()
-            .filter_map(|n| n.using().filter(|u| u.0 == i).map(|u| u.1))
+            .filter_map(|n| n.using().filter(|u| u.0 == key).map(|u| u.1))
             .collect();
         if self.tables.is_none() {
             let read = source.as_deref_mut().and_then(|s| {
@@ -356,7 +385,7 @@ impl Social {
             if taken.contains(&seat.name) {
                 continue;
             }
-            let Some(place) = self.seat_place(index, source.as_deref_mut(), i, k) else {
+            let Some(place) = self.seat_place(index, source.as_deref_mut(), o, k) else {
                 continue;
             };
             let (actions, vehicles) = self.tables.as_ref()?.as_ref()?;
@@ -369,7 +398,7 @@ impl Social {
             };
             let Some(idle) = clip("Idle") else { continue };
             return Some(UseJob {
-                object: i,
+                object: key,
                 seat: seat.name,
                 entrance: place.entrance,
                 reach: place.reach,
@@ -379,6 +408,7 @@ impl Social {
                 enter: clip("EnterVehicle"),
                 idle,
                 exit: clip("ExitVehicle"),
+                ordered: false,
             });
         }
         None
