@@ -18,6 +18,12 @@ shown**: see "The report".
 | A key the table lacks finds the first row or column | Recovered code | 0x823987D0 |
 | That first row and column give a structure nothing of any weapon | Recovered data | asset 0x99C2B81F |
 | The damage is multiplied by the cell; under 0.001 it is dropped | Recovered code | 0x8228BFA8, 0x82287CF8 |
+| That node is the one the struck shape's own part record names. Loading a model's collision marks each shape with the record that holds it; the body's record serves only a hit that names no shape | Recovered code | 0x82167970, 0x8216F090, 0x82288868 |
+| A blast goes over a body's shapes one by one, each by the node its own part record names | Recovered code | 0x82291640, through 0x8216F090 |
+| A part that changes state has its object's shown nodes worked out anew, and its physics after them | Recovered code | 0x8222D2F0, 0x821C7648; 0x82182CE8 queues it, 0x82152780, 0x821831B0, 0x82182848, 0x8216C570 do it |
+| In that, each shape of a body is held by its own part record's node against the shown ones. One whose node is hidden goes on collision layer 0x18, which meets nothing but layer 0; the body and its other shapes stay | Recovered code | 0x8216C090 (called by 0x8216BAF8 and 0x8216BC08); the layer's row is set in 0x82164A58 |
+| A body whose own node is hidden is taken away | Recovered code | 0x82184370 |
+| A vehicle's contact is with a body, which breaks by its own record | Recovered code | 0x82183CC0, 0x821622E0 |
 | Any object with `NodeHealth` is worn by its parts | Recovered code | 0x8222D850, 0x82289020 |
 
 The table sorts by kind of target, **not by material**. It has no row for
@@ -38,6 +44,13 @@ tank is `Car`; a chain link fence is `Fence`.
    worn whole**, so a hit on a lamp counted by the whole's row.
 3. **Damage with no kind, or on something with no row, was taken in full**
    where the original gives nothing.
+4. **A shape counted as its body's part, not its own.** One physics body can
+   carry the shapes of several nodes. The port gave each shape to the part of
+   the node its body is on. So a round on a guard tower's small part struck
+   the tower, and did nothing. In the 360 data 2,922 of the 6,309 standing
+   shapes of models with parts (390 of 1,108 models) went to the wrong part,
+   51 of them to none. Now 6,308 go to the nearest node with a state machine
+   at or above their own, as on the 360. The one left is on model 0x1A74D3EE.
 
 ## Port now
 
@@ -46,6 +59,11 @@ tank is `Car`; a chain link fence is `Fence`.
 | The whole's row is the record naming no node | Recovered code | `durability::modifier_keys` |
 | The cell is the original's lookup, first row and column included | Recovered code | `Destruction::cell` |
 | What is worn by part: each hit goes to the struck part's health, and the whole takes the share it passes on | Recovered code (0x82289020) | `Destruction::by_part`, `deal` |
+| A hit goes by the shape's own node | Recovered code (0x82167970, 0x8216F090) | `Physics::shape_nodes`, `ModelParts::part_at` |
+| So does a blast | Recovered code (0x82291640) | `ModelParts::shapes_box` |
+| A fallen part's shape no longer stands in the way, though its body does | Recovered code (0x8216C090) | `ModelParts::collision` |
+| That shape is left out by its part being down, not by its own node being hidden | Port's own, as before | `ModelParts::collision` |
+| A vehicle goes by the body's node, as before | Recovered code (0x821622E0) | `ModelParts::body_at`, `body_box` |
 | Which objects are: `Building`s, and those with a part that has a row of its own, on the island as in state layers. The original asks only for `NodeHealth` records | Port's own (Invented) | the condition in `Destruction::by_part` |
 | An island object stands as a prop from its first changed part on | Port's own | `Destruction::stand_as_props` |
 | A burning object's own ticks are not looked up in the table | As before, not re-examined | `Destruction::burn` |
@@ -73,6 +91,26 @@ the Allied and Chinese ones it can break the two small parts.
 Before, the port read those four by their first record, a small part's, and
 two rounds of 25 felled them. Now they follow the data like everything else.
 
+### The check that said none stood
+
+Played with the first three faults mended, `--structure-check` printed
+`FAIL 22 wrong: guard towers standing [0, 0, 0, 0]`. By that count the
+towers had neither fallen nor been missing (inferred, see below):
+
+- It counted a tower as standing only if its two small parts had broken too.
+- The island has ten such towers at the check's three places (recovered data,
+  the `layers_static` placements: three Allied short, four Chinese short,
+  three Chinese tall). In all four models the shapes of both small parts hang
+  on a body of the tower's, on a node above them (recovered data). By
+  fault 4 the port gave them to the tower, so the check found two small parts
+  without a shape on each: 20 faults, and one more each for "no Allied" and
+  "no Chinese tower stood", 22 in all.
+
+The ride's own lines for each tower were not kept, only the count. That these
+22 are those 22 is inferred from the count agreeing exactly. The check now
+prints a line for each tower and counts the unhurt apart from the parts
+broken.
+
 ## The report
 
 The VZ guard tower (template 0x80008775, 100 health) and alarm tower
@@ -97,7 +135,8 @@ play log has no `destruct:` line for it. Cause: Unknown.
 No run of the original, no recording, no measurement: that these towers stand
 rifle fire is read from its data and code, not seen. The port reads the PC
 data, which was not at hand: that its records are in the same order as the
-360's is assumed.
+360's, and its models' shapes on the same nodes, is assumed. The check has not
+been played since shapes go by their own node.
 
 ## Tests
 
@@ -115,7 +154,12 @@ By hand-made templates and parts, no game data.
   `what_the_table_does_not_know_does_a_structure_nothing`,
   `one_of_the_islands_buildings_comes_down_a_part_at_a_time`,
   `a_barrel_with_a_row_burns_down_all_the_same`,
-  `a_round_wears_the_shape_it_struck_beside_another`
+  `a_round_wears_the_shape_it_struck_beside_another`,
+  `a_vehicle_breaks_the_part_whose_body_it_runs_into`
+- `m2-assets` `physics.rs`: `parses_shapes_and_attachments` (a shape's own
+  node and its body's)
+- `m2-engine` `model.rs`:
+  `a_shape_is_its_own_nodes_part_and_its_bodys_for_a_crash`
 - In the game, over the player's own data: `--structure-check`. It also shoots
   the Allied and Chinese guard towers that stand on the island itself. No tall
   Allied one does (they are all in state layers), so that one has only the

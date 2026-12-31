@@ -784,6 +784,21 @@ impl Physics {
             .find(|p| p.body == Some(body))
             .map(|p| p.node)
     }
+
+    /// The nodes shape `shape` goes by: the one its own part is of, and the
+    /// one whose space it is in ([`shape_node`](Self::shape_node)), its
+    /// body's. The two differ where one body carries the shapes of several
+    /// nodes: a guard tower's small parts have shapes on nodes of their own
+    /// and one body, on a node above them both.
+    ///
+    /// From the 360 code: loading a model's shapes (0x82167970) marks each
+    /// with the part record that holds it, and a hit reads the node's name
+    /// off that record (0x8216F090, for the health at 0x82288868 and the
+    /// damage table's row at 0x82398B18).
+    pub fn shape_nodes(&self, shape: usize) -> Option<[u32; 2]> {
+        let own = self.parts.get(self.shapes.get(shape)?.part)?.node;
+        Some([own, self.shape_node(shape)?])
+    }
 }
 
 impl Geometry {
@@ -1240,11 +1255,11 @@ mod tests {
             p
         };
         // Part 0: the root, fixed body 0, the mesh. Part 1: node 2, dynamic
-        // body 1, the box. Part 2: under part 1, the convex.
+        // body 1, the box. Part 2: node 3, under part 1, the convex.
         let shape = |k: u32| shapes_at + k * SHAPE_LEN as u32;
         s.extend(part(0, bodies_at, shape(2), NONE));
         s.extend(part(2, bodies_at + BODY_LEN as u32, shape(0), parts_at));
-        s.extend(part(2, NONE, shape(1), parts_at + PART_LEN as u32));
+        s.extend(part(3, NONE, shape(1), parts_at + PART_LEN as u32));
         for fixed in [true, false] {
             let mut b = le(&[0xCCCC_CCCC]);
             let (i, kg) = if fixed { (f32::MAX, 0.0) } else { (1.0, 10.0) };
@@ -1320,6 +1335,10 @@ mod tests {
         assert_eq!((p.body_of(0), p.shape_node(0)), (Some(1), Some(2)));
         assert_eq!((p.body_of(1), p.shape_node(1)), (Some(1), Some(2)));
         assert_eq!((p.body_of(2), p.shape_node(2)), (Some(0), Some(0)));
+        // The convex is on a node of its own, which a hit on it goes by.
+        assert_eq!(p.shape_nodes(1), Some([3, 2]));
+        assert_eq!(p.shape_nodes(0), Some([2, 2]));
+        assert_eq!(p.shape_nodes(3), None);
         // Each shape sits where its own part puts it.
         for k in 0..3 {
             let part = &p.parts[p.shapes[k].part];

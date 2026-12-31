@@ -238,7 +238,7 @@ impl Crasher {
 /// From the 360 code: each part is a body of its own with its own
 /// record's numbers (0x82183CC0), and a contact breaks the body it is with
 /// (0x821622E0). So the places the vehicle touched it (`touched`) each
-/// tell a part ([`m2_engine::ModelParts::part_at`]); one on a shape with
+/// tell a part ([`m2_engine::ModelParts::body_at`]); one on a shape with
 /// no record (a terrace's ground, its planters and rails on it) breaks
 /// nothing. A part with no shapes of its own, or any part where only that
 /// the vehicle touched it is known (the props check's), goes by its box
@@ -264,7 +264,7 @@ fn parts_hit(
     let mut met: Vec<(usize, f32)> = touched
         .iter()
         .filter_map(|t| {
-            let part = parts.part_at(back.transform_point3(t.at?), &down)??;
+            let part = parts.body_at(back.transform_point3(t.at?), &down)??;
             Some((part, t.closing))
         })
         .collect();
@@ -272,7 +272,7 @@ fn parts_hit(
     let by_box: Vec<(usize, f32)> = mine
         .iter()
         .filter(|(k, _)| !down(*k) && !met.iter().any(|m| m.0 == *k))
-        .filter_map(|&(k, _)| match parts.shape_box(k) {
+        .filter_map(|&(k, _)| match parts.body_box(k) {
             Some(b) => placeless.then_some((k, b)),
             None => Some((k, parts.part_box(k)?)),
         })
@@ -3259,6 +3259,34 @@ mod tests {
             parts_hit(&car, at, &parts, &[(0x999, named[0].1)], |_| false, &both),
             None
         );
+    }
+
+    /// A planter whose shape is on a node of its own, but carried by the
+    /// middle one's body: a round strikes it, a vehicle there breaks the
+    /// one the body is of (0x821622E0), by touch and by box.
+    #[test]
+    fn a_vehicle_breaks_the_part_whose_body_it_runs_into() {
+        let (parts, named) = terrace();
+        let parts = parts.carried_by(vec![None, Some(0), Some(1), Some(1)]);
+        let last = Vec3::new(8.0, 1.5, 0.0);
+        assert_eq!(parts.part_at(last, |_| false), Some(Some(2)));
+        let touch = |at| Touch {
+            key: StaticKey::Entity(1),
+            at,
+            closing: 8.0,
+        };
+        let hit = |x: f32, at| {
+            let car = Crasher {
+                place: Mat4::from_translation(Vec3::new(x, 0.0, -2.2)),
+                ..jeep(Vec3::Z * 8.0)
+            };
+            let mine = &named[..2];
+            let up = |_| false;
+            parts_hit(&car, Mat4::IDENTITY, &parts, mine, up, &[touch(at)])
+        };
+        assert_eq!(hit(8.0, Some(last)), Some(vec![1]));
+        assert_eq!(hit(8.0, None), Some(vec![1]));
+        assert_eq!(hit(-30.0, None), Some(vec![]));
     }
 
     #[test]
