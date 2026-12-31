@@ -969,6 +969,49 @@ impl Traffic {
         (best, rejects)
     }
 
+    /// The standing spawners that send one vehicle only (`SpawnerType` 2
+    /// and 5) whose layer is in, nearest `focus` first: entity, name, place,
+    /// `SecondsPerCycle` and whether `focus` is in its radius, for `--used-spawner-check`.
+    pub fn once(
+        &self,
+        focus: Vec3,
+        layer_in: impl Fn(Option<u32>) -> bool,
+    ) -> Vec<(u32, String, Vec3, f32, bool)> {
+        let mut once: Vec<_> = self
+            .points
+            .values()
+            .filter(|t| {
+                matches!(t.spawner.kind, 2 | 5)
+                    && t.route.len() < 2
+                    && !t.vehicles.is_empty()
+                    && layer_in(t.layer)
+            })
+            .map(|t| {
+                let s = &t.spawner;
+                let d = flat(t.position - focus).length();
+                let near = in_radius(s.looks.radius_type, s.active_radius, d);
+                (
+                    t.entity,
+                    t.name.clone(),
+                    t.position,
+                    s.seconds_per_cycle,
+                    near,
+                )
+            })
+            .collect();
+        once.sort_by(|a, b| {
+            let d = |p: Vec3| flat(p - focus).length();
+            d(a.2).total_cmp(&d(b.2)).then(a.0.cmp(&b.0))
+        });
+        once
+    }
+
+    /// How many vehicles spawner `entity` has asked for, and where it
+    /// stands, for `--used-spawner-check`.
+    pub fn asked(&self, entity: u32) -> Option<(u32, &'static str)> {
+        self.log.of(entity).map(|(asked, _, why)| (asked, why))
+    }
+
     /// A line per traffic vehicle out: what, where, how fast, which
     /// waypoint; and the spawners nearest `focus`, for checking.
     pub fn report(
