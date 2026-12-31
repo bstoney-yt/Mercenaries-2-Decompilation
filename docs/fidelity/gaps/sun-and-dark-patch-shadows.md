@@ -69,6 +69,9 @@ the depth buffer.
 - **Inferred:** someone sitting on a bench or another thing they use has none
   either. The original seats them the way it seats a rider (0x822D2DD8); that
   this makes the same link was not followed to its end.
+- **Inferred:** someone killed in their seat has none while their death plays
+  there: they are still in the seat, and going limp after it leaves none
+  either. That the original's link lasts through that death was not read.
 - **Ours:** someone knocked down whose body has not gone limp keeps the patch.
 - **Inferred:** all four slices take the first slice's bias. Entries two to
   four of both tables were not found in what can be read.
@@ -84,7 +87,8 @@ the depth buffer.
   patches. Whether the original's menu has one was not looked at.
 - **Not checked:** that the PC's template database holds the same records. The
   program reads the installed game's; only the 360's could be read here. The
-  `--dark-patch-check` tells whether she and a vehicle get theirs.
+  `--dark-patch-check` tells whether she and a vehicle get theirs: in the
+  installed game she and a Stryker did (see Verification).
 
 ## Still different, not changed
 
@@ -105,9 +109,32 @@ the depth buffer.
   materials don't tell them apart.
 - **Other owners of a patch.** Vehicles standing as plain props (scenery made
   by the layers) get none in ours.
+- **Coming up.** A vehicle the original fades in over 0.75 s has its patch's
+  darkness scaled by the fourth power of how far up it is. Recovered code:
+  0x82261F28, the darkness read from the record at 0x83654EE0 +0x20. Here such
+  a vehicle appears at once and whole, and its patch with it. Once vehicles
+  fade in, their patches have to follow them.
 - The light itself is the subject of
-  `level-light-and-sky.md` (draft 1909) and changes how strong every shadow
+  [level-light-and-sky.md](level-light-and-sky.md) and changes how strong every shadow
   looks: a shadow takes away the sun's share alone, there and here.
+
+## Seen in our own pictures
+
+A made-up scene of plain boxes, drawn on a graphics card before and after
+these changes (2026-12-30, no game content; nothing here was held against the
+original). They were drawn for pull request 1959, from main 7553ee78; the
+renderer's code is the same here, so they were not drawn again:
+
+- In the sun and in a building's shade, a soft dark patch lies under the
+  vehicle and at the person's feet, and darkens the lowest part of what stands
+  in its box. In the shade nothing marked their feet before.
+- Shadow edges near the camera are sharper.
+- Shadows lie behind the pillars beyond 200 m, where there were none.
+- **A fault to watch:** a wall the sun only grazes (about 15 degrees) is up to
+  12 of 255 darker, unevenly, within about a metre of its edge towards the sun,
+  about 80 m off. Before there was none of it. Likely the filter reads past
+  the edge, where the recovered bias is small (Inferred). Whether the
+  original shows the same is not known.
 
 ## Verification
 
@@ -115,16 +142,18 @@ the depth buffer.
   `the_box_stands_about_the_foot_of_the_model`
   (`crates/m2-engine/src/blob_shadow.rs`).
 - `a_dark_patch_lies_under_who_stands_and_every_vehicle_but_no_rider`
-  (`crates/m2-alpha/src/scene.rs`): someone standing, in a gunner's seat, limp
-  and aboard. Someone using a thing:
+  (`crates/m2-alpha/src/scene.rs`): someone standing, in a gunner's seat, limp,
+  aboard and dying in their seat. Someone using a thing:
   `called_over_they_walk_sit_the_duration_and_get_up`
   (`crates/m2-alpha/src/npc.rs`).
 - `only_a_patch_that_darkens_the_picture_passes`
   (`crates/m2-alpha/src/dark_patch_check.rs`), for the check in the game,
   `--dark-patch-check`: it takes the picture of her feet and of a vehicle's
   foot with and without that one patch and wants it darker for it. It says
-  nothing of whether it is as dark as the original's. Not yet run against an
-  installed game.
+  nothing of whether it is as dark as the original's. Played in the game for
+  pull request 1959 (main 7553ee78, 2026-12-31), it failed without the patches
+  and passed with them, under her and under a Stryker. On main cb80c72b it has
+  not been played yet.
 - `boxes_out_of_view_or_past_the_fade_are_left_out`,
   `a_point_is_taken_into_its_box_and_its_depth_along_the_view` and
   `the_shader_is_valid` (`crates/m2-render/src/gpu/blob.rs`).

@@ -6941,8 +6941,8 @@ pub(crate) mod tests {
             .physics
             .vehicle_transform(scene.vehicles[0].id.unwrap())
             .unwrap();
-        // Someone on foot, someone in a gunner's seat, someone limp and
-        // someone aboard.
+        // Someone on foot, someone in a gunner's seat, someone limp, someone
+        // aboard and someone dying in their seat.
         let mut people = People::default();
         people
             .kinds
@@ -6972,18 +6972,20 @@ pub(crate) mod tests {
         people.npcs.extend([gunner, limp]);
         scene.world = Some(world);
         scene.people = people;
-        scene.riders.push(crate::hijack::Rider {
+        let aboard = |x: f32| crate::hijack::Rider {
             vehicle: 0,
             seat: 0,
             kind: 0,
             rig: crate::npc::tests::rig(),
             outfit: Vec::new(),
-            frame: Mat4::from_translation(Vec3::new(-5.0, 0.0, 0.0)),
+            frame: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
             body: m2_engine::weapons::SeatedBody::READ,
             prop: None,
             guid: None,
             seat_idle: None,
-        });
+        };
+        scene.riders.push(aboard(-5.0));
+        (scene.dying_riders).push(crate::hijack::DyingRider::of(aboard(-7.0)));
         let view = View::perspective(Vec3::Y * 2.0, Vec3::Z, 1.0, 1.0, 0.1, 100.0);
         backend.begin_frame(&view).unwrap();
         let mut queue = DrawQueue::new();
