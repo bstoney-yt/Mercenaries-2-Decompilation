@@ -297,3 +297,82 @@ fn fight(game: &mut crate::game::Game) -> usize {
 fn said<T, E: std::fmt::Display>(r: Result<T, E>) -> anyhow::Result<T> {
     r.map_err(|e| anyhow::anyhow!("{e}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::npc::{Brain, Npc};
+
+    /// Stand-ins for the check's records, at the places of the game's.
+    fn stand_ins() -> Records {
+        let entity = |guid: u32, name: &str, at: Vec3, yaw: f32| Entity {
+            guid,
+            name: name.into(),
+            at: at.to_array(),
+            yaw,
+            rotation: Quat::from_rotation_y(yaw).to_array(),
+            region: None,
+            labels: Vec::new(),
+            script: None,
+            script_data: None,
+            faction: None,
+            path: Vec::new(),
+            template: None,
+            crew: Vec::new(),
+            alarm: false,
+            association: None,
+            skirmish: None,
+            localized: None,
+        };
+        let mut interior = entity(
+            0xc73ad,
+            "HqInterior",
+            Vec3::new(3750.0, 450.0, -3840.0),
+            0.0,
+        );
+        interior.crew = vec![("a651ff78".into(), WHO.into())];
+        Records {
+            interior,
+            spot: entity(0xc73ae, "HerSpot", SPOT, 0.58),
+            labels: vec![name_hash("Human")],
+        }
+    }
+
+    // A talk in the PMC HQ (play of 2026-12-29): Fiona, out of her seat for
+    // it, came in as a soldier with her template's pistol and shot at her;
+    // seated again she was a passenger of the building besides, put at its
+    // origin each step and at her desk each frame, her icon with her.
+    #[test]
+    fn the_hqs_starter_stands_unarmed_for_a_talk_and_then_stays_at_her_seat() {
+        let mut templates = Templates::default();
+        let info = m2_engine::world::TemplateInfo {
+            model: Some(1),
+            vehicle: None,
+            engine: None,
+            person: true,
+            human: true,
+        };
+        templates.by_name.insert(WHO.to_ascii_lowercase(), info);
+        let seen = talk(templates, stand_ins()).unwrap();
+        assert_eq!(seen.stands, 1);
+        assert!(!seen.fights && !seen.armed, "{seen:?}");
+        assert_eq!(seen.shots, 0, "{seen:?}");
+        assert!(!seen.as_played, "{seen:?}");
+        assert!(seen.off_spot < 0.5, "{seen:?}");
+        assert!(seen.off_seat < 0.01, "{seen:?}");
+        assert!(seen.ok());
+    }
+
+    // The number the log of that play gave who shot at her is of one who
+    // came in at Fiona's spot for a talk facing 0, as `bring_scripted` has
+    // them, not facing as the spot does, as `stand_scripted` would.
+    #[test]
+    fn the_shooter_of_the_play_came_in_at_the_talks_spot_facing_no_way_of_its_own() {
+        let number = |facing: f32| {
+            let post = Brain::Post { facing };
+            Npc::new(0, &empty_rig(), SPOT, facing, post, Some(1)).shooter
+        };
+        assert_eq!(number(0.0), SHOOTER);
+        assert_ne!(number(0.58), SHOOTER);
+    }
+}
