@@ -27,6 +27,12 @@
 //! **Inferred:** it starts at her own velocity. The 360 gives a piece its
 //! parent's (0x8220A9A8), here the held gun's body, whose velocity was not
 //! read.
+//!
+//! **The port's own:** the 360 looks for a full clip once, as the reload is
+//! left; here it is looked for at every step out of a reload. The port's
+//! change of clip runs on its own timer, so one whose clip was broken off
+//! can still fill the gun a moment later, and a full gun, which cannot be
+//! reloaded, would stay without its magazine.
 
 use m2_engine::physics::SMALL_PIECE_FALL;
 use m2_math::glam::{Mat4, Vec3};
@@ -41,7 +47,7 @@ pub struct Gun {
     pub template: u32,
     /// Its magazine's model.
     pub magazine: u32,
-    /// Its clip has nothing more to take.
+    /// Its clip holds as many rounds as it takes.
     pub full: bool,
 }
 
@@ -127,6 +133,7 @@ impl Magazines {
                 }
             }
         }
+        // Looked for at every step, not once: the port's own (see above).
         if !reloading {
             self.in_hand = None;
             if g.full {

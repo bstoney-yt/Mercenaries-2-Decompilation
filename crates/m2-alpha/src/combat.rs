@@ -1351,19 +1351,26 @@ impl Arsenal {
         points: (Vec3, Option<Case>),
         rig: Option<&Rig>,
     ) {
-        let w = Some(self.hold(name == "mgl", model, points, rig));
-        match name {
-            "ak47" => self.rifle = w,
-            "rpg" => self.rpg = w,
-            "rocket" => self.rocket = w,
-            "grenade" => self.grenade = w,
-            "mgl" => self.launcher = w,
-            "40mm" => self.round = w,
-            "m4" => self.carbine = w,
-            "detonator" => self.designator = w,
-            "bullpup" => self.bullpup = w,
-            _ => {}
+        let w = self.hold(name == "mgl", model, points, rig);
+        if let Some(place) = self.named(name) {
+            *place = Some(w);
         }
+    }
+
+    /// Where the weapon added as `name` ([`Self::add`]) is kept.
+    fn named(&mut self, name: &str) -> Option<&mut Option<WeaponModel>> {
+        Some(match name {
+            "ak47" => &mut self.rifle,
+            "rpg" => &mut self.rpg,
+            "rocket" => &mut self.rocket,
+            "grenade" => &mut self.grenade,
+            "mgl" => &mut self.launcher,
+            "40mm" => &mut self.round,
+            "m4" => &mut self.carbine,
+            "detonator" => &mut self.designator,
+            "bullpup" => &mut self.bullpup,
+            _ => return None,
+        })
     }
 
     /// Adds the hand weapon whose model name hashes to `hash`.
@@ -1383,8 +1390,7 @@ impl Arsenal {
     /// `name` ([`Self::add`]) or of model `hash` ([`Self::add_model`]).
     pub fn set_round(&mut self, name: Option<&str>, hash: Option<u32>, round: Vec<bool>) {
         let w = match (name, hash) {
-            (Some("rpg"), _) => self.rpg.as_mut(),
-            (Some("mgl"), _) => self.launcher.as_mut(),
+            (Some(n), _) => self.named(n).and_then(|w| w.as_mut()),
             (_, Some(h)) => self.by_model.get_mut(&h),
             _ => None,
         };
@@ -4777,7 +4783,8 @@ impl Combat {
             Some(crate::magazine::Gun {
                 template,
                 magazine: *f.arsenal.magazines.get(&template)?,
-                full: r.is_some_and(|r| r.clip >= gun.clip.max(1) || (r.clip > 0 && r.stored == 0)),
+                // From the 360 code (0x82280FF8): just its clip's size.
+                full: r.is_some_and(|r| r.clip == gun.clip.max(1)),
             })
         });
         let thrown = || {
@@ -16552,7 +16559,11 @@ pub(crate) mod tests {
             };
             let mut physics = Physics::new();
             let mut people = People::default();
-            let mut step = |event: &str| {
+            let mut step = |event: &str, broken_off: Option<Rounds>| {
+                if let Some(r) = broken_off {
+                    player.reloading = None;
+                    combat.rifle_rounds = r;
+                }
                 let (_, rig) = player.model.as_mut().unwrap();
                 rig.posted.push(event.to_owned());
                 let mut field = Field {
@@ -16568,7 +16579,7 @@ pub(crate) mod tests {
                 let shows = (m.is_out(Some(GUN)), m.in_hand(), m.falling().len());
                 (shows, m.falling().first().copied())
             };
-            let (shows, fell) = step("weaponejectmag");
+            let (shows, fell) = step("weaponejectmag", None);
             assert_eq!(shows, (linked, None, usize::from(linked)));
             let from = Vec3::new(3.0, 1.0, 5.0);
             if let Some(fell) = fell {
@@ -16577,17 +16588,28 @@ pub(crate) mod tests {
                 assert!((at.with_y(1.0) - from).length() < 1e-3, "{at}");
             }
             let new = linked.then_some(77);
-            let (shows, fell) = step("weaponcreatemag");
+            let (shows, fell) = step("weaponcreatemag", None);
             assert_eq!(shows, (linked, new, usize::from(linked)));
             if let Some(fell) = fell {
                 let went = fell.at.w_axis.x - from.x;
                 assert!((went - 4.0 / 60.0).abs() < 1e-3, "at her speed: {went}");
             }
             assert_eq!(
-                step("weapondestroymag").0,
+                step("weapondestroymag", None).0,
                 (linked, None, usize::from(linked))
             );
-            assert_eq!(step("weaponshowmag").0, (false, None, usize::from(linked)));
+            assert_eq!(
+                step("weaponshowmag", None).0,
+                (false, None, usize::from(linked))
+            );
+            // Broken off, it is in again only with a clip of just its size
+            // (0x82280FF8): not with the last few rounds, none to spare.
+            let size = Rifle::default().clip;
+            step("weaponejectmag", None);
+            let few = Rounds { clip: 5, stored: 0 };
+            assert_eq!(step("", Some(few)).0.0, linked);
+            let full = Rounds { clip: size, ..few };
+            assert!(!step("", Some(full)).0.0);
         }
     }
 
