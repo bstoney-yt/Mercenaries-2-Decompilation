@@ -542,6 +542,7 @@ fn get_up(game: &mut Game, guid: u32, r: &mut Running, dt: f32) -> Status {
     };
     let n = &mut people.npcs[who];
     if r.boards != Boards::Bench && !n.seated_at_use() {
+        // One still on their way to it does not go on ([`crate::npc::Npc::leave_use`]).
         n.leave_use();
         return Status::Failed("they are in no seat");
     }
@@ -801,6 +802,28 @@ mod tests {
         assert!(!man(&play).0);
         o.give(MAN, Order::Face(Aim::Place([0.0, 0.0, 9.0])));
         assert_eq!(run(&mut o, &mut play, 5.0), [(MAN, true)]);
+    }
+
+    /// `Exit` to one still on their way to the chair: it fails, as they are
+    /// in no seat, and they do not go on to sit down.
+    #[test]
+    fn exit_on_the_way_to_a_chair_ends_the_walk() {
+        let mut o = Orders::default();
+        let mut play = by_a_layers_chair();
+        // Out of the entrance's reach, so that they have to walk.
+        play.0.scene.people.npcs[0].character.position = Vec3::X * -6.0;
+        o.give(MAN, ON);
+        assert_eq!(run(&mut o, &mut play, 0.2), []);
+        let man = |play: &(Game, Mission, Fleet)| {
+            let n = &play.0.scene.people.npcs[0];
+            (n.using().is_some(), n.seated_at_use())
+        };
+        assert_eq!(man(&play), (true, false), "on his way");
+        o.give(MAN, Order::Exit);
+        assert_eq!(run(&mut o, &mut play, 0.1), [(MAN, false)]);
+        assert_eq!(man(&play), (false, false));
+        run(&mut o, &mut play, 10.0);
+        assert_eq!(man(&play), (false, false), "he went on to sit");
     }
 
     /// `Exit` fails for one on their feet, and for one still in the seat

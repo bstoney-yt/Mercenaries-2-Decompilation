@@ -22,6 +22,9 @@ running original.
 | He too sits until then | the script would have no use for `Exit` otherwise; what his mind plans for the role was not read | Inferred |
 | `Exit` becomes `HumanExit`: it asks for the way out of whatever seat he is in, is done once he is in none, and fails after 5.0 s | 0x822B2C80, 0x822B2CF8, 0x820BAF84 | Recovered code |
 | `Exit` on foot fails | no plan has a step for it | Inferred |
+| An AI works on the front one of its goals; a new one goes behind it, and `Force` first empties the queue. The port does the same (`m2_game::goal_queue`) | 0x822CEF18, 0x822CEE48, [lua-goals](../lua-goals-event-queues-and-object-filters.md) | Recovered code |
+| OilCon003's `Exit` has no `Force`: given while he still walks to the bench, it waits until he is seated, and then gets him up | vz_6714053c, lines 136-146, and the row above | Inferred |
+| So an `Exit` with `Force` to one still walking to the seat ends the walk | the row above; what becomes of the running task was not read | Inferred |
 | `Face` and `Speak` fail for one seated | [lua-goals](../lua-goals-event-queues-and-object-filters.md) | as given there |
 
 ## Port before
@@ -69,7 +72,11 @@ node, with a `UseDistance` of 1.0 m.
   there, and now can. That things call people over is recovered code
   (0x822F96B8, 0x82400440; `m2_engine::social_use`).
 - An order that fails says why in the log, and so does a thing with no seat for
-  the one it calls.
+  the one it calls. So does one put out of a seat they were ordered to: hit,
+  alarmed, held, fleeing, knocked down, or the chair gone. (Not one killed or
+  taken out of play in the seat.)
+- `Exit` with `Force` to one still on their way to a seat ends the walk, and
+  fails. Before, they went on and sat down. Without `Force` it waits, as above.
 - A sit the scripts ordered has no end of its own. One a bench called over
   itself ends as before.
 - `Face` and `Speak` fail for one sitting by order, as in a vehicle. They
@@ -91,6 +98,8 @@ touched.
   the thing's own time is up, as before. The original's planner would put
   `HumanExit` first (inferred from the task table). No script found does this.
 - As for the island's benches: he gets up if alarmed, held or hit.
+- `Exit` ends the walk of one a bench called over by itself too. Five scripts give
+  an `Exit`; whether any meets such a person was not looked at.
 
 ## Open
 
