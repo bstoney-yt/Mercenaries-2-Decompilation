@@ -654,7 +654,7 @@ fn parts_left(game: &crate::game::Game, key: StaticKey, template: u32) -> Option
 }
 
 /// Where `key` stands and its model's box, once its model has loaded.
-pub(crate) fn placed_box(game: &crate::game::Game, key: StaticKey) -> Option<(Mat4, (Vec3, Vec3))> {
+fn placed_box(game: &crate::game::Game, key: StaticKey) -> Option<(Mat4, (Vec3, Vec3))> {
     match key {
         StaticKey::Object(i) => {
             let world = game.scene.world.as_ref()?;

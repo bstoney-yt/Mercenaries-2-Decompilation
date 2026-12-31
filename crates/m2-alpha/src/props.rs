@@ -2793,7 +2793,7 @@ impl Props {
         {
             return;
         }
-        // A body of its own is made again as it now stands.
+        // A body of its own is made again where it has got to.
         if body {
             self.drop_bodies(physics, entity);
         }
@@ -2947,6 +2947,18 @@ impl Props {
             Mat4::from_rotation_translation(p.rotation, p.position),
             m.gpu.bounds,
         ))
+    }
+
+    /// [`placed_bounds`](Self::placed_bounds), but where `entity` has got
+    /// to: one pushed, thrown or lifted in one piece is where its body is.
+    pub fn bounds_now(&self, physics: &Physics, entity: u32) -> Option<(Mat4, (Vec3, Vec3))> {
+        let (placed, bounds) = self.placed_bounds(entity)?;
+        let moved = (|| {
+            let body = *self.knocked.get(&entity)?.first()?;
+            let loose = self.loose(entity).filter(|l| !l.breaks)?;
+            Some(physics.debris_place(body)? * loose.pieces.first()?.from_model)
+        })();
+        Some((moved.unwrap_or(placed), bounds))
     }
 
     /// The other shown props whose boxes meet `entity`'s (the gate test
@@ -6419,6 +6431,13 @@ mod tests {
         assert!(turned(&props, 6) && corner(&mut physics, 20.0));
         assert!(props.as_body.contains(&6) && props.knocked.contains_key(&6));
         assert!(!physics.has_static(StaticKey::Entity(6)));
+        // Pushed off since, it is turned where it has got to.
+        let pushed = at + Vec3::X * 20.0;
+        physics.move_debris(props.knocked[&6][0], Mat4::from_translation(pushed));
+        props.turn(&mut physics, 6, yaw);
+        assert!(props.shown[&6].position.distance(pushed) < 1e-3);
+        assert!(turned(&props, 6) && corner(&mut physics, 40.0));
+        assert!(!corner(&mut physics, 20.0));
         // One without collision up gets none by it.
         props.show_for_test(7, Vec3::X * 40.0);
         props.turn(&mut physics, 7, yaw);

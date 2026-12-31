@@ -1050,8 +1050,9 @@ pub struct ContextAction {
     /// The prompt's text id (`[ContextAction.Exit]`).
     pub text: String,
     /// How near she must be to be offered it, metres. From the 360 code
-    /// (`ContextAction_UpdatePrompts`, 0x82207538): 0 or more is a sphere
-    /// of that radius about the object's place; less than 0 is the
+    /// (`ContextAction_UpdatePrompts`, 0x82207538): 0 or more is that far
+    /// from the object's place, in all three axes or, when 0x824675F0
+    /// answers yes, flat; less than 0 is the
     /// object's model's box grown by that much on every side, turned with
     /// the object. The munitions (an oil tank, a bomb, a pile of cash)
     /// give -3, the only such calls (from the scripts).

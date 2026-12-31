@@ -1514,6 +1514,18 @@ impl World {
         self.physics.debris_place(id).map(|m| m.w_axis.truncate())
     }
 
+    /// Where placed object `i` stands now: as authored, or, once a loose
+    /// body in one piece, where that has taken it.
+    pub fn object_place(&self, i: usize) -> Option<Mat4> {
+        let o = self.index.objects.get(i)?;
+        let moved = (|| {
+            let body = *self.knocked.get(&i)?.first()?;
+            let loose = self.loose.get(&o.model).filter(|l| !l.breaks)?;
+            Some(self.physics.debris_place(body)? * loose.pieces.first()?.from_model)
+        })();
+        Some(moved.unwrap_or_else(|| Mat4::from_rotation_translation(o.rotation, o.position)))
+    }
+
     /// Placed object `i`'s model, once loaded.
     /// The placed object entity `e` places, by index.
     pub fn object_of_entity(&self, e: u32) -> Option<usize> {
@@ -4877,6 +4889,38 @@ mod tests {
         let near = |half: f32| knocked_within(&knocked, &physics, Vec3::ZERO, 6.0, |_| half);
         assert_eq!(near(0.0), [2, 7]);
         assert_eq!(near(15.0), [2, 7, 9]);
+    }
+
+    // An object that is a body of its own is where that has been moved to,
+    // by its model's origin rather than the body's.
+    #[test]
+    fn a_moved_objects_place_is_its_bodys() {
+        let at = Vec3::new(5.0, 1.0, 0.0);
+        let mut index = WorldIndex::default();
+        index.objects.push(crate::world::ObjectPlacement {
+            entity: 9,
+            model: 3,
+            position: at,
+            rotation: Quat::IDENTITY,
+            named: false,
+            fade: None,
+            template: 0,
+        });
+        let mut world = World::by_hand(index).unwrap();
+        let place = |w: &World| w.object_place(0).unwrap();
+        assert_eq!(place(&world), Mat4::from_translation(at));
+        let mut block = crate::LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), 100.0);
+        block.from_model = Mat4::from_translation(-Vec3::Y);
+        world.loose.insert(3, Arc::new(Loose::single(block)));
+        assert_eq!(world.raise_bodies([0]), 1);
+        let same = |a: Mat4, b: Mat4| a.abs_diff_eq(b, 1e-4);
+        assert!(same(place(&world), Mat4::from_translation(at)));
+        let to = Mat4::from_rotation_translation(Quat::from_rotation_y(1.0), Vec3::X * 20.0);
+        let body = world.knocked[&0][0];
+        world.physics.move_debris(body, to);
+        let want = to * Mat4::from_translation(-Vec3::Y);
+        assert!(same(place(&world), want), "{}", place(&world));
+        assert!(world.object_place(1).is_none());
     }
 
     // The standing objects are made bodies in the same order from two maps

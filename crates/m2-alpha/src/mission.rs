@@ -7261,33 +7261,44 @@ fn nearest_context(
             let p = Vec3::from(pos.as_ref()?.to_owned());
             let flat = p.with_y(0.0).distance(at.with_y(0.0));
             let about = |reach: f32| flat <= reach && (p.y - at.y).abs() <= CONTEXT_RISE;
-            let near = match (*reach < 0.0).then(|| boxes(*g)) {
-                None => about(*reach),
+            let (near, off) = match (*reach < 0.0).then(|| boxes(*g)) {
+                None => (about(*reach), flat),
                 Some(Some((place, (lo, hi)))) => {
                     let local = place.inverse().transform_point3(at);
-                    local.cmpge(lo + *reach).all() && local.cmple(hi - *reach).all()
+                    let within = local.cmpge(lo + *reach).all() && local.cmple(hi - *reach).all();
+                    let origin = place.w_axis.truncate();
+                    (within, origin.with_y(at.y).distance(at))
                 }
-                Some(None) => about(CONTEXT_REACH),
+                Some(None) => (about(CONTEXT_REACH), flat),
             };
-            near.then_some((flat, g, text))
+            near.then_some((off, g, text))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, &g, text)| (g, text.clone()))
 }
 
-/// Where the scripts' object `g` stands and its model's box: a prop, a
-/// vehicle or one of the island's own objects; `None` for anything else,
-/// or while its model is not there.
+/// Where the scripts' object `g` is now (one pushed off its spot, where it
+/// has got to) and its model's box: a prop, a vehicle or one of the
+/// island's own objects; `None` for anything else, or while its model is
+/// not there.
 fn object_box(game: &Game, g: u32) -> Option<(Mat4, (Vec3, Vec3))> {
-    if let Some(shown) = game.scene.props.placed_bounds(g) {
+    let world = game.scene.world.as_ref()?;
+    let props = &game.scene.props;
+    if let Some(shown) = props.bounds_now(&world.physics, g) {
         return Some(shown);
     }
-    let world = game.scene.world.as_ref()?;
     if let Some(v) = game.scene.vehicles.iter().find(|v| v.guid == Some(g)) {
         return Some((world.physics.vehicle_transform(v.id?)?, v.model.bounds));
     }
     let object = world.object_of_entity(g)?;
-    crate::breakables::placed_box(game, StaticKey::Object(object))
+    // Put up as a prop (some of its parts broken), it is that.
+    let adopted = props.bounds_now(&world.physics, crate::destruct::key(object));
+    adopted.or_else(|| {
+        Some((
+            world.object_place(object)?,
+            world.object_model(object)?.bounds,
+        ))
+    })
 }
 
 /// A scripts' helicopter with its own pilot that an action objective's
@@ -17934,10 +17945,58 @@ mod tests {
         assert_eq!(p.position, Vec3::ONE);
     }
 
+    /// A munition pushed off its spot takes its prompt with it.
+    #[test]
+    fn a_moved_props_action_is_offered_where_it_has_got_to() {
+        let mut game = test_game();
+        let mut world = m2_engine::World::by_hand(Default::default()).unwrap();
+        let guid = m2_game::api::FIRST_SPAWNED + 5;
+        let was = Vec3::new(10.0, 1.0, 0.0);
+        (game.scene.props).show_body_for_test(&mut world.physics, guid, was);
+        let moved = was + Vec3::X * 20.0;
+        let (_, ids) = game.scene.props.as_bodies().next().expect("a body");
+        let body = ids[0];
+        let quarter = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        (world.physics).move_debris(body, Mat4::from_rotation_translation(quarter, moved));
+        game.scene.world = Some(world);
+        let (place, _) = super::object_box(&game, guid).expect("shown");
+        let to = Mat4::from_rotation_translation(quarter, moved);
+        assert!(place.abs_diff_eq(to, 1e-4), "{place}");
+        let actions = vec![(guid, Some(moved.to_array()), "Tag".to_owned(), -3.0)];
+        let by = |at: Vec3| nearest_context(&actions, |g| object_box(&game, g), at).is_some();
+        assert!(by(moved + Vec3::Z * 2.9));
+        assert!(!by(was));
+    }
+
+    /// An island object put up as a prop has the prop's box.
+    #[test]
+    fn an_island_object_put_up_as_a_prop_has_its_box() {
+        let mut game = test_game();
+        let at = Vec3::new(4.0, 0.0, 2.0);
+        let mut index = m2_engine::WorldIndex::default();
+        index.objects.push(m2_engine::world::ObjectPlacement {
+            entity: 77,
+            model: 0,
+            position: at,
+            rotation: Quat::IDENTITY,
+            named: false,
+            fade: None,
+            template: 0,
+        });
+        game.scene.world = Some(m2_engine::World::by_hand(index).unwrap());
+        assert!(super::object_box(&game, 77).is_none(), "no model yet");
+        let bounds = (Vec3::NEG_ONE, Vec3::splat(2.0));
+        let key = crate::destruct::key(0);
+        game.scene.props.show_box_for_test(key, at, 0, bounds);
+        let (place, found) = super::object_box(&game, 77).expect("shown");
+        assert_eq!((place.w_axis.truncate(), found), (at, bounds));
+    }
+
     /// The box is that of the prop as it stands in play.
     #[test]
     fn a_props_box_is_found_for_its_action() {
         let mut game = test_game();
+        game.scene.world = Some(m2_engine::World::by_hand(Default::default()).unwrap());
         let (at, bounds) = (Vec3::new(1.0, 2.0, 3.0), (Vec3::NEG_ONE, Vec3::splat(2.0)));
         game.scene.props.show_box_for_test(7, at, 0, bounds);
         let (place, found) = super::object_box(&game, 7).expect("shown");
