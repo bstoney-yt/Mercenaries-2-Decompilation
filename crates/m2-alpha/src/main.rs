@@ -405,6 +405,9 @@ struct Options {
     /// `--gunner-wander-check`: how far apart a crewed gun truck's rounds
     /// at her go ([`gunner_wander_check`]).
     gunner_wander_check: bool,
+    /// `--starter-talk-check`: the HQ's starter through a talk and back to
+    /// her seat ([`mission::starter_check`]).
+    starter_talk_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -1258,6 +1261,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--mounted-gun-check" => o.mounted_gun_check = true,
             "--vehicle-round-check" => o.vehicle_round_check = true,
             "--gunner-wander-check" => o.gunner_wander_check = true,
+            "--starter-talk-check" => o.starter_talk_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
@@ -2648,6 +2652,13 @@ fn run(
             anyhow::bail!("--gunner-wander-check needs the game (--install)");
         };
         let pass = gunner_wander_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.starter_talk_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--starter-talk-check needs the game (--install)");
+        };
+        let pass = mission::starter_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.fanfare_check {
