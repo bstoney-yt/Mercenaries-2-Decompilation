@@ -169,6 +169,7 @@ mod social;
 mod soldier_round_check;
 mod sound;
 mod spans;
+mod spawn_fade_check;
 mod spawn_log;
 mod spray_check;
 mod stack;
@@ -681,6 +682,9 @@ struct Options {
     /// `--passers-by-check` with `--mission`: people walk a city street
     /// ([`passers_by_check`]).
     passers_by_check: bool,
+    /// `--spawn-fade-check` with `--mission`: traffic comes up over its
+    /// time ([`spawn_fade_check`]).
+    spawn_fade_check: bool,
     /// `--walk-check`: steps lost with the stick held ([`walk_check`]).
     walk_check: bool,
     /// `--knock-nearest <s>` with `--screenshot` on foot: that many
@@ -1744,6 +1748,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--low-roof-check" => o.low_roof_check = true,
             "--drown-check" => o.drown_check = true,
             "--passers-by-check" => o.passers_by_check = true,
+            "--spawn-fade-check" => o.spawn_fade_check = true,
             "--walk-check" => o.walk_check = true,
             "--walk-seconds" => o.walk_seconds = Some(value()?.parse()?),
             "--part-destroy-check" => {
@@ -4635,6 +4640,16 @@ fn screenshot_scene(
             game.step(intent, tick);
             i += 1;
             if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
+    } else if options.spawn_fade_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        spawn_fade_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(spawn_fade_check::EVERY) {
                 render(&mut backend, game, fov, aspect, None)?;
             }
             Ok(())

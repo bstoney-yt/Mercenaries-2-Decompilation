@@ -1864,6 +1864,9 @@ const FACE_KEPT: u64 = 600;
 pub struct Scene {
     /// Photo mode hides her body ([`crate::photo`]); nothing else reads it.
     pub hide_player: bool,
+    /// The opacity each vehicle and its riders were last drawn with, while
+    /// a check asks ([`crate::spawn_fade_check`]).
+    pub drawn_opacity: Option<crate::spawn_fade_check::Drawn>,
     /// How many times [`Self::update`] has brought the streaming up to
     /// date (once a frame), for the scripts' `WaitForStreaming`.
     pub updates: u32,
@@ -3311,6 +3314,7 @@ impl Scene {
             install: None,
             requests: crate::requests::Requests::default(),
             vehicle_wakes: HashMap::new(),
+            drawn_opacity: None,
             woken: Vec::new(),
             vehicle_sleep: Vec::new(),
             vehicle_level: Vec::new(),
@@ -5220,6 +5224,11 @@ impl Scene {
                 }
                 let within = (Vec3::ZERO, reach(&v.spec.rest, v.spec.bounds));
                 lines.extend(pulled("vehicle part", i as u64, at, &nodes, within));
+                if let Some(drawn) = &mut self.drawn_opacity
+                    && !v.model.is_unloaded()
+                {
+                    drawn.insert(i, (v.model.tint[3], None));
+                }
                 v.model.draw_posed(backend, queue, at, &nodes, &[])?;
                 // Its mounted weapons' own models at their hardpoints, on
                 // its posed nodes, so they turn with its turret and rings
@@ -5503,6 +5512,12 @@ impl Scene {
                 (Vec3::ZERO, 0.0),
             ));
             queue.place("rider", i as u64, &[r.frame]);
+            if let Some(drawn) = &mut self.drawn_opacity
+                && r.prop.is_none()
+                && let Some(d) = drawn.get_mut(&r.vehicle)
+            {
+                d.1 = Some(k.model.tint[3]);
+            }
             k.model
                 .draw_posed_as(backend, queue, r.frame, &nodes, &skin, outfit)?;
         }

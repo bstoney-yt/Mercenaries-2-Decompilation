@@ -197,6 +197,12 @@ impl Traffic {
         self.points.contains_key(&entity)
     }
 
+    /// Whether the vehicles for `entity` are sent by a live spawner, not a
+    /// layer's own boat standing on its patrol.
+    pub fn sends(&self, entity: u32) -> bool {
+        self.points.get(&entity).is_some_and(|t| !t.placed)
+    }
+
     fn index(&mut self, index: &WorldIndex) {
         if self.indexed {
             return;
