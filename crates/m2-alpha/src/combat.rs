@@ -14848,6 +14848,71 @@ pub(crate) mod tests {
         assert_eq!((s.round, s.kind), (1.0, m2_assets::name_hash("MeleeBash")));
     }
 
+    /// A wall and a vehicle both within a blow's reach, one behind the
+    /// other: the blow is heard as the nearer, and what it strikes of the
+    /// world is the nearer too. That one thing is struck is the port's own:
+    /// the 360 strikes each object its box query returns (0x8222B1A0).
+    #[test]
+    fn a_bash_is_heard_as_the_nearer_of_a_wall_and_a_vehicle() {
+        let wall = StaticKey::Entity(7);
+        let reach = box_reach(&m2_engine::melee::HIGH);
+        let dt = 1.0 / 60.0;
+        for (wall_at, vehicle_at, struck, key) in [
+            (0.6, 1.0, Struck::Static(Some(wall), 0), Some(wall)),
+            (1.0, 0.6, Struck::Vehicle(0), None),
+        ] {
+            let mut physics = ground();
+            let mut player = Player::new(0.0, 0.0, 0.0, None);
+            let mut people = People::default();
+            for _ in 0..3 {
+                player.update(&physics, Default::default(), dt);
+            }
+            assert!(player.landed);
+            let feet = player.character.position;
+            let chest = feet + Vec3::Y * m2_engine::melee::HIGH.middle.y;
+            // A hull 0.2 m deep, to have room for a wall behind it.
+            let mut v = crate::scene::tests::parked(None, None);
+            v.spec.hull = (Vec3::new(-1.5, 0.0, -0.1), Vec3::new(1.5, 2.0, 0.1));
+            v.spec.bounds = v.spec.hull;
+            let id = physics.add_vehicle(&v.spec, feet + Vec3::Z * vehicle_at, 0.0);
+            v.id = Some(id);
+            physics.step(dt);
+            let hit = physics.cast_ray_vehicle(chest, Vec3::Z, reach, None);
+            assert!(matches!(hit, Some((_, Some(i))) if i == id), "{hit:?}");
+            physics.add_static(
+                wall,
+                &m2_engine::CollisionShape::cuboid(Vec3::new(1.5, 2.0, 0.05)),
+                feet + Vec3::Z * wall_at,
+                Quat::IDENTITY,
+            );
+            physics.step(dt);
+            // Both are within the blow's reach.
+            let past = physics.cast_ray_vehicle(chest, Vec3::Z, reach, Some(id));
+            assert!(matches!(past, Some((_, None))), "{past:?}");
+            let mut vehicles = vec![v];
+            let mut combat = Combat::default();
+            combat.step(
+                &mut Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &Arsenal::default(),
+                    explosives: &mut [],
+                },
+                Trigger {
+                    melee: true,
+                    ..Trigger::default()
+                },
+                dt,
+            );
+            let heard: Vec<_> = combat.blows.iter().map(|b| b.struck).collect();
+            assert_eq!(heard, [struck], "wall {wall_at}, vehicle {vehicle_at}");
+            let keys: Vec<_> = combat.struck.iter().map(|s| s.key).collect();
+            assert_eq!(keys, [key], "wall {wall_at}, vehicle {vehicle_at}");
+        }
+    }
+
     // With the damage table, a blow hurts by the row's `MeleeBash` cell:
     // a `Human` takes a thousand times it (one blow drops him), a boss's
     // row (`cab45462`) nothing.
