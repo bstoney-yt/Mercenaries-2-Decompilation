@@ -1382,15 +1382,15 @@ impl Props {
         m.gpu.hardpoints = Arc::new(vec![(1, Mat4::IDENTITY), hardpoint]);
     }
 
-    /// Tests: `entity` shown at `at` with a model that draws something, its
-    /// box `half` to each side.
+    /// Tests: `entity` shown at `at` with a model that draws something,
+    /// `bounds` its box.
     #[cfg(test)]
     pub(crate) fn show_drawn_for_test(
         &mut self,
         backend: &mut dyn RenderBackend,
         entity: u32,
         at: Vec3,
-        half: f32,
+        bounds: (Vec3, Vec3),
     ) {
         self.show_for_test(entity, at);
         let model = self.shown[&entity].model;
@@ -1399,7 +1399,7 @@ impl Props {
         };
         let cpu = m2_engine::osprey::model();
         m.gpu = GpuModel::upload(backend, &mut MaterialCache::new(), &cpu).unwrap();
-        m.gpu.bounds = (Vec3::splat(-half), Vec3::splat(half));
+        m.gpu.bounds = bounds;
     }
 
     /// Tests: `entity` is one of `template`.
@@ -4725,7 +4725,7 @@ impl Props {
             let centre = p.position + p.rotation * ((lo + hi) * 0.5);
             let radius = size * 0.5;
             if centre.distance_squared(eye) > reach * reach
-                || !(frustum.sees(centre, radius) || casters.reach(centre, radius))
+                || !(frustum.sees(centre, radius) || casters.reach(centre, radius, p.position.y))
             {
                 continue;
             }
@@ -4870,7 +4870,7 @@ impl Props {
             let centre = at.transform_point3((lo + hi) * 0.5);
             // Its weapon stands out of its box: seen by twice its radius.
             if centre.distance(eye) > (size * PROP_SIZES).min(limit)
-                || !(frustum.sees(centre, size) || casters.reach(centre, size))
+                || !(frustum.sees(centre, size) || casters.reach(centre, size, at.w_axis.y))
             {
                 continue;
             }
@@ -5370,6 +5370,24 @@ mod tests {
             let found = props.linked_weapons(&physics, &arms, v.eye(), look, 200.0);
             assert_eq!(found.len(), drawn, "the light going {sun} in x");
         }
+        // Hung 10 m under its origin, by that one's height: 16 m down, not
+        // the 6 its middle would give it.
+        let model = props.shown[&1].model;
+        let boxed = |props: &mut Props, lo: Vec3| {
+            let m = props.models.get_mut(&model).unwrap().as_mut().unwrap();
+            std::mem::replace(&mut m.gpu.bounds, (lo, lo + Vec3::ONE)).0
+        };
+        let lo = boxed(&mut props, Vec3::new(-0.5, -10.5, -0.5));
+        let eye = at + Vec3::new(20.0, -10.0, 10.0);
+        let mut v = m2_render::View::perspective(eye, Vec3::NEG_Z, 1.0, 1.0, 0.1, 500.0);
+        v.lighting.sun_direction = Vec3::new(1.0, -1.0, 0.0);
+        let look = Frustum::from_view_proj(v.projection * v.view);
+        let casters = Casters::of(&v, at.y - 2.5);
+        let (middle, size) = (at - Vec3::Y * 10.0, 3f32.sqrt());
+        assert!(!look.sees(middle, size) && !casters.reach(middle, size, middle.y));
+        let found = props.linked_weapons(&physics, &arms, eye, (&look, &casters), 200.0);
+        assert_eq!(found.len(), 1);
+        boxed(&mut props, lo);
         // Nobody at it; the crate has none, the far one is out of reach.
         let place = Mat4::from_translation(at);
         assert_eq!(seen(&props, &physics), [(1, 0, 0xbb03, place * up)]);

@@ -1259,7 +1259,7 @@ fn turning_past_what_casts_into_view_keeps_its_shadow() {
             b.end_frame().unwrap();
             b.read_pixels().unwrap()
         };
-        let takes = |at: Vec3| seen.sees(at, radius) || casters.reach(at, radius);
+        let takes = |at: Vec3| seen.sees(at, radius) || casters.reach(at, radius, at.y);
         let all = frame(&|_| true);
         assert!(all == frame(&takes), "step {step}: the pictures differ");
         lost += usize::from(all != frame(&|at| seen.sees(at, radius)));
@@ -1979,7 +1979,7 @@ fn casters_cost_at_1080p() {
                 b.draw(&draw(vb, ib, 1, ground)).unwrap();
                 for &(at, half, draws) in &things {
                     let radius = half * 1.75;
-                    if !seen.sees(at, radius) && !casters.reach(at, radius) {
+                    if !seen.sees(at, radius) && !casters.reach(at, radius, at.y) {
                         continue;
                     }
                     for k in 0..draws {
