@@ -312,6 +312,9 @@ m2-alpha [options]
                          hers fly from five guns, against their data
                          (soldier-round-check: PASS/FAIL lines and a RESULT
                          line)
+  --radio-song-check     no world, no pictures: a radio in reach plays a song
+                         over each state the game's scripts let it take over
+                         from (radio-song-check: PASS or FAIL)
   --vehicle-round-check  no window, no world: how fast several vehicles' shells
                          and rockets fly, fired by her and by an AI gunner
                          (vehicle-round-check: PASS/FAIL lines and a RESULT

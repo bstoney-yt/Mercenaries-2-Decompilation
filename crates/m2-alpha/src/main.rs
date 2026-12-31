@@ -892,6 +892,9 @@ struct Options {
     /// then a helicopter set down on the sea, each held past its
     /// `Buoyancy` delay; PASS when each sinks and she is put out.
     sink_check: bool,
+    /// `--radio-song-check`: a radio in reach plays over each state of the
+    /// score the game's scripts allow ([`mission::radio_song_check`]).
+    radio_song_check: bool,
     /// `--walk-over-check`: pickups walked over ([`walk_over_check`]).
     walk_over_check: bool,
     /// `--roof-check`: a car is laid on its roof near her and left
@@ -1417,6 +1420,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 );
             }
             "--camera-check" => o.camera_check = Some(value()?),
+            "--radio-song-check" => o.radio_song_check = true,
             "--seated" => o.seated = true,
             "--board" => o.board = true,
             // Needs no `--drive`: it runs where `--board` does.
@@ -2627,6 +2631,13 @@ fn run(
             anyhow::bail!("--beam-check needs the game (--install)");
         };
         let pass = beam_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.radio_song_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--radio-song-check needs the game (--install)");
+        };
+        let pass = mission::radio_song_check::run(install);
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.round_check {
