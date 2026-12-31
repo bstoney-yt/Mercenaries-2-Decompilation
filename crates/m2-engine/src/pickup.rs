@@ -8,7 +8,7 @@
 //! the comments say what each holds, read off the crates' and pickups'
 //! values.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use m2_assets::{Layer, name_hash};
 
@@ -27,6 +27,10 @@ const ICON: u32 = 0xb6d6_0154;
 const EFFECT: u32 = 0x6235_349a;
 /// `Label`'s field: the label's name hash (`HeavySoldier`).
 const LABEL: u32 = 0xfd08_4cce;
+
+/// The `Soldier` object script, by module hash: its `OnDeath` leaves every
+/// third dead soldier's pickup (`m2_alpha::drops`).
+const SOLDIER_SCRIPT: u32 = 0x75e8_c74d;
 
 /// A pickup's `Type`: health (its amount health points), ammunition, or
 /// a weapon taken up.
@@ -118,6 +122,11 @@ pub struct Leavings {
     /// Each template's labels' name hashes: a dead soldier's pick what
     /// it leaves (`HeavySoldier`, `RocketSoldier`).
     pub labels: HashMap<u32, Vec<u32>>,
+    /// The templates whose `ObjectScript` is the `Soldier` script. From
+    /// the 360's data: 204 templates, every faction's soldiers and officers
+    /// among them; not `Civilian` or `Civ Casual (male)`, nor each person
+    /// named like a faction (`OC Executive`, `Allied Paratrooper`).
+    pub soldiers: HashSet<u32>,
 }
 
 pub fn read(db: &Layer<'_>) -> Leavings {
@@ -202,7 +211,15 @@ pub fn read(db: &Layer<'_>) -> Leavings {
                 (id, labels)
             })
             .collect(),
+        soldiers: soldiers(&db.hashes("ObjectScript")),
     }
+}
+
+/// Of each template's `ObjectScript` (`scripts`), those that run the
+/// `Soldier` script.
+fn soldiers(scripts: &HashMap<u32, u32>) -> HashSet<u32> {
+    let theirs = scripts.iter().filter(|(_, s)| **s == SOLDIER_SCRIPT);
+    theirs.map(|(id, _)| *id).collect()
 }
 
 /// Of a template's pickup records, the one that says what it is and its
@@ -216,6 +233,14 @@ fn deciding<R>(records: &[R], kind_of: impl Fn(&R) -> Option<u32>) -> Option<&R>
 
 #[cfg(test)]
 mod tests {
+
+    // Only the `Soldier` script makes a soldier of a template: not no
+    // script, nor another (a paratrooper's).
+    #[test]
+    fn soldiers_are_those_who_run_the_soldier_script() {
+        let scripts = HashMap::from([(1, SOLDIER_SCRIPT), (2, 0xee1b_0a30)]);
+        assert_eq!(soldiers(&scripts), HashSet::from([1]));
+    }
 
     // A vehicle takes a repair only while hurt, and ammunition always;
     // nothing else lying there is a vehicle's.

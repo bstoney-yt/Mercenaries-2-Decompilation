@@ -5736,6 +5736,10 @@ impl Combat {
         }
 
         let on_foot = f.player.landed && f.player.driving.is_none() && self.down <= 0.0;
+        // Staggering from a blast she uses none of her weapons, and a reload
+        // or anything else under way with them is cut short
+        // ([`crate::player::Player::staggers_long`]).
+        let on_foot = on_foot && !f.player.staggers_long();
         // At an emplaced gun: it fires, and nothing she carries.
         let on_foot = match self.manned {
             Some(_) if f.player.driving.is_none() && self.down <= 0.0 => {
@@ -20546,6 +20550,110 @@ pub(crate) mod tests {
         // one step later, bashes again.
         assert!(field.player.can_bash());
         assert!(combat.bash_in.is_none());
+    }
+
+    /// Staggering from a blast she uses no weapon: held down all through
+    /// it, fire, the bash and the grenade do nothing, and the reload it
+    /// cut short is not done. The stagger stays on her body. After it the
+    /// bash goes again.
+    #[test]
+    fn staggering_from_a_blast_she_uses_no_weapon() {
+        let (mut physics, mut player) = crate::player::tests::stagger_scene();
+        player.clips.bash = Some((3, 0.1));
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut vehicles = Vec::new();
+        let mut combat = Combat {
+            changing: Some(0.5),
+            ..Combat::default()
+        };
+        combat.rifle_rounds.clip = 5;
+        let (clip, left) = (combat.rifle_rounds.clip, combat.grenades);
+        let dt = 1.0 / 60.0;
+        let all = Trigger {
+            fire: true,
+            throw: true,
+            throw_held: true,
+            melee: true,
+            ..Trigger::default()
+        };
+        assert!(player.stagger(&crate::player::tests::blast(Vec3::Z), false));
+        let mut steps = 0;
+        loop {
+            combat.step(
+                &mut Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                },
+                all,
+                dt,
+            );
+            assert!(player.bashing.is_none() && player.grabbing.is_none());
+            assert!(player.throwing.is_none() && combat.changing.is_none());
+            assert_eq!((combat.rifle_rounds.clip, combat.grenades), (clip, left));
+            player.update(&physics, Default::default(), dt);
+            if player.driven.is_none() {
+                break;
+            }
+            steps += 1;
+            let rig = &player.model.as_ref().unwrap().1;
+            assert_eq!(rig.animator.current().map(|c| c.0), Some(5));
+            assert_eq!(rig.animator.upper(), None);
+        }
+        assert!(steps > 55, "{steps}");
+        let melee = Trigger {
+            melee: true,
+            ..Trigger::default()
+        };
+        combat.step(
+            &mut Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            },
+            melee,
+            dt,
+        );
+        assert!(player.bashing.is_some(), "free again");
+    }
+
+    /// Taking up or putting down someone she carries, her weapons and a
+    /// reload under way are as they were: only a blast's stagger holds
+    /// them back.
+    #[test]
+    fn a_carrys_clip_leaves_her_weapons_to_her() {
+        let (mut physics, mut player) = crate::player::tests::stagger_scene();
+        player.clips.bash = Some((3, 0.1));
+        assert!(player.start_driven(Some(3), false));
+        let mut combat = Combat {
+            changing: Some(0.5),
+            ..Combat::default()
+        };
+        let melee = Trigger {
+            melee: true,
+            ..Trigger::default()
+        };
+        combat.step(
+            &mut Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut People::default(),
+                vehicles: &mut Vec::new(),
+                arsenal: &Arsenal::default(),
+                explosives: &mut [],
+            },
+            melee,
+            1.0 / 60.0,
+        );
+        assert!(combat.changing.is_some(), "the reload goes on");
+        assert!(player.bashing.is_some(), "she bashes");
     }
 
     #[test]

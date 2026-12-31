@@ -227,9 +227,10 @@ frame by the player update 0x824386F0; it used to be misnamed
 **The port.** `flights.rs` `in_reach` is this test (3D, under
 max(`Radius`, 1 m) on foot; `Radius`^2 + 1/4 diagonal^2 from a vehicle),
 and `within_by` keeps at most 16 in the order the pickups were placed
-(taken to be the store's order: inferred), the first by the port's own
-rank (what she would take before what she would leave) and then by that
-order. It was a flat distance with a 2 m height band, the nearest first.
+(taken to be the store's order: inferred): what she walks over first, then
+a gun, as above, then (the port's own) what she would leave
+([pickups-walked-over.md](gaps/pickups-walked-over.md)). It was a flat
+distance with a 2 m height band, the nearest first.
 
 ### A vehicle driving over a pickup (`Pickup_VehicleTake`, 0x82290430)
 
