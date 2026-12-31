@@ -71,9 +71,10 @@ pub struct DrawCall {
     /// Multiplies the surface's colour and alpha (`[1.0; 4]`: as it is):
     /// a marker model's colour, as the scripts give it. With an alpha under
     /// one, an opaque or cut-out draw is seen through by that much, its
-    /// nearest surface alone and not what lies inside it: every such draw's
-    /// depth is laid first, with no colour, then their colour blended over
-    /// it on display values (from the 360 code: 0x821C4498 draws a model
+    /// nearest surface alone and not what lies inside it: its model's
+    /// depth is laid first, with no colour, then the model's colour blended
+    /// over it on display values, in its turn among the see-through draws
+    /// and after the water (from the 360 code: 0x821C4498 draws a model
     /// whose opacity is under one twice, 0x8256BBA8 the first with colour
     /// writes off and the second with depth writes off). It casts its
     /// shadow whole, at 0 too, where nothing else of it is drawn. A draw
@@ -719,6 +720,12 @@ pub trait RenderBackend {
     /// Stores matrices for this frame's draws: a skinned draw's bone
     /// palette, or an instanced draw's instance transforms.
     fn set_skin(&mut self, matrices: &[Mat4]) -> Result<SkinHandle, BackendError>;
+
+    /// What is drawn from here on is another model's: a part-faded model's
+    /// depth is laid with its own draws, not with the last one's
+    /// ([`DrawCall::tint`]). The [`DrawQueue`](crate::DrawQueue) says so
+    /// between see-through draws sorted by different places.
+    fn next_model(&mut self) {}
 
     fn draw(&mut self, call: &DrawCall) -> Result<(), BackendError>;
 

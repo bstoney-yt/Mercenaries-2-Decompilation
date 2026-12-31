@@ -1001,12 +1001,15 @@ fn fs_solid(v: Varyings) -> @location(0) vec4<f32> {
 // An opaque or cut-out surface part faded away (`DrawCall::tint`) blends
 // as the game's frame does, on display values: here it dims what is behind
 // it by the draw's own opacity (`surface` cuts out what a cut-out has cut
-// away), and its colour goes into the glow layer (`fs_fade_light`).
+// away), and its colour goes into the glow layer (`fs_fade_light`). The
+// frame is multiplied by the colour given; the alpha says where the motion
+// blur runs, as `fs_solid`'s.
 @fragment
 fn fs_fade(v: Varyings) -> @location(0) vec4<f32> {
     material_at = v.material;
     let cut = surface(v);
-    return vec4<f32>(0.0, 0.0, 0.0, 1.0 - pow(1.0 - v.tint.a, 2.2));
+    let blurs = select(0.0, 1.0, (u32(v.flags) & 2u) == 0u);
+    return vec4<f32>(vec3<f32>(pow(1.0 - v.tint.a, 2.2)), blurs);
 }
 
 // Its colour, as `fs_solid` has it, by the draw's opacity.

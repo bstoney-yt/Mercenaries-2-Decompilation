@@ -3349,6 +3349,8 @@ impl GpuModel {
         let mut palette = Vec::new();
         let lit = self.lamp_look(look);
         let look = lit.as_deref().or(look);
+        let (lo, hi) = self.bounds;
+        queue.one_model(Some(world.transform_point3((lo + hi) * 0.5)));
         for piece in self.shown_as(self.wrecked, look) {
             let handle = if piece.bones.is_empty() {
                 if let Some(&m) = piece.node.and_then(|n| nodes.get(usize::from(n))) {
@@ -3381,6 +3383,7 @@ impl GpuModel {
                 None => self.push(queue, piece, world, handle),
             }
         }
+        queue.one_model(None);
         Ok(())
     }
 
@@ -3487,6 +3490,10 @@ impl GpuModel {
             if !keep(k) {
                 continue;
             }
+            // Part faded away, a solid is drawn over what is behind it, in
+            // one with the rest of its model.
+            let fading = !translucent && self.tint[3] < 1.0 && !self.display_blend;
+            let model = queue.model_at().filter(|_| fading);
             queue.push(Primitive {
                 call: DrawCall {
                     material,
@@ -3522,9 +3529,8 @@ impl GpuModel {
                     },
                 },
                 layer: Layer::WORLD,
-                // Part faded away, a solid is drawn over what is behind it.
-                translucent: translucent || (self.tint[3] < 1.0 && !self.display_blend),
-                sort_origin: origin,
+                translucent: translucent || fading,
+                sort_origin: model.unwrap_or(origin),
                 user: 0,
             });
         }
@@ -3826,6 +3832,43 @@ mod tests {
         assert_ne!(first(&m), whole, "farthest first");
         m.display_blend = true;
         assert_eq!(first(&m), whole, "a marker");
+    }
+
+    /// The solid pieces of a model part faded away take one place among
+    /// what is seen through, its middle, wherever each of them is, so that
+    /// none of another model's comes between them.
+    #[test]
+    fn a_fading_models_solid_pieces_are_drawn_together() {
+        let mut backend = m2_render::RecordingBackend::new();
+        let mut cache = MaterialCache::new();
+        let cpu = crate::osprey::model();
+        let mut m = GpuModel::upload(&mut backend, &mut cache, &cpu).unwrap();
+        m.pieces.retain(|p| p.ranges.iter().all(|r| !r.3));
+        assert!(m.pieces.len() > 1, "several solid pieces");
+        m.tint[3] = 0.5;
+        let view = m2_render::View::perspective(Vec3::ZERO, Vec3::NEG_Z, 1.0, 1.0, 0.1, 100.0);
+        let mut queue = DrawQueue::new();
+        // Two all but at one place, so that their pieces would mix.
+        for z in [-40.0, -40.1] {
+            let at = Mat4::from_translation(Vec3::Z * z);
+            m.draw_posed(&mut backend, &mut queue, at, &[], &[])
+                .unwrap();
+        }
+        assert_eq!(queue.model_at(), None, "said no longer");
+        backend.take_commands();
+        backend.begin_frame(&view).unwrap();
+        queue.flush(&view, &mut backend).unwrap();
+        backend.end_frame().unwrap();
+        // Which of the two each draw is of: nothing but its place tells.
+        let of: Vec<bool> = (backend.draws())
+            .map(|d| {
+                m.pieces
+                    .iter()
+                    .any(|p| d.world == Mat4::from_translation(Vec3::Z * -40.0) * p.local)
+            })
+            .collect();
+        let changes = of.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!((of[0], changes), (false, 1), "the farther, then the nearer");
     }
 
     /// A far model brought a sign's specular and normal maps in as solid

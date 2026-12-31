@@ -115,6 +115,12 @@ the sort numbers for dither keys). `Prim_Add` 0x8256AF40 puts both in phase
 writes off. So the model's **depth is laid first, then its colour is
 blended over what is behind it** by the segment's alpha: only its nearest
 surface shows, not its inside. **Traced**. At opacity 0 it is not drawn.
+The two sort numbers are one pair a model: all its segments' depth, then all
+their colour. The key (`Prim_AssignKeys` 0x8256B168) goes by phase, then in
+phase 5 by a depth given once a model, the farthest first, then by sort
+number. So the model takes its turn among everything see-through by its own
+distance, and hides only what is drawn after it; the water
+(`WaterRender_DrawSurface` 0x821D7078, phase 2) is drawn before all of them.
 The renderable's two other draw slots (0x821C4F30, 0x821C50C0) read the
 view's fade but not +0x19C.
 

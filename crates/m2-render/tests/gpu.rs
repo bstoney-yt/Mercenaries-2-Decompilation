@@ -956,6 +956,161 @@ fn faded(call: DrawCall, a: f32) -> DrawCall {
     }
 }
 
+/// A glow, a sheet of glass and water behind a solid model part faded in
+/// show through it by the share it lacks, as the wall does, and a glow
+/// before it adds to it whole.
+#[test]
+fn what_is_seen_through_shows_behind_a_fading_solid() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    fading_materials(&mut b);
+    let see_through = |color, blend, water| MaterialDesc {
+        color,
+        blend,
+        water,
+        lit: false,
+        fog: false,
+        double_sided: true,
+        ..MaterialDesc::default()
+    };
+    let glow = see_through([1.0, 0.0, 0.0, 0.5], BlendMode::Additive, false);
+    let glass = see_through([0.0, 0.0, 1.0, 0.5], BlendMode::Translucent, false);
+    let water = see_through([0.05, 0.22, 0.30, 0.85], BlendMode::Translucent, true);
+    for (id, desc) in [(5, glow), (6, glass), (7, water)] {
+        b.set_material(MaterialId(id), &desc).unwrap();
+    }
+    let at = |z: f32| Mat4::from_translation(Vec3::new(0.0, 0.0, z));
+    // The frame of `calls`, over a wall far enough off that the water before
+    // it has no foam.
+    let wall = at(60.0) * Mat4::from_scale(Vec3::splat(60.0));
+    let mut shown = |calls: &[DrawCall]| {
+        b.begin_frame(&view()).unwrap();
+        b.draw(&draw(vb, ib, 2, wall)).unwrap();
+        for call in calls {
+            b.draw(call).unwrap();
+        }
+        b.end_frame().unwrap();
+        pixel(&b.read_pixels().unwrap(), 32, 32).map(i32::from)
+    };
+    let solid = |a: f32| faded(draw(vb, ib, 1, Mat4::IDENTITY), a);
+    // What lies inside it, drawn before its skin.
+    let inside = |a: f32| faded(draw(vb, ib, 3, at(0.2)), a);
+    let close = |got: [i32; 4], want: [i32; 4], what: &str| {
+        // The water's waves move with the clock: its red the least, by 11
+        // over some seconds, where the wall's is 64 off it.
+        let (channels, slack) = if what.starts_with("water") {
+            (1, 20)
+        } else {
+            (3, 4)
+        };
+        for (g, w) in got.iter().zip(want).take(channels) {
+            assert!((g - w).abs() <= slack, "{what}: {got:?}, not {want:?}");
+        }
+    };
+    for (id, what) in [(5, "glow"), (6, "glass"), (7, "water")] {
+        let behind = draw(vb, ib, id, at(0.5));
+        let alone = shown(std::slice::from_ref(&behind));
+        let bare = shown(&[]);
+        let differs = (0..3).any(|k| (alone[k] - bare[k]).abs() > 30);
+        assert!(differs, "the {what} shows: {alone:?} on {bare:?}");
+        for a in [0.01, 0.25, 0.75] {
+            // White over what was there, by its opacity.
+            let want = alone.map(|c| (c as f32 + (255 - c) as f32 * a).round() as i32);
+            close(shown(&[behind, inside(a), solid(a)]), want, what);
+        }
+        // The water is sorted as the nearest thing; it is behind even so.
+        if id == 7 {
+            let want = alone.map(|c| (c as f32 + (255 - c) as f32 * 0.25).round() as i32);
+            close(shown(&[solid(0.25), behind]), want, "water drawn last");
+        }
+    }
+    // Before it, the glow adds its own to the red the vehicle left short.
+    let before = shown(&[solid(0.25), draw(vb, ib, 5, at(-0.5))]);
+    let without = shown(&[solid(0.25)]);
+    assert!(before[0] > without[0] + 30, "{before:?} on {without:?}");
+    close(
+        [without[0], before[1], before[2], 0],
+        without,
+        "a glow before",
+    );
+}
+
+/// Heat haze before a solid model part faded in shows it as it stands
+/// beside the haze, and one behind it with a haze of its own.
+#[test]
+fn a_haze_before_a_fading_solid_shows_it() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    fading_materials(&mut b);
+    let haze = MaterialDesc {
+        blend: BlendMode::Translucent,
+        emissive: Some(Emissive {
+            color: [1.0; 3],
+            map: None,
+        }),
+        refraction: 1e-4,
+        ..MaterialDesc::default()
+    };
+    b.set_material(MaterialId(5), &haze).unwrap();
+    let at = |z: f32| Mat4::from_translation(Vec3::new(0.0, 0.0, z));
+    for a in [0.25, 0.75, 0.95] {
+        let mut shown = |hazy: bool| {
+            b.begin_frame(&view()).unwrap();
+            b.draw(&draw(vb, ib, 2, at(0.9))).unwrap();
+            // Two of them, one behind the other, each with its haze.
+            for (material, z) in [(3, 0.5), (1, 0.0)] {
+                b.next_model();
+                b.draw(&faded(draw(vb, ib, material, at(z)), a)).unwrap();
+                if hazy {
+                    b.next_model();
+                    b.draw(&draw(vb, ib, 5, at(z - 0.2))).unwrap();
+                }
+            }
+            b.end_frame().unwrap();
+            pixel(&b.read_pixels().unwrap(), 32, 32).map(i32::from)
+        };
+        let (clear, hazy) = (shown(false), shown(true));
+        eprintln!("{a}: {clear:?}, through haze {hazy:?}");
+        let near = (0..3).all(|k| (clear[k] - hazy[k]).abs() <= 4);
+        assert!(near, "{a}: {clear:?}, through haze {hazy:?}");
+    }
+}
+
+/// Of two models fading in one behind the other, the farther shows through
+/// the nearer, each one's own inside through neither.
+#[test]
+fn a_fading_solid_shows_another_one_behind_it() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    fading_materials(&mut b);
+    let at = |z: f32| Vec3::new(0.0, 0.0, z);
+    let mut queue = DrawQueue::new();
+    let mut push = |material, z: f32, a: f32, model: f32| {
+        queue.push(Primitive {
+            call: faded(draw(vb, ib, material, Mat4::from_translation(at(z))), a),
+            layer: Layer::WORLD,
+            translucent: a < 1.0,
+            sort_origin: at(model),
+            user: 0,
+        });
+    };
+    push(2, 0.9, 1.0, 0.9);
+    // The nearer: a white skin over red, both at one place. The farther
+    // red over grey.
+    push(1, 0.0, 0.5, 0.0);
+    push(3, 0.2, 0.5, 0.0);
+    push(3, 0.4, 0.5, 0.4);
+    push(2, 0.6, 0.5, 0.4);
+    b.begin_frame(&view()).unwrap();
+    queue.flush(&view(), &mut *b).unwrap();
+    b.end_frame().unwrap();
+    let got = pixel(&b.read_pixels().unwrap(), 32, 32);
+    // Grey 160, half red over it, half white over that.
+    for (g, w) in got.iter().zip([231, 168, 168]) {
+        assert!((i32::from(*g) - w).abs() <= 4, "{got:?}");
+    }
+}
+
 /// A solid model part faded in is seen through by the share it lacks, on
 /// display values, and what lies inside it does not show through, in
 /// whichever order its parts are drawn.
@@ -1926,6 +2081,56 @@ fn a_turning_camera_blurs_the_frame() {
     // Playtest 2026-12-16: the car she drove smeared at any steering. What
     // moved keeps its own pixels; only the sky's beside it still blur.
     assert!(mover < turning, "{mover} of {turning}");
+}
+
+/// A model part faded in blurs with the camera as a whole one does, and
+/// one that moved keeps its own pixels while it fades in.
+#[test]
+fn a_fading_solid_blurs_as_a_whole_one() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    fading_materials(&mut b);
+    let look = |x: f32| {
+        let to = Vec3::new(x, 0.0, 1.0).normalize();
+        let mut v = View::perspective(Vec3::ZERO, to, 60f32.to_radians(), 1.0, 0.1, 100.0);
+        v.lighting.tone_map = Some(game_tone());
+        v.lighting.motion_blur = 2.5;
+        v
+    };
+    // A wall that moved or not, all over the view, and striped by a cut-out
+    // before it that fades in and moved or not.
+    let place = |z: f32, s: f32| {
+        Mat4::from_translation(Vec3::new(0.0, 0.0, z)) * Mat4::from_scale(Vec3::splat(s))
+    };
+    let mut edge = |wall_moved: bool, moved: bool| {
+        let mut row = Vec::new();
+        for v in [look(0.0), look(0.3), look(0.0), look(0.3)] {
+            b.begin_frame(&v).unwrap();
+            let wall = DrawCall {
+                moved: wall_moved,
+                ..draw(vb, ib, 3, place(20.0, 40.0))
+            };
+            let before = DrawCall {
+                moved,
+                ..faded(draw(vb, ib, 1, place(10.0, 3.0)), 0.9)
+            };
+            b.draw(&wall).unwrap();
+            b.draw(&before).unwrap();
+            b.end_frame().unwrap();
+            let rgba = b.read_pixels().unwrap();
+            row = (0..SIZE).map(|x| pixel(&rgba, x, SIZE / 2)[1]).collect();
+        }
+        let (lo, hi) = (*row.iter().min().unwrap(), *row.iter().max().unwrap());
+        let span = hi - lo;
+        assert!(span > 60, "{row:?}");
+        let soft = |c: &&u8| **c > lo + span / 10 && **c < hi - span / 10;
+        row.iter().filter(soft).count()
+    };
+    let (sharp, blurred) = (edge(true, true), edge(false, false));
+    // Each one's own flag tells, whatever the wall's behind it.
+    let (still_model, moved_model) = (edge(true, false), edge(false, true));
+    eprintln!("soft: {sharp}, {still_model}, {moved_model}, {blurred}");
+    assert!(sharp < still_model && moved_model < blurred);
 }
 
 /// The window draws more often than it steps. A frame that draws the last

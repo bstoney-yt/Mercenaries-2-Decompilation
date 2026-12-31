@@ -829,6 +829,15 @@ struct RecordedDraw {
     beam: bool,
     /// Any of it may be in view; if not, it only casts shadows.
     seen: bool,
+    /// Which model of the frame it is of ([`RenderBackend::next_model`]).
+    model: u32,
+}
+
+impl RecordedDraw {
+    /// Drawn part faded away, its model's depth laid first.
+    fn fades(&self) -> bool {
+        self.seen && self.pipeline.blend == BlendKind::Fading
+    }
 }
 
 /// The depth buffer and its copy for water, with a copy of the colour
@@ -941,8 +950,10 @@ pub struct WgpuBackend {
     depth_pipelines: FastMap<PipelineKey, wgpu::RenderPipeline>,
     equal_pipelines: FastMap<PipelineKey, wgpu::RenderPipeline>,
     /// Fading keys' depth alone, laid before their colour is blended over
-    /// it ([`WgpuBackend::lay_fading`]).
+    /// it ([`WgpuBackend::lay_model`]).
     fading_depth_pipelines: FastMap<PipelineKey, wgpu::RenderPipeline>,
+    /// The model draws are recorded as ([`RenderBackend::next_model`]).
+    model: u32,
     /// Whether opaque surfaces' depth is laid first, so each pixel is shaded
     /// once ([`Prepass`]).
     prepass: Prepass,
@@ -1686,6 +1697,7 @@ impl WgpuBackend {
             depth_pipelines: FastMap::default(),
             equal_pipelines: FastMap::default(),
             fading_depth_pipelines: FastMap::default(),
+            model: 0,
             prepass: Prepass::new(),
             view_cull: std::env::var("M2_VIEW_CULL").map_or(true, |v| v != "off"),
             work: std::cell::Cell::default(),
@@ -1802,11 +1814,15 @@ impl WgpuBackend {
             "depth",
             wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::TEXTURE_BINDING,
         );
+        // Copied back for the glows when something fades (`encode_glows`).
         let scene = texture(
             "scene depth",
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
         );
         let color = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("scene colour"),
@@ -2442,8 +2458,17 @@ impl WgpuBackend {
         );
         let blend = match key.blend {
             // The frame's alpha says where the motion blur runs
-            // (`fs_solid`): as what lies behind it has it.
-            BlendKind::Translucent | BlendKind::Fading => Some(wgpu::BlendState {
+            // (`fs_solid`): as the fading solid has it itself (`fs_fade`).
+            BlendKind::Fading => Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::Src,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent::REPLACE,
+            }),
+            // As what lies behind it has it.
+            BlendKind::Translucent => Some(wgpu::BlendState {
                 alpha: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::Zero,
                     dst_factor: wgpu::BlendFactor::One,
@@ -2551,7 +2576,7 @@ impl WgpuBackend {
                 make_with(Some("fs_solid"), blend, false, wgpu::CompareFunction::Equal),
             )
         });
-        // A fading draw's depth, laid before its colour (see `lay_fading`).
+        // A fading draw's depth, laid before its colour (see `lay_model`).
         let fading_depth = (key.blend == BlendKind::Fading).then(|| {
             make_with(
                 Some("fs_shadow"),
@@ -2861,6 +2886,52 @@ impl WgpuBackend {
         pass.draw(0..3, 0..1);
     }
 
+    /// Water.
+    fn is_water(&self, d: &RecordedDraw) -> bool {
+        (self.materials.get(&d.material)).is_some_and(|m| m.desc.water)
+    }
+
+    /// Shows the scene behind it, bent (heat haze, shockwaves).
+    fn refracts(&self, d: &RecordedDraw) -> bool {
+        (self.materials.get(&d.material)).is_some_and(|m| m.desc.refraction > 0.0)
+    }
+
+    /// Shows the frame drawn so far through it.
+    fn reads_the_frame(&self, d: &RecordedDraw) -> bool {
+        self.is_water(d) || self.refracts(d)
+    }
+
+    /// The world's draws from the first that reads the frame or fades. What
+    /// refracts after a fading one (a car's heat haze) shows what was drawn
+    /// up to it, the fading ones too.
+    fn encode_seen_through(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        sky: Vec3,
+        draws: &[RecordedDraw],
+        work: &mut work::DrawWork,
+    ) -> Result<(), BackendError> {
+        let mut rest = draws;
+        loop {
+            let again = rest
+                .iter()
+                .position(RecordedDraw::fades)
+                .and_then(|f| Some(f + rest[f..].iter().position(|d| self.refracts(d))?));
+            let (now, after) = rest.split_at(again.unwrap_or(rest.len()));
+            self.encode_world(encoder, sky, now, false, work)?;
+            if after.is_empty() {
+                break;
+            }
+            encoder.copy_texture_to_texture(
+                self.post.hdr_texture.as_image_copy(),
+                self.depth.color.as_image_copy(),
+                self.depth.color.size(),
+            );
+            rest = after;
+        }
+        Ok(())
+    }
+
     /// The frame's glows into the post pass's glow layer, in display
     /// values, as the game adds them to its frame: its particle shaders
     /// (346, 344) write the texture as stored times the vertex colour (a
@@ -2878,6 +2949,14 @@ impl WgpuBackend {
         draws: &[RecordedDraw],
         work: &mut work::DrawWork,
     ) -> Result<(), BackendError> {
+        // The depth without what fades, which lays its own again here.
+        if draws.iter().any(RecordedDraw::fades) {
+            encoder.copy_texture_to_texture(
+                self.depth.scene.as_image_copy(),
+                self.depth.depth.as_image_copy(),
+                self.depth.depth.size(),
+            );
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("glows"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2915,10 +2994,22 @@ impl WgpuBackend {
         self.bind_materials(&mut pass);
         let mut pipeline_now: Option<&PipelineKey> = None;
         let mut run = batch::Run::default();
-        for d in draws {
+        let mut laid = None;
+        for (i, d) in draws.iter().enumerate() {
             // Skips the look-up for the many draws with no glow-layer
             // pipeline.
             if !in_glow_layer(d.pipeline.blend) || !d.seen {
+                continue;
+            }
+            if d.fades() && laid != Some(d.model) {
+                self.lay_model(&mut pass, &draws[i..], &mut run)?;
+                pipeline_now = None;
+                laid = Some(d.model);
+            }
+            // The light of what fades is in this layer: heat haze before it
+            // shows the rest, and would put this out. Unbent
+            // (approximated).
+            if laid.is_some() && self.refracts(d) {
                 continue;
             }
             let Some(pipeline) = self.glow_pipelines.get(&d.pipeline) else {
@@ -3011,17 +3102,16 @@ impl WgpuBackend {
         // each command costs time to record and submit.
         let mut pipeline_now: Option<&PipelineKey> = None;
         let mut run = batch::Run::default();
-        let mut laid = false;
-        for d in draws {
+        let mut laid = None;
+        for (i, d) in draws.iter().enumerate() {
             // Glows draw into the glow layer instead (`encode_glows`).
             if d.pipeline.blend == BlendKind::Additive || !d.seen {
                 continue;
             }
-            if d.pipeline.blend == BlendKind::Fading && !laid {
-                self.flush(&mut pass, &mut run);
-                self.lay_fading(&mut pass, draws, &mut run)?;
+            if d.fades() && laid != Some(d.model) {
+                self.lay_model(&mut pass, &draws[i..], &mut run)?;
                 pipeline_now = None;
-                laid = true;
+                laid = Some(d.model);
             }
             work.passes[if clear { work::WORLD } else { work::WATER }].count(d);
             if pipeline_now != Some(&d.pipeline) {
@@ -3040,19 +3130,21 @@ impl WgpuBackend {
         Ok(())
     }
 
-    /// The depth of the fading draws among `draws`, with no colour, so that
-    /// blended over it only their nearest surface shows. The 360 lays each
-    /// model's just before its colour (0x821C4498); all at once here, before
-    /// the first one's (approximated: one of two that overlap hides the
-    /// other).
-    fn lay_fading<'a>(
+    /// The depth of the fading model `draws` starts with, with no colour, so
+    /// that blended over it only its nearest surface shows. As the 360, just
+    /// before its colour (0x821C4498): what is behind it is drawn by then,
+    /// and only what comes after it is hidden by it.
+    fn lay_model<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'_>,
         draws: &'a [RecordedDraw],
         run: &mut batch::Run,
     ) -> Result<(), BackendError> {
+        self.flush(pass, run);
         let mut pipeline_now: Option<&PipelineKey> = None;
-        for d in draws.iter().filter(|d| d.seen) {
+        let model = draws.first().map(|d| d.model);
+        let of_it = draws.iter().take_while(|d| Some(d.model) == model);
+        for d in of_it.filter(|d| d.fades()) {
             let Some(pipeline) = self.fading_depth_pipelines.get(&d.pipeline) else {
                 continue;
             };
@@ -3294,13 +3386,12 @@ impl WgpuBackend {
         // refracting surfaces the colour behind them, so the world is
         // drawn in two passes split at the first such draw, with the
         // depth buffer and colour copied between them.
+        // The depth copied is the solids' alone: the glows, drawn in the
+        // same order after the world, start from it again when something
+        // fades and lays its depth among them (`encode_glows`).
         let split = draws
             .iter()
-            .position(|d| {
-                self.materials
-                    .get(&d.material)
-                    .is_some_and(|m| m.desc.water || m.desc.refraction > 0.0)
-            })
+            .position(|d| d.fades() || self.reads_the_frame(d))
             .unwrap_or(draws.len());
         self.encode_world(&mut encoder, l.sky_color, &draws[..split], true, &mut work)?;
         mark(&mut encoder, 1);
@@ -3315,7 +3406,7 @@ impl WgpuBackend {
                 self.depth.color.as_image_copy(),
                 self.depth.color.size(),
             );
-            self.encode_world(&mut encoder, l.sky_color, &draws[split..], false, &mut work)?;
+            self.encode_seen_through(&mut encoder, l.sky_color, &draws[split..], &mut work)?;
         }
         mark(&mut encoder, 2);
         self.encode_glows(&mut encoder, draws, &mut work)?;
@@ -4024,6 +4115,10 @@ impl RenderBackend for WgpuBackend {
         Ok(handle)
     }
 
+    fn next_model(&mut self) {
+        self.model = self.model.wrapping_add(1);
+    }
+
     fn draw(&mut self, call: &DrawCall) -> Result<(), BackendError> {
         if self.frame.is_none() {
             return Err(BackendError::NotInFrame("draw"));
@@ -4152,6 +4247,7 @@ impl RenderBackend for WgpuBackend {
             caster,
             beam,
             seen,
+            model: self.model,
         });
         Ok(())
     }
@@ -4378,6 +4474,18 @@ impl WgpuBackend {
         self.submitter.release();
     }
 
+    /// Puts the water before the first fading draw, if any: a fading one's
+    /// depth would else keep the water behind it out, and its bed show
+    /// through. The 360 draws its water before all that fades (phase 2,
+    /// 0x821D7078, against 5, 0x8256AF40). The queue sorts it last, as the
+    /// nearest thing; the rest keep their order.
+    fn water_before_fading(&self, draws: &mut [RecordedDraw]) {
+        let Some(first) = draws.iter().position(RecordedDraw::fades) else {
+            return;
+        };
+        draws[first..].sort_by_key(|d| !self.is_water(d));
+    }
+
     fn finish_frame(
         &mut self,
         mut overlay: Option<&mut dyn FnMut(OverlayTarget<'_>)>,
@@ -4385,7 +4493,7 @@ impl WgpuBackend {
         let OpenFrame {
             view,
             frustum: _,
-            draws,
+            mut draws,
             uniforms,
             slots,
             palette,
@@ -4393,6 +4501,7 @@ impl WgpuBackend {
             .frame
             .take()
             .ok_or(BackendError::NotInFrame("end_frame"))?;
+        self.water_before_fading(&mut draws);
         let waited = std::time::Instant::now();
         self.land();
         self.waits.submit += waited.elapsed();
@@ -4400,10 +4509,11 @@ impl WgpuBackend {
         // are never accepted by the next.
         self.frames += 1;
         // A draw is encoded at most once a shadow cascade, and in the depth,
-        // world and glow passes.
+        // world and glow passes; a fading one twice in the last two and not
+        // in the first.
         if let Some(indirect) = &mut self.indirect {
             indirect.args.get_mut().clear();
-            let most = draws.len() as u64 * (shadow::CASCADES as u64 + 3);
+            let most = draws.len() as u64 * (shadow::CASCADES as u64 + 4);
             if most * batch::ARGS_SIZE > indirect.buffer.size() {
                 *indirect = batch::Indirect::new(&self.device, most.next_power_of_two());
             }
