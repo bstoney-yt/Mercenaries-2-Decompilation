@@ -4009,6 +4009,12 @@ impl RenderBackend for WgpuBackend {
             }
             _ => true,
         };
+        // One that only casts is left out of every pass but the shadows'.
+        let shadow_only = self
+            .materials
+            .get(&call.material)
+            .is_some_and(|m| m.desc.shadow_only);
+        let seen = seen && !shadow_only;
         let material_slot = self.material_slot(call.material);
         // Blended on display values: its light goes into the glow layer.
         let on_display = call.surface.display_blend && key.blend == BlendKind::Translucent;

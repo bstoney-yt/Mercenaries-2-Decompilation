@@ -8191,6 +8191,15 @@ fn water_effects(
     }
 }
 
+/// The source keys of [`water_effects`], by their top four bits.
+const WATER_KEYS: u64 = 0xd000_0000_0000_0000;
+
+/// Whether held effect `key` is a vehicle's spray or wake: one started
+/// again once it is gone ([`m2_engine::particles::Particles::renew`]).
+pub(crate) fn water_key(key: u64) -> bool {
+    key & 0xf000_0000_0000_0000 == WATER_KEYS
+}
+
 /// What [`water_effects`] keeps going on vehicle `i` at `at`, with `share` of it in the water at `speed`, m/s.
 pub(crate) fn water_effects_of<'a>(
     i: usize,
@@ -8208,7 +8217,7 @@ pub(crate) fn water_effects_of<'a>(
             combat::GameFx {
                 template: combat::FxTemplate::Id(e.effect),
                 at: at.transform_point3(place),
-                hold: Some(0xd000_0000_0000_0000 | (i as u64) << 8 | k as u64),
+                hold: Some(WATER_KEYS | (i as u64) << 8 | k as u64),
                 turn: None,
                 // On its node (the link table, 0x83656008): it rides with
                 // the vehicle.

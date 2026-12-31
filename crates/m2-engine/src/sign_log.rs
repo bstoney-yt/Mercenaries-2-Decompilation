@@ -19,7 +19,7 @@ use crate::technique::Technique;
 pub enum LeftOut {
     /// `n` primitive groups whose vertices can't be read.
     Groups(usize),
-    /// `material`'s surfaces, by its flag [`flags::HIDDEN`].
+    /// `material`'s surfaces, by its flags ([`flags::undrawn`]).
     Surface { material: u32 },
     /// `material`'s base texture (0: it names none): drawn plain grey.
     Base { material: u32, texture: u32 },
@@ -95,7 +95,7 @@ pub fn left_out(cpu: &CpuModel, materials: &MaterialCache) -> Vec<LeftOut> {
     let drawn: std::collections::HashSet<usize> = ranges.map(|r| r.2).collect();
     for (i, m) in cpu.materials.iter().enumerate() {
         let material = m.name_hash;
-        if m.flags & flags::HIDDEN != 0 {
+        if flags::undrawn(m.flags) {
             out.push(LeftOut::Surface { material });
             continue;
         }
