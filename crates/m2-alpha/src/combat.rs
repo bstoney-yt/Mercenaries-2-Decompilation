@@ -3112,6 +3112,8 @@ pub struct Combat {
     pub rifle_rounds: Rounds,
     /// Seconds until the rifle's new clip is in, while she changes it.
     changing: Option<f32>,
+    /// What shows of her guns' magazines ([`crate::magazine`]).
+    pub magazines: crate::magazine::Magazines,
     /// Grenades she has to throw.
     pub grenades: u32,
     /// She holds the satellite designator instead of her weapon
@@ -3750,6 +3752,7 @@ impl Default for Combat {
             hero_damage: HeroDamage::default(),
             rifle_rounds: Rounds::of(RIFLE_CLIP + RIFLE_SPARE, RIFLE_CLIP),
             changing: None,
+            magazines: Default::default(),
             grenades: MAX_GRENADES,
             designator: false,
             to_throw: false,

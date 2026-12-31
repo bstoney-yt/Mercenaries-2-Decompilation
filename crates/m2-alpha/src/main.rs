@@ -118,6 +118,8 @@ mod loading;
 mod local_time;
 mod low_health_check;
 mod low_roof_check;
+mod magazine;
+mod magazine_check;
 mod marker_models;
 mod mem_log;
 mod mines;
@@ -687,6 +689,9 @@ struct Options {
     jump_check: bool,
     /// `--low-health-check`: the red at low health ([`low_health_check`]).
     low_health_check: bool,
+    /// `--magazine-check`: her magazine through a reload
+    /// ([`magazine_check`]).
+    magazine_check: bool,
     /// `--low-roof-check`: swum in under a quay ([`low_roof_check`]).
     low_roof_check: bool,
     /// `--drown-check` with `--mission --skip-to OilCon020`: who dies in
@@ -1762,6 +1767,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--marker-test" => o.marker_test = true,
             "--jump-check" => o.jump_check = true,
             "--low-health-check" => (o.low_health_check, o.mission) = (true, true),
+            "--magazine-check" => o.magazine_check = true,
             "--low-roof-check" => o.low_roof_check = true,
             "--drown-check" => o.drown_check = true,
             "--passers-by-check" => o.passers_by_check = true,
@@ -4661,6 +4667,11 @@ fn screenshot_scene(
             if i.is_multiple_of(30) {
                 render(&mut backend, game, fov, aspect, None)?;
             }
+            Ok(())
+        })?;
+    } else if options.magazine_check && game.on_foot && game.scene.player.is_some() {
+        magazine_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
             Ok(())
         })?;
     } else if options.low_roof_check && game.on_foot && game.scene.player.is_some() {

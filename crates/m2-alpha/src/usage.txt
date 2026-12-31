@@ -392,6 +392,10 @@ m2-alpha [options]
   --jump-check           check: (on foot) three jumps standing and three on
                          the run: her lowest bone over the road for the
                          first steps off it, none in it; PASS/FAIL
+  --magazine-check       check: (on foot) a reload standing and one on the
+                         move: when the magazine leaves the gun, is in her
+                         hand, falls and is in again, against the clip she
+                         plays; PASS/FAIL
   --ditch-check          check: (turns on --drive) her car set going at 18 m/s
                          and the use key pressed; what she plays on foot after,
                          against Xenia's Jump 0.41 s + JumpLandStationary 0.52 s;
