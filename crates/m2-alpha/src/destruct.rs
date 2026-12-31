@@ -737,7 +737,7 @@ impl Destruction {
             if did.before == 0 {
                 continue;
             }
-            eprintln!(
+            crate::spans::say!(
                 "destruct: {key:?} part {node:08x} takes {damage:.0} ({:.0} of kind {:08x}): {} \
                  of its {} health left{}, the whole had {whole:.0}",
                 hit.0,
@@ -765,9 +765,10 @@ impl Destruction {
     /// at once are the scripts' to hear of.
     fn send_part(&mut self, props: &mut Props, e: u32, node: u32, message: u32) {
         for c in props.send_part(e, node, message) {
-            eprintln!(
+            crate::spans::say!(
                 "destruct: {e:#x}'s part {:08x} goes to {:08x}",
-                c.machine, c.state
+                c.machine,
+                c.state
             );
             if !c.sent_off {
                 self.state_changes.push((e, c.machine, c.state));
@@ -940,7 +941,7 @@ impl Destruction {
                 && health - taken < b.below
                 && !self.burning.contains_key(&key)
             {
-                eprintln!(
+                crate::spans::say!(
                     "destruct: {key:?} caught alight at {:.0} of {health:.0} health, burns out \
                      in {:.1} s",
                     health - taken,
@@ -960,7 +961,7 @@ impl Destruction {
             }
         }
         let name = db.names.get(&template).map_or("?", String::as_str);
-        eprintln!(
+        crate::spans::say!(
             "destruct: {key:?} ({name}) broken at {at:.1}: {taken:.0} of {health:.0} health, last \
              {hit:.0} ({damage:.0} of kind {kind:08x} x {scale}); {}",
             break_sound(world, template, self.in_crash.then_some(self.crashing))
@@ -975,7 +976,7 @@ impl Destruction {
         {
             let centre = props.centre(e).unwrap_or(at);
             let shows = props.state_effects(e, m2_engine::StateFx::COLLAPSE);
-            eprintln!("destruct: {key:?} blows up at {centre:.1}");
+            crate::spans::say!("destruct: {key:?} blows up at {centre:.1}");
             props.hide(&mut world.physics, [e]);
             let hers = !self.others_strike;
             self.set_off.push((centre, template, shows, hers));
@@ -1577,7 +1578,7 @@ impl Destruction {
             self.others_strike = self.struck_by_others(e);
             for t in targets {
                 if props.get(t).is_some_and(|(p, _)| !p.wrecked) {
-                    eprintln!("destruct: {t:#x} falls with {e:#x} (DestructionLink)");
+                    crate::spans::say!("destruct: {t:#x} falls with {e:#x} (DestructionLink)");
                     let at = props.centre(t);
                     self.hurt_now(t);
                     if self.others_strike {
@@ -1589,7 +1590,9 @@ impl Destruction {
                     && !self.destroyed.contains(&i)
                     && let Some(install) = install
                 {
-                    eprintln!("destruct: object {i} ({t:#x}) falls with {e:#x} (DestructionLink)");
+                    crate::spans::say!(
+                        "destruct: object {i} ({t:#x}) falls with {e:#x} (DestructionLink)"
+                    );
                     let at = world.index.objects[i].position;
                     self.bring_down(
                         world,
@@ -1648,7 +1651,7 @@ impl Destruction {
             });
             if let Some(worn) = sent {
                 let damage = worn.nodes.first().map_or(worn.passed, |n| n.1);
-                eprintln!(
+                crate::spans::say!(
                     "destruct: {key:?}'s falling part sends {node:08x} {share} of its most health"
                 );
                 let cause = Cause::Blast(BlastPush::none(props.centre(e).unwrap_or(Vec3::ZERO)));
@@ -1696,9 +1699,10 @@ impl Destruction {
             // leaves): the change is that object's, whose effects show, but
             // not the object's it left, whose script is not told.
             if c.sent_off {
-                eprintln!(
+                crate::spans::say!(
                     "destruct: {k:#x}'s part {:08x} goes off in {:08x}",
-                    c.machine, c.state
+                    c.machine,
+                    c.state
                 );
                 continue;
             }
@@ -1713,9 +1717,10 @@ impl Destruction {
             } else {
                 k
             };
-            eprintln!(
+            crate::spans::say!(
                 "destruct: {entity:#x}'s part {:08x} goes to {:08x}",
-                c.machine, c.state
+                c.machine,
+                c.state
             );
             self.state_changes.push((entity, c.machine, c.state));
         }
@@ -1778,7 +1783,7 @@ impl Destruction {
                         if let Some(at) = props.centre(key) {
                             let sent =
                                 props.state_messages(key, m2_engine::StateFx::COLLAPSE, false);
-                            eprintln!(
+                            crate::spans::say!(
                                 "collapse: {} ({template:08x}) sends {sent:08x?}, set {:08x}",
                                 db.names.get(&template).map_or("?", String::as_str),
                                 db.spawn_sounds.get(&template).map_or(0, |s| s.set)
@@ -2075,10 +2080,15 @@ mod tests {
         assert!(d.brought_down.is_empty());
         // Its later state brings the other down; the two and the shells'
         // share (1.02 of 120 and of 100) leave the whole 26.
+        d.take_state_changes();
+        let wrote = crate::spans::WRITES.get();
         for _ in 0..10 {
             tick(&mut d, &mut props, &mut world, &mut combat);
         }
         let changes = d.take_state_changes();
+        // Each change logged in one write, with the falling part's sending
+        // and what the other takes of it (#1759).
+        assert_eq!(crate::spans::WRITES.get() - wrote, changes.len() + 2);
         assert!(
             changes.contains(&(9, SLAB[0], route::COLLAPSE)),
             "{changes:?}"
@@ -2180,7 +2190,10 @@ mod tests {
             let (mut d, mut combat) = (Destruction::default(), Combat::default());
             d.others_strike = others;
             let hit = (20.0, 0, 1.0);
+            let wrote = crate::spans::WRITES.get();
             assert!(!d.wear(&mut world, &mut props, None, key, hit, Vec3::ZERO));
+            // That it caught alight, in one write (#1759).
+            assert_eq!(crate::spans::WRITES.get() - wrote, 1);
             d.others_strike = false;
             d.update(&mut world, &mut props, &mut combat, None);
             assert_eq!(lit(&world, &mut combat), [others], "its burning's fire");
@@ -2188,11 +2201,14 @@ mod tests {
                 let hit = (1.0, 0, 1.0);
                 assert!(!d.wear(&mut world, &mut props, None, key, hit, Vec3::ZERO));
             }
+            let wrote = crate::spans::WRITES.get();
             for _ in 0..3 {
                 assert!(d.set_off.is_empty(), "it burns on");
                 d.burn(&mut world, &mut props, None, 1.0);
             }
             assert_eq!(d.set_off.len(), 1, "burnt down");
+            // That it broke and that it blows up, a write each.
+            assert_eq!(crate::spans::WRITES.get() - wrote, 2);
             assert_eq!(d.set_off[0].3, blast_hers, "{others} {then_hers}");
             assert_eq!(d.brought_down_by_others.contains(&1), !blast_hers);
             assert!(!d.others_strike, "only while it ticks");
@@ -2286,7 +2302,17 @@ mod tests {
                 fade: None,
                 template: HOUSE,
             });
-            index.falls_with.insert(0x900, vec![2]);
+            // Another of the island's, that falls with it.
+            index.objects.push(m2_engine::world::ObjectPlacement {
+                entity: 0x901,
+                model: 2,
+                position: Vec3::X * 50.0,
+                rotation: Quat::IDENTITY,
+                named: false,
+                fade: None,
+                template: 0,
+            });
+            index.falls_with.insert(0x900, vec![2, 0x901]);
             let mut world = World::by_hand(index).expect("a world");
             let (mut props, mut d) = (Props::default(), Destruction::default());
             let mut combat = Combat::default();
@@ -2305,7 +2331,12 @@ mod tests {
             d.falling.push((0, cause, false));
             // And what falls with it (`DestructionLink`).
             props.show_loose_for_test(&mut world.physics, 2, Vec3::X * 5.0);
-            d.update(&mut world, &mut props, &mut combat, None);
+            let wrote = crate::spans::WRITES.get();
+            d.update(&mut world, &mut props, &mut combat, Some(&install));
+            // The two that fall with it, its breaking apart and its
+            // collapse: a write each (#1759).
+            assert_eq!(crate::spans::WRITES.get() - wrote, 4);
+            assert!(d.destroyed.contains(&1), "the other falls");
             assert!(props.broke_apart(key(0)) && d.falling.is_empty());
             assert_eq!(lit(&world, &mut combat), [others]);
             assert_eq!(combat.collapses_of_others(), [others]);
@@ -2351,6 +2382,23 @@ mod tests {
             assert_eq!(d.struck_by_others(2), others);
             assert_eq!(d.brought_down_by_others.contains(&2), others);
         }
+    }
+
+    /// The change of a part gone off as an object of its own is that
+    /// object's: logged in one write (#1759), not told to the scripts.
+    #[test]
+    fn a_part_gone_offs_change_is_said_in_one_write() {
+        let (mut world, mut props, mut d, mut combat) = hotel();
+        let change = m2_engine::part_runner::Change {
+            machine: SLAB[0],
+            state: 0x5e4d,
+            sent_off: true,
+        };
+        props.change_part_for_test(9, change);
+        let wrote = crate::spans::WRITES.get();
+        d.update(&mut world, &mut props, &mut combat, None);
+        assert_eq!(crate::spans::WRITES.get() - wrote, 1);
+        assert_eq!(d.take_state_changes(), []);
     }
 
     fn show_again(world: &mut World, props: &mut Props) {
@@ -2427,9 +2475,13 @@ mod tests {
         // The last of the whole's health goes with a hit on the other.
         d.worn.insert(HOTEL, 240.0);
         let left = Vec3::new(98.0, 15.0, 0.0);
+        let wrote = crate::spans::WRITES.get();
         assert!(d.wear(&mut world, &mut props, None, HOTEL, hit, left));
         let fell = [SLAB[0], SIGN].map(|n| (9, n, route::COLLAPSE));
         assert_eq!(d.take_state_changes(), fell);
+        // The hit part's line, the hotel's own and one for each change, in one
+        // write each (#1759: a strike breaks many).
+        assert_eq!(crate::spans::WRITES.get() - wrote, 2 + fell.len());
     }
 
     #[test]
@@ -2444,8 +2496,11 @@ mod tests {
             kind: route::EXPLOSION,
             push: BlastPush::none(at),
         };
+        let wrote = crate::spans::WRITES.get();
         d.blast(&mut world, &mut props, None, blast);
         assert_eq!(d.take_state_changes(), [(9, SIGN, route::COLLAPSE)]);
+        // What the part took and where it goes: a write each (#1759).
+        assert_eq!(crate::spans::WRITES.get() - wrote, 2);
         assert_eq!(d.health_of(&world, &props, HOTEL), Some((250.0, 250.0)));
     }
 
