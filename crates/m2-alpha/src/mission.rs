@@ -1599,6 +1599,8 @@ pub struct MissionLink {
     loose_pickups: Vec<u32>,
     /// `--mine-check` ([`crate::mines::MineCheck`]).
     mine_check: Option<crate::mines::MineCheck>,
+    /// `--scripted-prop-check` ([`crate::scripted_prop_check`]).
+    scripted_prop_check: Option<crate::scripted_prop_check::Check>,
     /// Sounds the scripts cued on an object (`Sound.CueSound(object,
     /// cue)`: her C4's `wpn_bomb_timer_01_armed`), whether each is to stop
     /// instead, and where the object is ([`Self::take_object_sounds`]).
@@ -1863,6 +1865,7 @@ impl MissionLink {
             loose_pickups: Vec::new(),
             sounds: Vec::new(),
             mine_check: None,
+            scripted_prop_check: None,
             object_sounds: Vec::new(),
             alarms_raised: Vec::new(),
             object_sound_check: None,
@@ -2233,6 +2236,12 @@ impl MissionLink {
     /// ([`crate::mines::MineCheck`]).
     pub fn with_mine_check(mut self, on: bool) -> Self {
         self.mine_check = on.then(crate::mines::MineCheck::default);
+        self
+    }
+
+    /// `--scripted-prop-check` ([`crate::scripted_prop_check`]).
+    pub fn with_scripted_prop_check(mut self, on: bool) -> Self {
+        self.scripted_prop_check = on.then(Default::default);
         self
     }
 
@@ -4655,6 +4664,9 @@ impl MissionLink {
                 }
                 _ => leave_ride(game, mission, g),
             }
+        }
+        if let Some(check) = &mut self.scripted_prop_check {
+            check.tick(game, mission, dt);
         }
         // A person's action (a verified HVT's) is where they lie in play,
         // not where the scripts last placed them.
