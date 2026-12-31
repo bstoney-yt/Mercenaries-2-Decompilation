@@ -755,9 +755,10 @@ impl fmt::Debug for CollisionShape {
 }
 
 /// A `PHY2` shape as [`CollisionShape::shape_meshes`] gives it, last whether
-/// it stands in an AI's way ([`PathSolid`]): its node,
+/// it stands in an AI's way ([`PathSolid`]): its own node and its body's
+/// ([`shape_nodes`](m2_assets::physics::Physics::shape_nodes)),
 /// its vertices (model space) and triangles.
-pub type ShapeMesh = (u16, Vec<Vec3>, Vec<[u32; 3]>, bool);
+pub type ShapeMesh = ([u16; 2], Vec<Vec3>, Vec<[u32; 3]>, bool);
 
 /// How a prop comes loose when a vehicle or a blast knocks it (its `PHY2`
 /// has bodies that move: traffic lights, plants, barricades, poles): its
@@ -2120,8 +2121,8 @@ impl CollisionShape {
     }
 
     /// The `PHY2` shapes [`for_model`](Self::for_model) stands in the
-    /// way, one by one: each one's node, and its vertices (model space)
-    /// and triangles. None for a model without `PHY2` shapes.
+    /// way, one by one: each one's own node and its body's, and its
+    /// vertices (model space) and triangles. None for a model without `PHY2` shapes.
     pub fn shape_meshes(model: &Model<'_>, phy2: Option<&[u8]>) -> Vec<ShapeMesh> {
         let Some(p) = phy2.and_then(|d| Phy2::parse(d).ok()) else {
             return Vec::new();
@@ -2136,14 +2137,14 @@ impl CollisionShape {
             if !standing(&p, k, &hidden) {
                 continue;
             }
-            let Some(node) = p.shape_node(k).and_then(|n| u16::try_from(n).ok()) else {
+            let Some([Ok(own), Ok(body)]) = p.shape_nodes(k).map(|n| n.map(u16::try_from)) else {
                 continue;
             };
-            let to_model = model.node_to_model(node).unwrap_or(Mat4::IDENTITY)
+            let to_model = model.node_to_model(body).unwrap_or(Mat4::IDENTITY)
                 * p.shape_place(k).map_or(Mat4::IDENTITY, place);
             let (v, t) = s.geometry.triangles(s.radius);
             out.push((
-                node,
+                [own, body],
                 v.iter()
                     .map(|&x| to_model.transform_point3(Vec3::from(x)))
                     .collect(),
