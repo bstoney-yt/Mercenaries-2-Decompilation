@@ -41,18 +41,20 @@ in `Upright` `JumpTakeoffMoving`, `JumpTakeoffStationary`, `Jump`,
 `JumpLandMoving`, `JumpLandStationary`, `FallImpactLight`, `FallImpactHeavy`
 and `FallImpactDeath`, and in `InAir` `Jump` and `Fall`. It is also `FALSE` in
 the three staggers and the bashes. It is `TRUE` in the idles, the firing,
-reload, switch and grenade rows, and in `ExitSwim`.
+reload, switch and grenade rows of `Upright` and `Crouched`, and in
+`ExitSwim`. The grenade rows of `Scuba` are `FALSE`.
 
 **The jump button with a grenade in hand.** A new press posts `JumpMoving` or
 `JumpStationary` (0x82434EC0 to 0x82434EF8, recovered code), and only the state
 table turns either into a take-off. In the 360's own table (recovered data, read
 a second time for this) `GrabGrenade`, `HoldGrenade`, `ThrowGrenadeIdle` and
 `ThrowGrenadeRun` have no row for either message, `Upright` or `Crouched`.
-`Upright` `Idle`, the two reloads and the two jump landings have both. So the
-button does nothing from the grab until the throw's clip is over, and costs no
-grenade: **inferred** from the two together, not seen in the original. `Upright`'s
-grenade actions do have `JumpInAir` (to `Jump`) and `Falling` (to `InAir`
-`Fall`), which the physics posts: a fall still takes the grenade.
+`Upright` `Idle`, the two reloads and the two jump landings have both; no action
+of `Crouched` has either. So the button does nothing from the grab until the
+throw's clip is over, and costs no grenade: **inferred** from the two together,
+not seen in the original. `Upright`'s grenade actions do have `JumpInAir` (to
+`Jump`) and `Falling` (to `InAir` `Fall`), which the physics posts: a fall still
+takes the grenade.
 
 **After the landing.** The gun's block goes by the pad's held mask (+0x20), not
 its pressed one (+0x1C), and asks for the fire again each frame. So a trigger
@@ -82,6 +84,15 @@ While a grenade or a smoke is grabbed, held or thrown the jump button does
 nothing and is not kept for later (`Player::takes_off`): **inferred**, as above.
 So only a fall can still cost her a grenade in hand.
 
+The long stagger a blast gives (`StaggerLong`, whose flag is `FALSE` too) holds
+all her weapons by a way of its own, `Player::staggers_long`
+([blast-stagger-unseen.md](blast-stagger-unseen.md)). `Falling` leads from it to
+`InAir` `Fall` (recovered data), so the flag stays off over an edge: her time
+off the ground runs on through the stagger, and she may not fire as it ends in
+the air. That she counts as falling after 0.25 s is **invented** (below). She
+steers there as in the air too, no longer as just off a ledge: **inferred**, since
+she has been off the ground that long.
+
 - **Invented:** she counts as falling once she has been off the ground for
   0.25 s (the ledge's grace, 0x82DE88B0, which the original uses for steering
   only), in place of the unread speed.
@@ -104,9 +115,11 @@ So only a fall can still cost her a grenade in hand.
 - **The detonator and the aim.** `TriggerDetonator` of `Upright` has no row for
   the jump button either, and no action of `Crouched` (aimed in) has one. The
   port still jumps there; a jump ends the detonation, and no charge goes off.
+- **Firing, a weapon change and a pickup.** `FireWeapon`, the `Equip` and `Stow`
+  actions and `PickupWeapon` of `Upright` have no row for the jump button either
+  (recovered data). When the original is in each of them was not traced, so
+  nothing is changed: the port's jump does not ask about them.
 - **Aim and bash** in the air were not traced.
-- **A stagger that moves her** (`StaggerLong`, driven) does not hold her fire
-  in the port; the other staggers do.
 
 ## Checks
 
@@ -114,6 +127,7 @@ So only a fall can still cost her a grenade in hand.
   `a_trigger_let_go_in_the_air_fires_nothing_on_landing`,
   `no_grenade_and_no_detonator_in_a_jump`,
   `a_clips_fire_event_in_a_jump_fires_nothing`,
+  `a_stagger_over_an_edge_ends_in_a_fall_that_holds_her_fire`,
   `a_grenade_in_hand_is_lost_unthrown_in_a_fall`,
   `a_grab_cut_by_a_fall_before_its_grenade_appears_costs_none`,
   `a_throw_or_a_detonation_under_way_ends_off_her_feet`,
@@ -121,7 +135,8 @@ So only a fall can still cost her a grenade in hand.
   `no_jump_with_a_grenade_in_hand`,
   `a_jump_pressed_with_a_grenade_in_hand_costs_none_and_it_is_thrown`.
 - In the game: `--jump-fire-check`, rifle and launcher, a jump and a 4 m fall. It
-  waits for each thing it needs to see, and for the island by real time. It has
+  waits for each thing it needs to see, the weapon in her hands among them, and
+  for the island by real time. It has
   not been seen to pass yet: a run on 2026-12-30 at 84.5 % load printed FAIL with
   the fix in place, and why is **Unknown** (only that line was kept). Its FAIL
   line now says what was wrong. No grenade is in it.

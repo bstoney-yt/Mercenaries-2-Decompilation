@@ -1351,6 +1351,17 @@ impl Player {
         self.character.velocity = v;
         self.character.hold = dt;
         physics.move_character(&mut self.character, Vec3::ZERO, None, dt);
+        // A stagger can carry her over an edge. Her time off the ground
+        // runs on through it, so she is falling as it ends and may not
+        // fire ([`Self::lets_fire`]). From samples: `StaggerLong` leads on
+        // `Falling` to `InAir` `Fall`, neither of which allows weapons.
+        if d.stagger {
+            self.unsupported = if self.character.grounded {
+                0.0
+            } else {
+                self.unsupported + dt
+            };
+        }
         if d.time >= motion.1 {
             let moved = (self.character.position - d.start).with_y(0.0).length();
             eprintln!(
@@ -1615,9 +1626,11 @@ impl Player {
     /// `FALSE` in `JumpTakeoffMoving`, `JumpTakeoffStationary`, `Jump`,
     /// `JumpLandMoving`, `JumpLandStationary`, `FallImpactLight` and
     /// `FallImpactHeavy` (`Upright`), and in `Jump` and `Fall` (`InAir`),
-    /// as in the staggers, which play here as a landing does. It is `TRUE`
-    /// in `ExitSwim`, which plays so too. What reads it is
-    /// [`crate::combat::Trigger`]'s.
+    /// as in the staggers. The two that do not move her play here as a
+    /// landing does; the long one a blast gives is
+    /// [`staggers_long`](Self::staggers_long)'s, which holds all her
+    /// weapons. It is `TRUE` in `ExitSwim`, which plays as a landing too.
+    /// What reads it is [`crate::combat::Trigger`]'s.
     ///
     /// Off a ledge the 360 is in `Fall` once her fall is faster than a
     /// speed of the program's (0x820F9624, not read; 0x8217C4A8). Here it
@@ -3344,7 +3357,8 @@ impl Player {
     /// `HoldGrenade`, `ThrowGrenadeIdle` and `ThrowGrenadeRun`, `Upright`
     /// and `Crouched`, have no transition for `JumpMoving` or
     /// `JumpStationary`, the two messages the button posts (0x82434EC0 to
-    /// 0x82434EF8); the idle, the reloads and the landings have both.
+    /// 0x82434EF8). `Upright`'s idle, reloads and jump landings have both;
+    /// no action of `Crouched` has either.
     /// Inferred from that: no jump. It was not seen in the original.
     fn grenade_keeps_her_down(&self) -> bool {
         self.grabbing.is_some() || self.throwing.is_some()

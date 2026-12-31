@@ -10838,9 +10838,10 @@ impl Combat {
 
     /// A fall, a jump or a landing begins with a throw or her detonator
     /// under way (the jump button does nothing while a grenade is in her
-    /// hand, [`Player`]'s `takes_off`, so for that it is a fall): the explosive in her hand is gone, unthrown, whatever
-    /// the button does after, and the charges are not set off. One that
-    /// had appeared in her hand is spent; before that it costs nothing.
+    /// hand, [`Player`]'s `takes_off`, so for that it is a fall): the
+    /// explosive in her hand is gone, unthrown, whatever the button does
+    /// after, and the charges are not set off. One that had appeared in her
+    /// hand is spent; before that it costs nothing.
     ///
     /// From the 360 code: entering an action that allows no weapons
     /// (+0x1E, [`Trigger::in_action`]), `WeaponUser_OnState` (0x82280FF8)
@@ -19197,6 +19198,49 @@ pub(crate) mod tests {
                 assert!(off > 10, "{off} steps off her feet");
                 assert_eq!(shots(&combat), 2, "{weapon:?} {falls}: one, as she may");
             }
+        }
+    }
+
+    /// A blast's stagger that carries her over an edge, fire held: no shot
+    /// in it, nor in the fall it ends in, and one again on her feet. On
+    /// level ground she may fire as soon as it is over.
+    #[test]
+    fn a_stagger_over_an_edge_ends_in_a_fall_that_holds_her_fire() {
+        for edge in [false, true] {
+            let (mut combat, _) = armed(Weapon::Rifle);
+            let (physics, mut player) = crate::player::tests::stagger_scene();
+            // In the scene's own world, whose floor she stands on.
+            let step = |combat: &mut Combat, player: &mut Player| {
+                player.update(&physics, Default::default(), 1.0 / 60.0);
+                step_alone(combat, player, HELD);
+            };
+            step_alone(&mut combat, &mut player, Trigger::default());
+            assert!(player.stagger(&crate::player::tests::blast(Vec3::Z), false));
+            if edge {
+                player.character.position.y += 40.0;
+                player.character.grounded = false;
+            }
+            step(&mut combat, &mut player);
+            let mut steps = 0;
+            while player.driven.is_some() {
+                assert_eq!(shots(&combat), 0, "edge {edge}, in the stagger");
+                step(&mut combat, &mut player);
+                steps += 1;
+                assert!(steps < 120, "it ends");
+            }
+            assert_eq!(player.lets_fire(), !edge);
+            if edge {
+                // Longer than a step off a ledge may last.
+                for i in 0..20 {
+                    assert!(!player.character.grounded, "step {i}");
+                    assert!(!player.lets_fire(), "step {i} of the fall");
+                    assert_eq!(shots(&combat), 0, "step {i} of the fall");
+                    step(&mut combat, &mut player);
+                }
+                continue;
+            }
+            step(&mut combat, &mut player);
+            assert!(shots(&combat) > 0, "she fires again");
         }
     }
 
