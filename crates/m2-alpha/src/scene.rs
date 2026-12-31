@@ -2573,6 +2573,20 @@ impl ParkedVehicle {
         }
     }
 
+    /// Which of the nodes its lamps hang on are broken
+    /// ([`m2_engine::vehicle_lamps::broken`]).
+    fn broken_lamps(&self) -> Vec<u16> {
+        let (Some(dm), Some(p)) = (self.spec.damage.as_deref(), self.parts.as_ref()) else {
+            return Vec::new();
+        };
+        if p.untouched() {
+            return Vec::new();
+        }
+        (self.model.lamps_on())
+            .filter(|&n| m2_engine::vehicle_lamps::broken(dm, p, n))
+            .collect()
+    }
+
     /// Throws off the parts its state machine let go since last asked,
     /// from where it stands (`body`).
     pub fn throw_loose(&mut self, body: Mat4) {
@@ -5143,6 +5157,16 @@ impl Scene {
                     (Some(p), Some(dm)) if !p.untouched() => Some(p.hidden(dm)),
                     _ => None,
                 };
+                let broken = v.broken_lamps();
+                if broken != v.model.broken_lamps {
+                    let name = |&n: &u16| v.spec.node_names.get(usize::from(n)).copied();
+                    let names: Vec<u32> = broken.iter().filter_map(name).collect();
+                    eprintln!(
+                        "lamps: {} of vehicle {i} broken, dark from now on: {names:08x?}",
+                        v.spec.label
+                    );
+                    v.model.broken_lamps = broken;
+                }
                 queue.moved(true);
                 for l in &v.loose {
                     v.model.draw_hiding(queue, l.world(), &l.hidden);

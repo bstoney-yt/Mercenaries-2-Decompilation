@@ -2297,11 +2297,7 @@ impl Hijacks {
         let seating = v.spec.seating.as_deref()?;
         let name = seating.entrance(b.entrance?)?.params.door?;
         let door = *seating.doors.iter().find(|d| d.name == name)?;
-        // Thrown off (its node no longer shown): no door to open.
-        let node = v.spec.node_names.iter().position(|&n| n == door.bone);
-        if let (Some(p), Some(dm), Some(n)) = (&v.parts, v.spec.damage.as_deref(), node)
-            && p.hidden(dm).get(n).copied().unwrap_or(false)
-        {
+        if self.torn_off(game, b) {
             return None;
         }
         let swing = self
@@ -2309,6 +2305,25 @@ impl Hijacks {
             .get(&(b.vehicle, name))
             .map_or_else(|| Swing::new(&door), |d| d.1);
         Some((door, swing))
+    }
+
+    /// Whether her boarding's entrance has a door, but it is torn off (none
+    /// of its panels shown): there is none to open or shut.
+    fn torn_off(&self, game: &Game, b: &crate::boarding::Boarding) -> bool {
+        let bone = || {
+            let v = game.scene.vehicles.get(b.vehicle)?;
+            let seating = v.spec.seating.as_deref()?;
+            let name = seating.entrance(b.entrance?)?.params.door?;
+            let bone = seating.doors.iter().find(|d| d.name == name)?.bone;
+            let node = v.spec.node_names.iter().position(|&n| n == bone)?;
+            let hidden = v.parts.as_ref()?.hidden(v.spec.damage.as_deref()?);
+            Some(m2_engine::vehicle_door::gone(
+                node,
+                &v.spec.node_parents,
+                &hidden,
+            ))
+        };
+        bone().unwrap_or(false)
     }
 
     /// Plays her boarding of vehicle `i` ([`Game::boarding`]) on: her clip
@@ -2400,7 +2415,10 @@ impl Hijacks {
                 game.scene.vehicles[i].spec.label,
                 b.entrance,
                 door.map_or_else(
-                    || "none".to_owned(),
+                    || match self.torn_off(game, &b) {
+                        true => "torn off, none of its parts shown".to_owned(),
+                        false => "none".to_owned(),
+                    },
                     |(d, s)| format!(
                         "{:08x}, {:.0} degrees open",
                         d.name,

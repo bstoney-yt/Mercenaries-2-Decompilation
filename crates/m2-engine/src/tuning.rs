@@ -3755,8 +3755,12 @@ mod tests {
 /// 0.32).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CarWheel {
-    /// The node's name hash (field 0xF0AD2D6E, +0x0).
+    /// The node's name hash (field `SuspBone`, 0xF0AD2D6E, +0x0).
     pub node: u32,
+    /// The name hash of the node its steering turns (field `VisYawBone`,
+    /// 0x2C958EB8, +0x4; 0 without): on a motorbike's front wheel its
+    /// handlebars, above the fork ([`crate::VehicleSpec::steering_column`]).
+    pub yaw: u32,
     /// On the back axle (field 0xFA8F0BBF, +0x10, not 0).
     pub back: bool,
 }
@@ -3772,6 +3776,7 @@ pub fn car_wheels(db: &Layer<'_>) -> HashMap<u32, Vec<CarWheel>> {
                 .filter_map(|r| {
                     Some(CarWheel {
                         node: t.word(r, 0xf0ad_2d6e)?,
+                        yaw: t.word(r, 0x2c95_8eb8).unwrap_or(0),
                         back: t.word(r, 0xfa8f_0bbf)? != 0,
                     })
                 })
