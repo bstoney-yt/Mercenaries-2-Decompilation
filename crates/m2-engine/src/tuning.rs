@@ -3322,6 +3322,52 @@ mod tests {
         assert_eq!((c.rig.distance, c.driver), (7.0, false));
     }
 
+    /// A `_CarWheel` record gives the node its steering turns: on a
+    /// motorbike, all that has its handlebars turn.
+    #[test]
+    fn a_car_wheel_is_read_with_the_node_its_steering_turns() {
+        use m2_assets::layer::{Component, Field, Layer};
+        let bike = 0x8000_0001;
+        let keys = [name_hash("SuspBone"), name_hash("VisYawBone"), 0xfa8f_0bbf];
+        let mut data = Vec::new();
+        for words in [[0x12, 0x11, 0], [0x15, 0, 1]] {
+            for w in [1, bike].iter().chain(&words) {
+                data.extend(u32::to_le_bytes(*w));
+            }
+        }
+        let field = |(i, &name_hash): (usize, &u32)| Field {
+            ty: 5,
+            name_hash,
+            unk_0x08: 0,
+            offset: 4 * i as u16,
+            bit_shift: 0,
+            bit_width: 0,
+        };
+        let read = car_wheels(&Layer {
+            header: [0, 0],
+            enums: &[],
+            components: vec![Component {
+                name: "_CarWheel",
+                hash: name_hash("_CarWheel"),
+                version: 1,
+                count: 2,
+                flags: 0,
+                record_size: 12,
+                fields: keys.iter().enumerate().map(field).collect(),
+                data: &data,
+                grouped: true,
+            }],
+            flgt: 0,
+            flags: &[],
+            uniq: &[],
+        });
+        let wheel = |node, yaw, back| CarWheel { node, yaw, back };
+        assert_eq!(
+            read[&bike],
+            [wheel(0x12, 0x11, false), wheel(0x15, 0, true)]
+        );
+    }
+
     // The field names hash to the keys the AMX-30's components use.
     #[test]
     fn the_guessed_names_hash_to_the_fields_keys() {
@@ -3843,8 +3889,12 @@ mod tests {
 /// 0.32).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CarWheel {
-    /// The node's name hash (field 0xF0AD2D6E, +0x0).
+    /// The node's name hash (field `SuspBone`, 0xF0AD2D6E, +0x0).
     pub node: u32,
+    /// The name hash of the node its steering turns (field `VisYawBone`,
+    /// 0x2C958EB8, +0x4; 0 without): on a motorbike's front wheel its
+    /// handlebars, above the fork ([`crate::VehicleSpec::steering_column`]).
+    pub yaw: u32,
     /// On the back axle (field 0xFA8F0BBF, +0x10, not 0).
     pub back: bool,
 }
@@ -3860,6 +3910,7 @@ pub fn car_wheels(db: &Layer<'_>) -> HashMap<u32, Vec<CarWheel>> {
                 .filter_map(|r| {
                     Some(CarWheel {
                         node: t.word(r, 0xf0ad_2d6e)?,
+                        yaw: t.word(r, 0x2c95_8eb8).unwrap_or(0),
                         back: t.word(r, 0xfa8f_0bbf)? != 0,
                     })
                 })

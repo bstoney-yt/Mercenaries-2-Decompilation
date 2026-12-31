@@ -6,6 +6,10 @@ turned the wrong way. **What was seen is not established.** Her hands did
 not go by the front wheel, which can look so and is corrected; the drawn fork
 turns the right way in our code. A play check has to say.
 
+**Since then** the bars were found to stay still on every motorbike, and which
+node turns about which axis was read:
+[torn-doors-broken-lamps-and-bars.md](torn-doors-broken-lamps-and-bars.md).
+
 The addresses are from earlier rounds' notes. Neither the 360 program nor the
 game's data was at hand, so nothing was read in them again.
 

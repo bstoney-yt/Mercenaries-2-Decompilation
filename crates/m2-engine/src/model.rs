@@ -2784,6 +2784,9 @@ pub struct GpuModel {
     pub lamps: Lamps,
     /// The nodes those lamps hang on ([`CpuModel::lamp_nodes`]).
     lamp_nodes: [Vec<u16>; 3],
+    /// Those of them that are broken: dark, lit or not
+    /// ([`crate::vehicle_lamps::broken`]).
+    pub broken_lamps: Vec<u16>,
     /// The material each of its records got from the [`MaterialCache`],
     /// one hold each, given back by [`release`](Self::release).
     material_ids: Vec<MaterialId>,
@@ -3116,6 +3119,7 @@ impl GpuModel {
             looks: cpu.looks.clone(),
             lamps: Lamps::default(),
             lamp_nodes: cpu.lamp_nodes.clone(),
+            broken_lamps: Vec::new(),
             unloaded: false,
             texture_level: None,
             left_out: crate::sign_log::left_out(cpu, materials),
@@ -3455,7 +3459,7 @@ impl GpuModel {
 
     /// The look to draw in with the lit lamps' nodes shown
     /// ([`Self::lamps`]): the given one, else the parts' or the intact
-    /// one, with those nodes unhidden. `None` when no lamp is lit (or the
+    /// one, with those nodes unhidden but the broken ones'. `None` when no lamp is lit (or the
     /// model is wrecked), leaving the look as it was.
     fn lamp_look(&self, look: Option<&[bool]>) -> Option<Vec<bool>> {
         let on = self.lamps.on();
@@ -3468,14 +3472,19 @@ impl GpuModel {
         let mut mask = base.to_vec();
         for (lit, nodes) in on.iter().zip(&self.lamp_nodes) {
             if *lit {
-                for &n in nodes {
-                    if let Some(h) = mask.get_mut(usize::from(n)) {
+                for n in nodes.iter().filter(|n| !self.broken_lamps.contains(n)) {
+                    if let Some(h) = mask.get_mut(usize::from(*n)) {
                         *h = false;
                     }
                 }
             }
         }
         Some(mask)
+    }
+
+    /// The nodes its lamps hang on, of every kind.
+    pub fn lamps_on(&self) -> impl Iterator<Item = u16> + '_ {
+        self.lamp_nodes.iter().flatten().copied()
     }
 
     /// Per node, whether it is hidden as the model stands now: its parts'
@@ -3824,6 +3833,25 @@ mod tests {
         // Loaded already: a second reload does nothing.
         assert!(!m.reload(&mut backend, &mut cache, &cpu).unwrap());
         assert_eq!(backend.live_buffers().vertex, pieces);
+    }
+
+    /// Braking lights the brake lamps that are whole: a broken one stays
+    /// hidden beside them.
+    #[test]
+    fn a_broken_lamp_stays_dark_while_braking() {
+        let mut backend = NullBackend::new();
+        let mut cache = MaterialCache::new();
+        let mut cpu = crate::osprey::model();
+        cpu.hidden = [vec![false, true, true, true], vec![false; 4]];
+        cpu.lamp_nodes = [vec![1, 2], vec![3], Vec::new()];
+        let mut m = GpuModel::upload(&mut backend, &mut cache, &cpu).unwrap();
+        assert_eq!(m.lamps_on().collect::<Vec<_>>(), [1, 2, 3]);
+        m.lamps.brake = true;
+        assert_eq!(m.lamp_look(None), Some(vec![false, false, false, true]));
+        m.broken_lamps = vec![1];
+        assert_eq!(m.lamp_look(None), Some(vec![false, true, false, true]));
+        m.broken_lamps = vec![1, 2];
+        assert_eq!(m.lamp_look(None), Some(vec![false, true, true, true]));
     }
 
     /// A model read again at another level swaps in place: same buffer

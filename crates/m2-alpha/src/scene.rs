@@ -2580,6 +2580,20 @@ impl ParkedVehicle {
         }
     }
 
+    /// Which of the nodes its lamps hang on are broken
+    /// ([`m2_engine::vehicle_lamps::broken`]).
+    fn broken_lamps(&self) -> Vec<u16> {
+        let (Some(dm), Some(p)) = (self.spec.damage.as_deref(), self.parts.as_ref()) else {
+            return Vec::new();
+        };
+        if p.untouched() {
+            return Vec::new();
+        }
+        (self.model.lamps_on())
+            .filter(|&n| m2_engine::vehicle_lamps::broken(dm, p, n))
+            .collect()
+    }
+
     /// Throws off the parts its state machine let go since last asked,
     /// from where it stands (`body`).
     pub fn throw_loose(&mut self, body: Mat4) {
@@ -5178,6 +5192,20 @@ impl Scene {
                     (Some(p), Some(dm)) if !p.untouched() => Some(p.hidden(dm)),
                     _ => None,
                 };
+                let broken = v.broken_lamps();
+                if broken != v.model.broken_lamps {
+                    let names: Vec<u32> = (broken.iter())
+                        .filter(|n| !v.model.broken_lamps.contains(n))
+                        .filter_map(|&n| v.spec.node_names.get(usize::from(n)).copied())
+                        .collect();
+                    if !names.is_empty() {
+                        eprintln!(
+                            "lamps: {} of vehicle {i} broken, dark from now on: {names:08x?}",
+                            v.spec.label
+                        );
+                    }
+                    v.model.broken_lamps = broken;
+                }
                 queue.moved(true);
                 for l in &v.loose {
                     v.model.draw_hiding(queue, l.world(), &l.hidden);
@@ -6152,6 +6180,80 @@ pub(crate) mod tests {
         assert!(!v.engine_on(true));
         let crewed = parked(Some(1), None);
         assert!(crewed.engine_on(false));
+    }
+
+    /// The message that hurts [`car_in_parts`]' parts.
+    pub(crate) const HURT: u32 = 0x11;
+
+    /// Gives `v` two parts: a rear quarter (node 1; its panel 2 holds the
+    /// lamp 3), which [`HURT`] dents, and a door (its bone 4, as the 360's
+    /// models have it; its panel 5), which it takes off. Node `n` is named
+    /// `100 + n`.
+    pub(crate) fn car_in_parts(v: &mut super::ParkedVehicle) {
+        use m2_assets::model::{Node, PartMachine, PartStates, STATE_INTACT, StateActs};
+        use m2_engine::vehicle_damage::{DamageModel, PartDamage};
+        let parents = [None, Some(0), Some(1), Some(2), Some(0), Some(4)];
+        let nodes: Vec<Node> = (100..)
+            .zip(parents)
+            .map(|(name_hash, parent)| Node {
+                name_hash,
+                parent,
+                ..Default::default()
+            })
+            .collect();
+        let part = |node: u16, hurt: Vec<(u16, bool)>| PartMachine {
+            node: Some(node),
+            states: vec![(STATE_INTACT, vec![(node + 1, true)]), (0x22, hurt)],
+            starts: [None; 2],
+            acts: vec![
+                StateActs {
+                    on: vec![(HURT, 0x22)],
+                    ..StateActs::default()
+                },
+                StateActs::default(),
+            ],
+        };
+        let model = DamageModel {
+            states: PartStates {
+                switchable: vec![2, 5],
+                machines: vec![part(1, vec![(2, true)]), part(4, Vec::new())],
+                ..PartStates::default()
+            },
+            rest: vec![m2_math::glam::Mat4::IDENTITY; nodes.len()],
+            nodes,
+            boxes: vec![None; 2],
+        };
+        v.spec.node_names = (100..106).collect();
+        v.spec.node_parents = parents.to_vec();
+        v.parts = Some(PartDamage::new(&model, &Default::default()));
+        v.spec.damage = Some(std::sync::Arc::new(model));
+    }
+
+    /// Drawn, a car whose rear quarter is dented has that quarter's lamp
+    /// told broken to its model, which keeps it dark however it brakes.
+    #[test]
+    fn a_dented_cars_lamp_is_broken_as_it_is_drawn() {
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = super::Scene::new(&mut backend).unwrap();
+        scene.world = Some(m2_engine::World::by_hand(Default::default()).unwrap());
+        let mut cpu = m2_engine::osprey::model();
+        cpu.lamp_nodes = [vec![3], Vec::new(), Vec::new()];
+        let mut car = parked(None, None);
+        car_in_parts(&mut car);
+        let mut materials = m2_engine::MaterialCache::new();
+        car.model = m2_engine::GpuModel::upload(&mut backend, &mut materials, &cpu).unwrap();
+        scene.vehicles.push(car);
+        let mut broken = |scene: &mut super::Scene| {
+            let (mut queue, view) = (m2_render::DrawQueue::new(), m2_render::View::default());
+            let fight = crate::combat::Combat::default();
+            scene.draw(&mut backend, &mut queue, &view, &fight).unwrap();
+            scene.vehicles[0].model.broken_lamps.clone()
+        };
+        assert!(broken(&mut scene).is_empty(), "whole");
+        let v = &mut scene.vehicles[0];
+        let model = v.spec.damage.clone().unwrap();
+        v.parts.as_mut().unwrap().send(&model, 0, HURT);
+        assert_eq!(broken(&mut scene), [3]);
     }
 
     pub(crate) fn parked(spot: Option<u32>, guid: Option<u32>) -> super::ParkedVehicle {

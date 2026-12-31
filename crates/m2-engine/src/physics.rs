@@ -20555,7 +20555,7 @@ mod tests {
             .iter()
             .map(|w| Mat4::from_translation(w.centre))
             .collect();
-        let record = |node, back| crate::tuning::CarWheel { node, back };
+        let record = |node, back| crate::tuning::CarWheel { node, yaw: 0, back };
         let s = spec.clone().with_car_wheels(&[
             record(0x20, false),
             record(0x23, true),
@@ -20582,18 +20582,22 @@ mod tests {
         let records = [
             crate::tuning::CarWheel {
                 node: 0x10,
+                yaw: 0,
                 back: false,
             },
             crate::tuning::CarWheel {
                 node: 0x11,
+                yaw: 0,
                 back: true,
             },
             crate::tuning::CarWheel {
                 node: 0x12,
+                yaw: 0,
                 back: true,
             },
             crate::tuning::CarWheel {
                 node: 0x13,
+                yaw: 0,
                 back: false,
             },
         ];
@@ -20619,6 +20623,7 @@ mod tests {
             .enumerate()
             .map(|(i, w)| crate::tuning::CarWheel {
                 node: i as u32,
+                yaw: 0,
                 back: !w.steers,
             })
             .collect();
