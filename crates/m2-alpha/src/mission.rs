@@ -61,6 +61,8 @@ use crate::ridehijack::{self, RideHijack};
 use crate::scene::NOT_DRIVABLE;
 use crate::support::{self, FALLBACK_AFTER, Kind};
 
+#[cfg(test)]
+mod pda_pause;
 mod script_buttons;
 pub use script_buttons::play_tick;
 
@@ -569,6 +571,18 @@ end
 /// callback directly), so its hide, passed on as a `GuiManager` call, left
 /// the HUD's count at 1 and the HUD asleep once the contract's fanfare
 /// closed (VzaCon001's end, as she comes out at the PMC's hut).
+///
+/// `Pda:SetSuppressed` does nothing here when a fanfare calls it, for the
+/// same reason: `CommenceFanfare` suppresses the PDA and
+/// `_DeleteFanfareWidget` lets it go (`MrxGuiHudMessage`, `vz_da6af53d`,
+/// lines 648 to 650 and 1007 to 1008; recovered data). The HUD's copy does
+/// both to the HUD's PDA. Here only the first ran, and after one fanfare
+/// [`pda_refused`] held for good: the PDA never paused the game again.
+/// Told by the caller's module, not by `__m2_in_hud_call`: `Commence` only
+/// queues the fanfare, which starts after the call has returned when another
+/// is up or `MrxState` has the queue paused (`_tFanfareQueue`,
+/// `vz_7f4bf50e`, lines 1312 to 1374 and 1561 to 1567; recovered data).
+/// `MrxState`'s and `MrxBriefing`'s own calls count as they would.
 const HUD_CALLS: &str = r#"
 __m2_hud_calls = {}
 __m2_hud_call_count = 0
@@ -695,6 +709,19 @@ for group, names in pairs(methods) do
                 return r
             end
         end
+    end
+end
+if type(Pda) == "table" and type(Pda.SetSuppressed) == "function" then
+    local suppress = Pda.SetSuppressed
+    Pda.SetSuppressed = function(...)
+        -- The caller's environment is its module: 3 is past `pcall` and
+        -- this function.
+        local ok, caller = pcall(getfenv, 3)
+        if ok and type(caller) == "table"
+            and type(rawget(caller, "CommenceFanfare")) == "function" then
+            return
+        end
+        return suppress(...)
     end
 end
 "#;
@@ -2914,7 +2941,24 @@ impl MissionLink {
     /// Advances the scripts by `dt` seconds of play: tells them where the
     /// player is and who died, and carries out what they ask of the
     /// player.
+    ///
+    /// With the PDA open the world stands ([`Game::pda_pauses`]): what goes
+    /// by its time gets none here, and the scripts' own clocks see to
+    /// theirs ([`Mission::set_pda_paused`]).
     pub fn tick(&mut self, game: &mut Game, dt: f32) {
+        let refused = match &self.state {
+            State::Running(m) if game.support.pda => pda_refused(m.lua(), game.pda_paused),
+            _ => false,
+        };
+        if refused != std::mem::replace(&mut game.pda_refused, refused) && refused {
+            eprintln!("PDA: the scripts would not have it open now; play runs on");
+        }
+        let real_dt = dt;
+        let (dt, world_step) = if game.pda_paused {
+            (0.0, 0.0)
+        } else {
+            (dt, STEP)
+        };
         static SAID: Every = Every::new(SAY_EVERY);
         if SAID.due()
             && let State::Running(m) = &self.state
@@ -3484,7 +3528,10 @@ impl MissionLink {
                 self.ashore = 0;
             }
         }
-        self.blasts.extend(game.combat.explosions());
+        // The last step's, still there while the PDA has the world stand.
+        if !game.pda_paused {
+            self.blasts.extend(game.combat.explosions());
+        }
         lap.mark("scripts: blasts");
         // The support's steps (the satellite's, the PDA's), posted as the
         // game's interface posts them, for the scripts waiting on them
@@ -4699,7 +4746,8 @@ impl MissionLink {
         lap.mark("scripts: context offer");
         // Each frame, as the 360's minimap does (`m2_game::radar_anim`).
         mission.world().borrow_mut().hud.step_radar(dt);
-        self.lag += dt;
+        self.lag += real_dt;
+        mission.set_pda_paused(game.pda_paused);
         let mut lines = Vec::new();
         while self.lag >= STEP {
             self.lag -= STEP;
@@ -4891,7 +4939,13 @@ impl MissionLink {
                 self.job.as_ref().map_or(&[][..], |j| j.bounty_quarry()),
             );
             scripts_foes_get_out(game, mission, &mut self.vehicles);
-            ride_along(game, mission, &mut self.vehicles, &mut self.out_for, STEP);
+            ride_along(
+                game,
+                mission,
+                &mut self.vehicles,
+                &mut self.out_for,
+                world_step,
+            );
             // Those she killed die by her hand: a job's hero-only bounty
             // counts them.
             let hero = mission.world().borrow().player;
@@ -5044,7 +5098,7 @@ impl MissionLink {
                 .collect();
             if game
                 .support
-                .fallback(Kind::SatelliteBomb, !sturdy.is_empty(), STEP)
+                .fallback(Kind::SatelliteBomb, !sturdy.is_empty(), world_step)
             {
                 // Their own free bomb, as the first contract gives it.
                 let given = mission.run(SAT_BOMB_FALLBACK, "satellite bomb fallback");
@@ -5057,7 +5111,7 @@ impl MissionLink {
             // by its speed of late, as the gate stops it.
             let driving = game.driving();
             let speed = driving.map_or(0.0, |(_, v)| v.abs());
-            self.speed = speed.max(self.speed - SPEED_FADE * STEP);
+            self.speed = speed.max(self.speed - SPEED_FADE * world_step);
             let ram = driving
                 .filter(|_| self.speed >= RAM_SPEED)
                 .map(|(at, _)| at);
@@ -5175,7 +5229,11 @@ impl MissionLink {
                         && p.character.position.y > WATERLINE + ASHORE_HEIGHT
                 })
                 && self.vehicles.riding.is_none();
-            self.ashore_for = if on_land { self.ashore_for + STEP } else { 0.0 };
+            self.ashore_for = if on_land {
+                self.ashore_for + world_step
+            } else {
+                0.0
+            };
             if mission.now() >= SUPPORT_AFTER && self.ashore_for >= SUPPORT_ASHORE {
                 for key in std::mem::take(&mut self.support) {
                     mission.stock_support(&key, 1, SUPPORT_CASH, SUPPORT_FUEL);
@@ -5248,6 +5306,13 @@ impl MissionLink {
             // ... and settles there after a thrown marker's time: the
             // manager checks the spot in between (its validation queue),
             // and a mark settled at once is never taken up.
+            if game.pda_paused {
+                for t in (self.aimed.iter_mut().map(|a| &mut a.2))
+                    .chain(self.vehicles.landing.values_mut())
+                {
+                    *t += f64::from(STEP);
+                }
+            }
             let now = mission.now();
             for (g, at, _) in self.aimed.extract_if(.., |a| a.2 <= now) {
                 mission.designator_settled(g, at.to_array());
@@ -7566,6 +7631,36 @@ fn allows_retry(lua: &mlua::Lua, seq: u64) -> bool {
         t.get::<mlua::Value>("bAllowRetry"),
         Ok(mlua::Value::Boolean(false))
     )
+}
+
+/// Whether the mission's scripts would not have the PDA open: the HUD's
+/// PDA, in a Lua state of its own, can't ask them.
+///
+/// Recovered data: `MrxGuiPda`'s `Open` gives up while `MrxState` is locked
+/// or the PDA is suppressed; its `SetSuppressed`, which `MrxState` calls as
+/// it fades out and in, also closes one that is open. So a lock counts only
+/// until the PDA is open (`open`). The rest that `Open` looks at (a dialog
+/// box up, someone else holding the controls) is the HUD's own to know.
+fn pda_refused(lua: &mlua::Lua, open: bool) -> bool {
+    lua.load(
+        r#"
+        local open = ...
+        local s = rawget(_G, "MrxState")
+        if not open and type(s) == "table" and type(s.IsLocked) == "function"
+            and s.IsLocked() then return true end
+        local g = rawget(_G, "MrxGui")
+        if type(g) ~= "table" or type(g.GetWidgetByNameAndOwner) ~= "function" then
+            return false
+        end
+        local w = g.GetWidgetByNameAndOwner("PDA", Player.GetLocalPlayer())
+        local d = type(w) == "table" and rawget(w, "CustomData")
+        local n = type(d) == "table" and d.nSuppressedCount
+        return type(n) == "number" and n > 0.5
+        "#,
+    )
+    .set_name("pda refused")
+    .call(open)
+    .unwrap_or(false)
 }
 
 fn waiting_fanfare(lua: &mlua::Lua) -> Option<u64> {
@@ -16144,6 +16239,21 @@ mod tests {
             let prompts = link.hijack_prompts().unwrap();
             let hint = crate::hijack::key_hint(&prompts[0], &keys);
             assert_eq!(hint.as_deref(), Some(key));
+            // Pressed in the PDA, it is not the hijack's.
+            game.support.pda = true;
+            input.button(action, true);
+            crate::ridehijack::tick_hijacks(
+                Some(&mut link),
+                Some(&mut hijacks),
+                &mut game,
+                &mut input,
+                0.1,
+            );
+            game.support.pda = false;
+            input.button(action, false);
+            input.clear_pressed();
+            link.tick(&mut game, 0.1);
+            assert_eq!(up(&link), Some(button), "still asked for");
             input.button(action, true);
             crate::ridehijack::tick_hijacks(
                 Some(&mut link),

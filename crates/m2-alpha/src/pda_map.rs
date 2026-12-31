@@ -245,6 +245,16 @@ impl PdaMap {
         self.picked = now;
     }
 
+    /// Where the map's picture is under its window, if the map is loaded:
+    /// what a pan moves.
+    pub fn place(&self, rt: &mut Runtime) -> Option<[f64; 2]> {
+        let level = rt.level(1)?;
+        let map = rt.avm.get(&mut rt.player, &level, "map_mc");
+        let inner = rt.avm.get(&mut rt.player, &map, "insidemap_mc");
+        inner.clip()?;
+        Some(["_x", "_y"].map(|n| number(Some(&rt.avm.get(&mut rt.player, &inner, n)))))
+    }
+
     /// What shows, for `--pda-check`: read back from the movie.
     pub fn marks(&self, rt: &mut Runtime) -> Marks {
         let Some(level) = rt.level(1) else {

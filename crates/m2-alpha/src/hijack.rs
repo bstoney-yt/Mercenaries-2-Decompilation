@@ -4843,6 +4843,29 @@ pub(crate) mod tests {
         assert!(h.rider_looks.is_empty());
     }
 
+    /// With the PDA open nobody is moved, and no door swings.
+    #[test]
+    fn hijacks_and_seats_wait_for_the_pda() {
+        let mut game = Play::new(&[]).game;
+        let mut h = ready();
+        let door = Door {
+            name: 5,
+            kind: 0,
+            bone: 1,
+            axis: Vec3::Y,
+            open_angle: 1.0,
+            time_to_open: 0.5,
+            time_to_close: 0.5,
+            start_open: false,
+        };
+        request_door(&mut h.doors, 0, door, true);
+        for (paused, turned) in [(true, 0), (false, 1)] {
+            game.pda_paused = paused;
+            crate::ridehijack::place_hijacks(&mut h, &mut game, 0.1);
+            assert_eq!(game.scene.vehicles[0].door_turns.len(), turned);
+        }
+    }
+
     /// The vehicle a hijack plays on keeps its slot while it does.
     #[test]
     fn a_hijacked_vehicles_slot_is_given_to_no_other() {

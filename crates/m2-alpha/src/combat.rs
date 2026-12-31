@@ -4767,6 +4767,12 @@ impl Combat {
         })
     }
 
+    /// A blast at `at`, as heard.
+    #[cfg(test)]
+    pub fn blast_for_test(&mut self, at: Vec3) {
+        self.sounds.push(Sound::Explosion { at, of: None });
+    }
+
     pub fn take_sounds(&mut self) -> Vec<Sound> {
         std::mem::take(&mut self.sounds)
     }
