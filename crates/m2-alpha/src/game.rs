@@ -4758,7 +4758,7 @@ impl Game {
                         &self.scene.people,
                         v,
                         entrance,
-                    ))
+                    )?)
                 };
                 let key = db.localized_keys(&spec.label, spec.model).first().copied();
                 Some((
@@ -8915,7 +8915,10 @@ fn shown_key(db: &Templates, t: u32, or: Option<u32>) -> Option<u32> {
 /// for its prompt ([`crate::action_prompt::vehicle_action`]): the seat it
 /// gives her (before any slide over, as `0x82299D68`), the entrance's
 /// `bLadder`, the template's physics, whether it rides on two wheels,
-/// and its crew and whether they are hostile to her. The 360 asks the
+/// and its crew and whether they are hostile to her. `None` where it gives
+/// her no seat: the 360 offers nothing there (`Player_PickUseAction`,
+/// 0x82432F68), as at the bed of a gun truck whose gunner is aboard, a seat
+/// not hijackable. The 360 asks the
 /// vehicle's own standing with the players (`0x822F08D0`, below -33);
 /// the alpha asks whether its riders' factions fight her.
 fn approach(
@@ -8923,12 +8926,12 @@ fn approach(
     people: &crate::npc::People,
     v: &ParkedVehicle,
     entrance: Option<u32>,
-) -> crate::action_prompt::Approach {
+) -> Option<crate::action_prompt::Approach> {
     use m2_engine::world::VehicleKind;
     let ride = crate::ride::Ride::of(v);
     let labels = db.vehicle_labels_for(&v.spec.label, v.spec.model);
-    let seat = crate::ride::board(ride, entrance, crate::ride::car_or_truck(&labels), people)
-        .and_then(|b| b.slid_from.or(b.seat));
+    let b = crate::ride::board(ride, entrance, crate::ride::car_or_truck(&labels), people)?;
+    let seat = b.slid_from.or(b.seat);
     let ladder = entrance
         .and_then(|e| ride.seating?.entrance(e))
         .is_some_and(|e| e.params.ladder);
@@ -8947,7 +8950,7 @@ fn approach(
         } else {
             VehicleKind::Car
         }));
-    crate::action_prompt::Approach {
+    Some(crate::action_prompt::Approach {
         role: ride.role(seat),
         ladder,
         physics,
@@ -8957,7 +8960,7 @@ fn approach(
             .crew
             .iter()
             .any(|(_, who)| crate::npc::faction_of(who).is_some_and(|f| people.fights_for(f))),
-    }
+    })
 }
 
 /// The name the game shows for template `t` (or, without one, for `or`):
@@ -10439,6 +10442,80 @@ pub fn scope_next(
 
 #[cfg(test)]
 mod tests {
+    /// Behind a jeep like the Raven: with a gunner of a faction at peace
+    /// with her in the bed, whose seat can't be hijacked, that entrance gives
+    /// her no seat and nothing is offered; with the bed empty its gun is.
+    #[test]
+    fn a_manned_guns_entrance_offers_nothing() {
+        use m2_engine::seats::{Entrance, EntranceParams, EntranceToSeatRow, Seat, VehicleSeats};
+        use m2_math::glam::Vec3;
+        let hash = m2_assets::name_hash;
+        let seat = |name: &str, entrance: &str, driver: bool| Seat {
+            name: hash(name),
+            hardpoint: None,
+            driver,
+            gunner: !driver,
+            hijackable: driver,
+            player_use: true,
+            toss_speed: -1.0,
+            min_ditch_speed: 5.0,
+            die_action: Default::default(),
+            rows: vec![EntranceToSeatRow {
+                link_name: hash(entrance),
+                can_enter: true,
+                can_exit: true,
+            }],
+            links: Vec::new(),
+            turret: None,
+            flags: Default::default(),
+            camera: None,
+        };
+        let entrance = |name: &str| Entrance {
+            name: hash(name),
+            hardpoint: None,
+            params: EntranceParams::default(),
+        };
+        let mut spec = crate::npc::tests::tank(Default::default());
+        spec.kind = "car".into();
+        spec.entrances = vec![
+            (entrance("entrance_driver"), Vec3::new(2.0, 0.0, 1.0)),
+            (entrance("entrance_gunner"), Vec3::new(0.0, 0.0, -3.5)),
+        ];
+        spec.seating = Some(std::sync::Arc::new(VehicleSeats {
+            seats: vec![
+                seat("seat_driver", "entrance_driver", true),
+                seat("seat_gunner", "entrance_gunner", false),
+            ],
+            entrances: spec.entrances.iter().map(|e| e.0).collect(),
+            ..Default::default()
+        }));
+        let mut scene = crate::Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+        let mut world = m2_engine::World::by_hand(Default::default()).unwrap();
+        let id = world.physics.add_vehicle(&spec, Vec3::ZERO, 0.0);
+        (scene.vehicles).push(crate::traffic::tests::parked(spec, id, 0x90));
+        scene.world = Some(world);
+        // Behind it, looking its way.
+        let mut her = crate::player::Player::new(0.0, 0.0, -4.0, None);
+        her.landed = true;
+        her.yaw = 0.0;
+        her.character.position = Vec3::new(0.0, 0.0, -4.0);
+        scene.player = Some(her);
+        let camera = crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+        let mut game = super::Game::new(scene, camera);
+        game.on_foot = true;
+        let mut offered = |crew: &[(&str, &str)]| {
+            game.scene.vehicles[0].crew = crew
+                .iter()
+                .map(|&(s, w)| (s.to_owned(), w.to_owned()))
+                .collect();
+            let info = game.hud_info(None);
+            (info.action.map(|a| a.0), info.can_enter.is_some())
+        };
+        let use_it = crate::action_prompt::Action::Use.kind();
+        assert_eq!(offered(&[]), (Some(use_it), true), "the empty gun");
+        assert_eq!(offered(&[("seat_gunner", "OC Soldier")]), (None, false));
+    }
+
     /// AllCon002's shelling, whose owner is China: the soldier a shell
     /// hurts, the one hurt by what it sets off, the vehicle and the prop it
     /// wears down are none of hers and nobody is provoked. A shell of hers,
