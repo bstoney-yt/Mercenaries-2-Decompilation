@@ -10836,8 +10836,9 @@ impl Combat {
         }
     }
 
-    /// A jump, a fall or a landing begins with a throw or her detonator
-    /// under way: the explosive in her hand is gone, unthrown, whatever
+    /// A fall, a jump or a landing begins with a throw or her detonator
+    /// under way (the jump button does nothing while a grenade is in her
+    /// hand, [`Player`]'s `takes_off`, so for that it is a fall): the explosive in her hand is gone, unthrown, whatever
     /// the button does after, and the charges are not set off. One that
     /// had appeared in her hand is spent; before that it costs nothing.
     ///
@@ -19264,19 +19265,13 @@ pub(crate) mod tests {
         assert!(whole.fire && whole.throw && whole.detonate);
     }
 
-    /// Her off her feet, by a jump or by a fall of 6 m, `trigger` held all
-    /// the while: until she may not fire.
-    fn leaves_the_ground(combat: &mut Combat, player: &mut Player, falls: bool, trigger: Trigger) {
-        if falls {
-            player.character.position.y += 6.0;
-            player.character.grounded = false;
-        }
-        let jump = crate::player::Intent {
-            jump: !falls,
-            ..Default::default()
-        };
+    /// Her off her feet by a fall of 6 m, `trigger` held all the while:
+    /// until she may not fire.
+    fn falls_off(combat: &mut Combat, player: &mut Player, trigger: Trigger) {
+        player.character.position.y += 6.0;
+        player.character.grounded = false;
         for _ in 0..60 {
-            step_both(combat, player, jump, trigger);
+            step_both(combat, player, Default::default(), trigger);
             if !player.lets_fire() {
                 return;
             }
@@ -19297,11 +19292,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// A grenade taken in hand on the ground, then a jump or a fall, the
-    /// button let go in the air or held on to the ground: nothing is
-    /// thrown, the grenade is spent, and a new press throws the next.
+    /// Jump pressed all through a grab and a hold, tapped or held down: she
+    /// stays on her feet, no grenade is lost, and letting go of the button
+    /// throws the one in her hand. Then she jumps again.
     #[test]
-    fn a_grenade_in_hand_is_lost_unthrown_in_a_jump_or_a_fall() {
+    fn a_jump_pressed_with_a_grenade_in_hand_costs_none_and_it_is_thrown() {
         let press = Trigger {
             throw: true,
             throw_held: true,
@@ -19311,43 +19306,81 @@ pub(crate) mod tests {
             throw: false,
             ..press
         };
-        for falls in [false, true] {
-            for let_go_in_the_air in [true, false] {
-                let (mut combat, mut player) = armed(Weapon::Rifle);
-                crate::player::tests::give_grab(&mut player);
-                combat.set_thrown(a_grenade(), None, None);
-                combat.grenades = 2;
-                let what = format!("falls {falls}, let go in the air {let_go_in_the_air}");
-                step_both(&mut combat, &mut player, Default::default(), press);
-                for _ in 0..45 {
-                    step_both(&mut combat, &mut player, Default::default(), held);
-                }
-                assert!(combat.grab_pending && player.grabbing.is_some(), "{what}");
-                // Its clip put it in her hand and took it from her count.
-                assert!(combat.held_item().is_some(), "{what}");
-                assert_eq!(combat.grenades, 1, "{what}");
-                leaves_the_ground(&mut combat, &mut player, falls, held);
-                assert_eq!(combat.throw_state(), "none", "{what}");
-                assert_eq!(player.grabbing, None, "{what}");
-                assert_eq!(combat.held_item(), None, "{what}");
-                if !let_go_in_the_air {
-                    lands(&mut combat, &mut player, held);
-                }
-                lands(&mut combat, &mut player, Trigger::default());
-                assert_eq!(combat.fired.grenades, 0, "{what}");
-                assert_eq!(combat.grenades, 1, "{what}: that one is spent");
-                step_both(&mut combat, &mut player, Default::default(), press);
-                lands(&mut combat, &mut player, Trigger::default());
-                assert_eq!(combat.fired.grenades, 1, "{what}: a new press throws");
-                assert_eq!(combat.grenades, 0, "{what}");
+        let jump = crate::player::Intent {
+            jump: true,
+            ..Default::default()
+        };
+        // From the grab's first step, and once she holds it.
+        for from in [0, 40] {
+            let (mut combat, mut player) = armed(Weapon::Rifle);
+            crate::player::tests::give_grab(&mut player);
+            combat.set_thrown(a_grenade(), None, None);
+            combat.grenades = 2;
+            step_both(&mut combat, &mut player, Default::default(), press);
+            for i in 0..60 {
+                let intent = if i >= from { jump } else { Default::default() };
+                step_both(&mut combat, &mut player, intent, held);
+                assert!(player.lets_fire() && !player.in_jump(), "step {i}");
+                assert!(combat.grab_pending, "step {i}");
             }
+            assert!(combat.held_item().is_some());
+            assert_eq!((combat.fired.grenades, combat.grenades), (0, 1));
+            lands(&mut combat, &mut player, Trigger::default());
+            assert_eq!((combat.fired.grenades, combat.grenades), (1, 1));
+            step_both(&mut combat, &mut player, jump, Trigger::default());
+            assert!(player.in_jump(), "thrown, she jumps");
+        }
+    }
+
+    /// A grenade taken in hand on the ground, then a fall, the button let go
+    /// in the air or held on to the ground: nothing is thrown, the grenade
+    /// is spent, and a new press throws the next.
+    #[test]
+    fn a_grenade_in_hand_is_lost_unthrown_in_a_fall() {
+        let press = Trigger {
+            throw: true,
+            throw_held: true,
+            ..Trigger::default()
+        };
+        let held = Trigger {
+            throw: false,
+            ..press
+        };
+        for let_go_in_the_air in [true, false] {
+            let (mut combat, mut player) = armed(Weapon::Rifle);
+            crate::player::tests::give_grab(&mut player);
+            combat.set_thrown(a_grenade(), None, None);
+            combat.grenades = 2;
+            let what = format!("let go in the air {let_go_in_the_air}");
+            step_both(&mut combat, &mut player, Default::default(), press);
+            for _ in 0..45 {
+                step_both(&mut combat, &mut player, Default::default(), held);
+            }
+            assert!(combat.grab_pending && player.grabbing.is_some(), "{what}");
+            // Its clip put it in her hand and took it from her count.
+            assert!(combat.held_item().is_some(), "{what}");
+            assert_eq!(combat.grenades, 1, "{what}");
+            falls_off(&mut combat, &mut player, held);
+            assert_eq!(combat.throw_state(), "none", "{what}");
+            assert_eq!(player.grabbing, None, "{what}");
+            assert_eq!(combat.held_item(), None, "{what}");
+            if !let_go_in_the_air {
+                lands(&mut combat, &mut player, held);
+            }
+            lands(&mut combat, &mut player, Trigger::default());
+            assert_eq!(combat.fired.grenades, 0, "{what}");
+            assert_eq!(combat.grenades, 1, "{what}: that one is spent");
+            step_both(&mut combat, &mut player, Default::default(), press);
+            lands(&mut combat, &mut player, Trigger::default());
+            assert_eq!(combat.fired.grenades, 1, "{what}: a new press throws");
+            assert_eq!(combat.grenades, 0, "{what}");
         }
     }
 
     /// Off her feet before the grenade appeared in her hand: none is
     /// spent. A smoke cut short so stays hers to throw.
     #[test]
-    fn a_grab_cut_by_a_jump_before_its_grenade_appears_costs_none() {
+    fn a_grab_cut_by_a_fall_before_its_grenade_appears_costs_none() {
         for smoke in [false, true] {
             let (mut combat, mut player) = armed(Weapon::Rifle);
             crate::player::tests::give_grab(&mut player);
@@ -19362,7 +19395,7 @@ pub(crate) mod tests {
                 throw_held: true,
                 ..Trigger::default()
             };
-            leaves_the_ground(&mut combat, &mut player, false, held);
+            falls_off(&mut combat, &mut player, held);
             lands(&mut combat, &mut player, Trigger::default());
             assert_eq!((combat.fired.grenades, combat.grenades), (0, 1));
             assert!(!combat.ammo_due && !combat.throwing_designator);
@@ -19370,22 +19403,21 @@ pub(crate) mod tests {
         }
     }
 
-    /// A throw and a detonation under way as she leaves the ground: their
+    /// A throw under way as she falls, a detonation as she jumps: their
     /// clips' events, met in the air, let nothing go and set nothing off.
     #[test]
-    fn a_throw_or_a_detonation_under_way_ends_with_a_jump() {
-        for jump in [false, true] {
+    fn a_throw_or_a_detonation_under_way_ends_off_her_feet() {
+        for falls in [false, true] {
             let (mut combat, mut player) = armed(Weapon::Rifle);
+            if falls {
+                falls_off(&mut combat, &mut player, Trigger::default());
+            }
             combat.throw_in = Some(0.4);
-            let intent = crate::player::Intent {
-                jump,
-                ..Default::default()
-            };
-            player.update(&crate::npc::tests::ground(), intent, 1.0 / 60.0);
+            player.throwing = Some(0.1);
             let (_, rig) = player.model.as_mut().unwrap();
             rig.posted.push("releasegrenade".to_owned());
             step_alone(&mut combat, &mut player, Trigger::default());
-            assert_eq!(combat.fired.grenades, u32::from(!jump));
+            assert_eq!(combat.fired.grenades, u32::from(!falls));
             assert_eq!(combat.throw_state(), "none");
         }
         for jump in [false, true] {

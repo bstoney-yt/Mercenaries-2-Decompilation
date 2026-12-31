@@ -43,6 +43,17 @@ and `FallImpactDeath`, and in `InAir` `Jump` and `Fall`. It is also `FALSE` in
 the three staggers and the bashes. It is `TRUE` in the idles, the firing,
 reload, switch and grenade rows, and in `ExitSwim`.
 
+**The jump button with a grenade in hand.** A new press posts `JumpMoving` or
+`JumpStationary` (0x82434EC0 to 0x82434EF8, recovered code), and only the state
+table turns either into a take-off. In the 360's own table (recovered data, read
+a second time for this) `GrabGrenade`, `HoldGrenade`, `ThrowGrenadeIdle` and
+`ThrowGrenadeRun` have no row for either message, `Upright` or `Crouched`.
+`Upright` `Idle`, the two reloads and the two jump landings have both. So the
+button does nothing from the grab until the throw's clip is over, and costs no
+grenade: **inferred** from the two together, not seen in the original. `Upright`'s
+grenade actions do have `JumpInAir` (to `Jump`) and `Falling` (to `InAir`
+`Fall`), which the physics posts: a fall still takes the grenade.
+
 **After the landing.** The gun's block goes by the pad's held mask (+0x20), not
 its pressed one (+0x1C), and asks for the fire again each frame. So a trigger
 held through a jump starts an automatic gun again on the ground: recovered
@@ -67,6 +78,10 @@ hand, spent if it had appeared there. `Player::lets_fire` is the one place to
 change if firing in the air is ever wanted as an option; there is no such
 option now.
 
+While a grenade or a smoke is grabbed, held or thrown the jump button does
+nothing and is not kept for later (`Player::takes_off`): **inferred**, as above.
+So only a fall can still cost her a grenade in hand.
+
 - **Invented:** she counts as falling once she has been off the ground for
   0.25 s (the ledge's grace, 0x82DE88B0, which the original uses for steering
   only), in place of the unread speed.
@@ -86,11 +101,9 @@ option now.
   reload button is handled earlier (0x82434F94 to 0x82434FEC), with no read of
   the flag there, and the port allows it too. What the original's reload then
   does in the air was not traced.
-- **The jump with a grenade in hand.** In the original's table (recovered data)
-  `GrabGrenade`, `HoldGrenade` and `ThrowGrenadeIdle` of `Upright` have no way
-  into the two take-offs, only into `Jump` and `Fall` once she is off the
-  ground. So the jump button should do nothing there (**inferred**); the port
-  lets her jump, and she loses the grenade.
+- **The detonator and the aim.** `TriggerDetonator` of `Upright` has no row for
+  the jump button either, and no action of `Crouched` (aimed in) has one. The
+  port still jumps there; a jump ends the detonation, and no charge goes off.
 - **Aim and bash** in the air were not traced.
 - **A stagger that moves her** (`StaggerLong`, driven) does not hold her fire
   in the port; the other staggers do.
@@ -101,10 +114,16 @@ option now.
   `a_trigger_let_go_in_the_air_fires_nothing_on_landing`,
   `no_grenade_and_no_detonator_in_a_jump`,
   `a_clips_fire_event_in_a_jump_fires_nothing`,
-  `a_grenade_in_hand_is_lost_unthrown_in_a_jump_or_a_fall`,
-  `a_grab_cut_by_a_jump_before_its_grenade_appears_costs_none`,
-  `a_throw_or_a_detonation_under_way_ends_with_a_jump`,
-  `a_jump_a_fall_and_a_landing_hold_her_fire`.
-- In the game: `--jump-fire-check`, rifle and launcher, a jump and a 4 m fall.
+  `a_grenade_in_hand_is_lost_unthrown_in_a_fall`,
+  `a_grab_cut_by_a_fall_before_its_grenade_appears_costs_none`,
+  `a_throw_or_a_detonation_under_way_ends_off_her_feet`,
+  `a_jump_a_fall_and_a_landing_hold_her_fire`,
+  `no_jump_with_a_grenade_in_hand`,
+  `a_jump_pressed_with_a_grenade_in_hand_costs_none_and_it_is_thrown`.
+- In the game: `--jump-fire-check`, rifle and launcher, a jump and a 4 m fall. It
+  waits for each thing it needs to see, and for the island by real time. It has
+  not been seen to pass yet: a run on 2026-12-30 at 84.5 % load printed FAIL with
+  the fix in place, and why is **Unknown** (only that line was kept). Its FAIL
+  line now says what was wrong. No grenade is in it.
 - Not compared with a recording of the original: no comparison scene jumps or
   fires.
