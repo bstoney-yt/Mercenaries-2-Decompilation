@@ -6121,10 +6121,9 @@ pub(crate) mod tests {
         assert!(!p.start_detonate());
     }
 
-    /// A grab's `createexplosiveprop` is 0.01 s in, before the first step
-    /// ends: met on that step, it puts the grenade in her hand.
-    #[test]
-    fn a_grabs_first_event_is_met_on_its_first_step() {
+    /// Gives her a body with a grab clip, half a second long, that puts the
+    /// grenade in her hand on its first step, and a hold clip.
+    pub(crate) fn give_grab(p: &mut Player) {
         use m2_assets::animation::{Clip, Event};
         let mut rig = crate::npc::tests::rig();
         let skeleton = m2_engine::Skeleton {
@@ -6153,9 +6152,6 @@ pub(crate) mod tests {
             clip(3, "hold", 0.4),
         ]);
         rig.skeleton = std::sync::Arc::new(skeleton);
-        let physics = ground();
-        let dt = 1.0 / 60.0;
-        let mut p = Player::new(0.0, 0.0, 0.0, None);
         p.model = Some((crate::npc::tests::empty_model(), rig));
         p.moves = crate::held::tests::moves();
         p.moves.grab_layers = Some(std::sync::Arc::new(
@@ -6163,6 +6159,16 @@ pub(crate) mod tests {
         ));
         p.moves.held[0].grab = [Some(1), None];
         p.moves.held[0].hold = [Some(2), None];
+    }
+
+    /// A grab's `createexplosiveprop` is 0.01 s in, before the first step
+    /// ends: met on that step, it puts the grenade in her hand.
+    #[test]
+    fn a_grabs_first_event_is_met_on_its_first_step() {
+        let physics = ground();
+        let dt = 1.0 / 60.0;
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        give_grab(&mut p);
         for _ in 0..usize::from(SETTLED) + 1 {
             p.update(&physics, Intent::default(), dt);
         }
