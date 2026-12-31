@@ -848,8 +848,9 @@ impl Rig {
 
     /// This rig's clips on another model's `skeleton`: shared when it has
     /// the same bones, otherwise the clips people play (locomotion, aim,
-    /// fall) bound again by bone name. `None` if they don't fit.
-    pub fn for_skeleton(&self, skeleton: Skeleton) -> Option<Self> {
+    /// fall) and those of the hashes `more` bound again by bone name.
+    /// `None` if they don't fit.
+    pub fn for_skeleton(&self, skeleton: Skeleton, more: &[u32]) -> Option<Self> {
         if skeleton.name_hashes == self.skeleton.name_hashes
             && skeleton.parents == self.skeleton.parents
         {
@@ -874,6 +875,7 @@ impl Rig {
             .chain(&RIFLE_MOVING)
             .chain(&RIFLE_STANDING_FIRE)
             .chain(&RIFLE_MOVING_FIRE)
+            .chain(more)
             .filter_map(|&h| {
                 let h = self.their_clip(h);
                 self.clips.iter().position(|c| c.hash == h)
@@ -1942,6 +1944,11 @@ pub struct Scene {
     /// stance and action table that gives their actions' handles.
     on_foot: Option<m2_assets::animation_table::AnimationTable>,
     stance_actions: Option<m2_assets::animation_table::AnimationTable>,
+    /// The vehicle animation table, for the clips of [`Self::seat_clips`].
+    vehicle_animations: Option<m2_assets::animation_table::AnimationTable>,
+    /// The clips people sit on the world's benches and chairs by
+    /// ([`crate::social::clips`]), once listed.
+    seat_clips: Option<Vec<u32>>,
     /// Online co-op: the other player's hero ([`Scene::load_puppet`]).
     pub puppet: Option<crate::puppet::Puppet>,
     /// Drivable vehicles near the spawn.
@@ -3287,6 +3294,8 @@ impl Scene {
             people_rig: None,
             on_foot: None,
             stance_actions: None,
+            vehicle_animations: None,
+            seat_clips: None,
             puppet: None,
             vehicles: Vec::new(),
             park: true,
@@ -3715,6 +3724,10 @@ impl Scene {
                 .and_then(|a| AnimationTable::parse(&a).ok());
             self.stance_actions = source
                 .asset(table::ACTIONS, table::ANIMATION_TABLE_TYPE)
+                .ok()
+                .and_then(|a| AnimationTable::parse(&a).ok());
+            self.vehicle_animations = source
+                .asset(table::VEHICLE_ANIMATIONS, table::ANIMATION_TABLE_TYPE)
                 .ok()
                 .and_then(|a| AnimationTable::parse(&a).ok());
         }
@@ -4407,6 +4420,47 @@ impl Scene {
         }
     }
 
+    /// The people's rig as someone of `role` has it, on their model's
+    /// `skeleton`: their own rows' clips, and those they sit on the world's
+    /// benches and chairs by. `named`: the role is a template's name.
+    fn person_rig(&mut self, role: &str, named: bool, skeleton: Skeleton) -> Option<Rig> {
+        let db = self.world.as_ref().map(|w| &w.index.template_db);
+        if self.seat_clips.is_none()
+            && let (Some(db), Some(actions), Some(vehicles)) =
+                (db, &self.stance_actions, &self.vehicle_animations)
+        {
+            self.seat_clips = Some(crate::social::clips(db, actions, vehicles));
+        }
+        let seat_clips = self.seat_clips.as_deref().unwrap_or_default();
+        // Their rows of the on-foot table, by their template's
+        // `HumanAnimationSet`, and what they hold.
+        let who = db.and_then(|db| db.animation_set(role)).unwrap_or_default();
+        let held = db.map_or(m2_assets::animation_table::RIFLE, |db| {
+            carried_class(db, role, named)
+        });
+        // The people's clips fit every human skeleton.
+        let rig = self.people_rig.as_ref()?;
+        let Some(table) = &self.on_foot else {
+            return rig.for_skeleton(skeleton, seat_clips);
+        };
+        let theirs = rig.for_character(table, self.stance_actions.as_ref(), who, held);
+        let gait = |g| {
+            theirs
+                .gait_clip(g)
+                .map_or(0, |i: usize| theirs.clips[i].hash)
+        };
+        eprintln!(
+            "person {role}: set {:08x} {:08x}, holds {held:08x}: idle {:08x} walk {:08x} run {:08x}, {} clips by the table",
+            who.0,
+            who.1,
+            gait(Gait::Idle),
+            gait(Gait::Walk),
+            gait(Gait::Run),
+            theirs.theirs.len(),
+        );
+        theirs.for_skeleton(skeleton, seat_clips)
+    }
+
     /// Uploads a model the loading threads decoded and puts it to use.
     fn take(&mut self, backend: &mut dyn RenderBackend, loaded: Loaded) -> anyhow::Result<()> {
         let Some(source) = &mut self.source else {
@@ -4688,38 +4742,8 @@ impl Scene {
                 self.arsenal.set_round(None, Some(hash), round);
             }
             Loaded::Person(p, _, skeleton, named) => {
-                // The people's clips fit every human skeleton.
+                let template = self.person_rig(&p.role, named, skeleton);
                 let db = self.world.as_ref().map(|w| &w.index.template_db);
-                // Their rows of the on-foot table, by their template's
-                // `HumanAnimationSet`, and what they hold.
-                let who = db
-                    .and_then(|db| db.animation_set(&p.role))
-                    .unwrap_or_default();
-                let held = db.map_or(m2_assets::animation_table::RIFLE, |db| {
-                    carried_class(db, &p.role, named)
-                });
-                let template = self.people_rig.as_ref().and_then(|rig| {
-                    let Some(table) = &self.on_foot else {
-                        return rig.for_skeleton(skeleton);
-                    };
-                    let theirs = rig.for_character(table, self.stance_actions.as_ref(), who, held);
-                    let gait = |g| {
-                        theirs
-                            .gait_clip(g)
-                            .map_or(0, |i: usize| theirs.clips[i].hash)
-                    };
-                    eprintln!(
-                        "person {}: set {:08x} {:08x}, holds {held:08x}: idle {:08x} walk {:08x} run {:08x}, {} clips by the table",
-                        p.role,
-                        who.0,
-                        who.1,
-                        gait(Gait::Idle),
-                        gait(Gait::Walk),
-                        gait(Gait::Run),
-                        theirs.theirs.len(),
-                    );
-                    theirs.for_skeleton(skeleton)
-                });
                 // A template's own gun (`EquipmentLink`); a role's none.
                 let gun = db
                     .filter(|_| named)
@@ -6801,6 +6825,37 @@ pub(crate) mod tests {
         rig.clips = Arc::new(bound.collect());
         rig.skeleton = Arc::new(skeleton);
         rig
+    }
+
+    /// A soldier's rig as [`Scene::person_rig`] makes it for a body with a
+    /// bone more than the people's rig, which has `clips` clips, clip 0
+    /// their idle; by the stance and action table and the vehicles' one.
+    pub(crate) fn soldiers_rig(
+        scene: &mut Scene,
+        clips: u32,
+        tables: (
+            m2_assets::animation_table::AnimationTable,
+            m2_assets::animation_table::AnimationTable,
+        ),
+    ) -> Rig {
+        let mut rig = rig_of(clips);
+        rig.locomotion = Some(Locomotion {
+            clips: HashMap::from([(Gait::Idle, 0)]),
+            forward: m2_math::glam::Vec2::Y,
+        });
+        let mut skeleton = (*rig.skeleton).clone();
+        skeleton.name_hashes.push(2);
+        skeleton.parents.push(Some(0));
+        skeleton.rest.push(skeleton.rest[0]);
+        skeleton.inverse_bind.push(Mat4::IDENTITY);
+        scene.people_rig = Some(rig);
+        scene.on_foot = Some(m2_assets::animation_table::AnimationTable::from_rows(
+            &[],
+            &[],
+        ));
+        scene.stance_actions = Some(tables.0);
+        scene.vehicle_animations = Some(tables.1);
+        scene.person_rig("OC Soldier", true, skeleton).unwrap()
     }
 
     const FRAMES_OF_A_CLIP: u64 = 100 * size_of::<m2_assets::animation::Transform>() as u64;

@@ -2309,6 +2309,8 @@ pub struct Npc {
     /// The thing they are using or going to use, and where they are at
     /// with it ([`crate::social`]).
     using: Option<(UseJob, UsePhase)>,
+    /// Why they last gave such a thing up, for the log.
+    gave_up: Option<&'static str>,
     /// How lately they used something ([`m2_engine::social_use::UseMeter`]).
     pub use_meter: m2_engine::social_use::UseMeter,
     /// Has shouted since they were last calm.
@@ -2837,6 +2839,7 @@ impl Npc {
             since_stagger: None,
             driven: None,
             using: None,
+            gave_up: None,
             use_meter: Default::default(),
             shouted: false,
             closing_in_said: false,
@@ -3737,6 +3740,7 @@ impl Npc {
     /// Called over to use a thing: they walk to its seat's entrance.
     pub fn start_use(&mut self, job: UseJob) {
         self.using = Some((job, UsePhase::Walk(0.0)));
+        self.gave_up = None;
     }
 
     /// The thing they use or walk to is gone (destroyed): they give it
@@ -3744,11 +3748,17 @@ impl Npc {
     /// 360's use task ends when its seat is no longer usable
     /// (0x822B22E0).
     pub fn drop_use(&mut self) {
-        if let Some((job, phase)) = self.using.take()
-            && !matches!(phase, UsePhase::Walk(_))
-        {
-            self.character.position = job.entrance;
+        if let Some((job, phase)) = self.using.take() {
+            self.gave_up = Some("the thing is gone");
+            if !matches!(phase, UsePhase::Walk(_)) {
+                self.character.position = job.entrance;
+            }
         }
+    }
+
+    /// Why they last gave up a thing they used or were on their way to.
+    pub fn gave_up(&self) -> Option<&'static str> {
+        self.gave_up
     }
 
     /// Whether they are seated at a thing because the scripts ordered it.
@@ -3792,9 +3802,16 @@ impl Npc {
         self.use_meter.done() && (!job.ordered || sent_on)
     }
 
-    /// Whether something has put them off using a thing.
-    fn use_disturbed(&self) -> bool {
-        self.alert || self.held || self.flee.is_some() || self.hit
+    /// What has put them off using a thing, if anything.
+    fn use_disturbed(&self) -> Option<&'static str> {
+        [
+            (self.alert, "they were alarmed"),
+            (self.held, "the scripts hold them"),
+            (self.flee.is_some(), "they fled"),
+            (self.hit, "they were hit"),
+        ]
+        .into_iter()
+        .find_map(|(so, why)| so.then_some(why))
     }
 
     /// One step of using a thing, once at its seat: getting on, seated,
@@ -3823,7 +3840,14 @@ impl Npc {
                 }
                 Some((job, UsePhase::Sit))
             }
-            UsePhase::Sit if self.use_over(&job) || self.use_disturbed() => self.get_off(job),
+            UsePhase::Sit if self.use_over(&job) || self.use_disturbed().is_some() => {
+                if job.ordered {
+                    let why = self.use_disturbed().unwrap_or("their time is up");
+                    let who = self.spawn.unwrap_or(0);
+                    eprintln!("people: {who:08x} leaves the seat they were ordered to: {why}");
+                }
+                self.get_off(job)
+            }
             UsePhase::Exit(c) if over(&self.rig, c) => {
                 self.character.position = job.entrance;
                 None
@@ -3851,8 +3875,10 @@ impl Npc {
         let (job, UsePhase::Walk(t)) = self.using? else {
             return None;
         };
-        if self.use_disturbed() || t > USE_GIVE_UP {
+        let late = (t > USE_GIVE_UP).then_some("they did not get to its entrance in time");
+        if let Some(why) = self.use_disturbed().or(late) {
             self.using = None;
+            self.gave_up = Some(why);
             return None;
         }
         let to = (job.entrance - self.character.position).with_y(0.0);
@@ -6478,7 +6504,9 @@ impl Npc {
         }
         if self.down.is_some() {
             self.stagger = None;
-            self.using = None;
+            if self.using.take().is_some() {
+                self.gave_up = Some("they were knocked down");
+            }
             self.update_down(dt);
             return;
         }
