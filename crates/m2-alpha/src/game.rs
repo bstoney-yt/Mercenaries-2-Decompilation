@@ -228,6 +228,16 @@ pub struct Game {
     /// The world stands still while the scripts wait for the streaming
     /// ([`m2_game::mission::Mission::world_stopped`]).
     pub stopped: bool,
+    /// The PDA held the world still in the last step ([`Self::pda_pauses`]).
+    pub pda_paused: bool,
+    /// A co-op session is on ([`crate::coop::Coop::tick`]).
+    pub online: bool,
+    /// Whether the HUD's scripts have the PDA open, once they run
+    /// ([`crate::gamehud::GameHud::pda_open`]).
+    pub pda_open: Option<bool>,
+    /// The mission's scripts would not have the PDA open now
+    /// ([`crate::mission`], `pda_refused`).
+    pub pda_refused: bool,
     /// How many times the scripts (or the start) have put her somewhere,
     /// for the new game's cover ([`crate::cover`]) and the loading screen's
     /// wipe back ([`crate::loading`]).
@@ -766,6 +776,10 @@ impl Game {
             placed: crate::placed::Placed::default(),
             input_locked: false,
             stopped: false,
+            pda_paused: false,
+            online: false,
+            pda_open: None,
+            pda_refused: false,
             dialog_up: false,
             in_hq: false,
             cinematic: false,
@@ -1087,8 +1101,59 @@ impl Game {
         }
     }
 
+    /// Whether the open PDA stops the game's time.
+    ///
+    /// From the 360 code: `SetPlayerPDAWidget` (0x82321D40) asks for the
+    /// `PDA` game state, whose enter (0x82213070) sets 0x83133EEB; while it
+    /// is set the frame clock (0x82217EB0, 0x82258F98) gives the game no
+    /// time. It does all the same with 0x82DE698D set, the flag
+    /// `Net.IsActive` (0x823283B8) answers with: online the PDA stops
+    /// nothing. That our co-op, hosted or joined, is such a session is
+    /// inferred.
+    ///
+    /// The PDA's script makes that call as it opens, which it may refuse,
+    /// so its key alone stops nothing where scripts run: not until the
+    /// HUD's have made the call, nor while the mission's refuse. With no
+    /// such HUD the key decides (invented).
+    pub fn pda_pauses(&self) -> bool {
+        self.support.pda && !self.online && self.pda_open != Some(false) && !self.pda_refused
+    }
+
+    /// The part of a tick that runs while the PDA has the world stand: its
+    /// key, which closes it. What is pressed here is lost; what is still held
+    /// as it closes is hers at once, but for the support's menu, which wants
+    /// a new press.
+    ///
+    /// From the 360 code: the pad's words are kept whichever layer has the
+    /// pad, a press being a bit new in them (0x8225D188), and a gun starts
+    /// on the held trigger (0x824352F8, 0x824354D0). So a trigger pulled
+    /// here is no new pull after, for a gun that fires once a pull
+    /// (inferred).
+    fn pda_step(&mut self, close: bool, fire: bool) {
+        let her = self.focus();
+        self.support.step(
+            support::Call {
+                pda: close,
+                ..support::Call::default()
+            },
+            her,
+            0.0,
+        );
+        self.support.controls_withheld();
+        // One let go here is seen after, where a vehicle's gun is stopped.
+        self.combat.fire_held |= fire;
+    }
+
     /// One fixed tick from the keyboard and mouse.
     pub fn tick(&mut self, input: &mut Input, config: &CameraConfig, mouse_look: bool, dt: f32) {
+        if self.pda_pauses() {
+            let mut intent = Intent::default();
+            let asked = Intent::from_input(input, config, mouse_look).trigger;
+            (intent.trigger.pda, intent.trigger.fire) = (asked.pda, asked.fire);
+            input.clear_pressed();
+            self.step(intent, dt);
+            return;
+        }
         if input.take_pressed(Action::ToggleFly) {
             self.toggle_fly();
         }
@@ -1469,8 +1534,14 @@ impl Game {
             crate::spans::add(name, lap.elapsed());
             lap = std::time::Instant::now();
         };
-        // No game time while the scripts wait for the streaming.
-        let game_dt = if self.stopped { 0.0 } else { dt };
+        // No game time while the scripts wait for the streaming, or with
+        // the PDA open.
+        self.pda_paused = self.pda_pauses();
+        let game_dt = if self.stopped || self.pda_paused {
+            0.0
+        } else {
+            dt
+        };
         self.update_sky(game_dt);
         let focus = self.focus();
         self.moving.update(&mut self.scene, focus, game_dt);
@@ -1499,6 +1570,12 @@ impl Game {
         // (0x83133EEB), for her or anyone.
         if self.stopped {
             self.support.controls_withheld();
+            return;
+        }
+        if self.pda_paused {
+            // Not from under a dialog box, which has the keys.
+            let close = intent.trigger.pda && !self.dialog_up;
+            self.pda_step(close, intent.trigger.fire);
             return;
         }
         // What she is asked before anything takes it from her, for the log
@@ -2907,7 +2984,7 @@ impl Game {
                 .player
                 .as_ref()
                 .map_or(self.camera.position, |p| p.character.position);
-            let knocked = knock_loose(
+            let (knocked, met_loose) = knock_loose(
                 world,
                 &mut self.scene.props,
                 &self.scene.vehicles,
@@ -3125,6 +3202,8 @@ impl Game {
                         .and_then(|(p, _)| index.template_db.modifiers.get(&p.template).copied()),
                 };
                 self.combat
+                    .met_loose(&self.scene.vehicles, key_of, met_loose);
+                self.combat
                     .world_crashes(&mut world.physics, &mut self.scene.vehicles, key_of)
             };
             for (i, key, closing, damage) in crashes {
@@ -3157,6 +3236,27 @@ impl Game {
                 hits,
             ) {
                 self.combat.contact(at, cue, 1.0, cell, true);
+            }
+            for b in std::mem::take(&mut self.combat.blows) {
+                let key = struck_sound_key(
+                    &world.index,
+                    &self.scene.props,
+                    &self.scene.vehicles,
+                    &self.scene.people,
+                    &hero,
+                    b.struck,
+                );
+                // The bare ground is no object of the bash's query as far
+                // as known: no sound is made up for it.
+                if let combat::Struck::Static(Some(StaticKey::Cell(_)) | None, _) = b.struck {
+                    eprintln!("bash: the blow met {:?}, no object: not heard", b.struck);
+                    continue;
+                }
+                self.combat.cue_sound(combat::Sound::Blow {
+                    at: b.at,
+                    set: b.set,
+                    key,
+                });
             }
             let contacts = std::mem::take(&mut self.combat.contacts);
             for (at, cue, level, vehicle, mass) in contact_cues(
@@ -4523,6 +4623,8 @@ impl Game {
         // The scripts that put it up are gone with the load.
         self.arrival = None;
         self.stopped = false;
+        self.pda_paused = false;
+        self.pda_refused = false;
         let chased = self.scene.people.pursuit.len();
         self.scene.people.pursuit.clear();
         self.support.shake.reset();
@@ -4994,8 +5096,10 @@ impl Game {
                         revs: p.vehicle_gear(id).map(|(_, rpm)| (rpm / 8000.0).min(1.0)),
                         slide: p.vehicle_velocity(id).dot(place.x_axis.truncate()),
                         surface: m2_engine::surface::tyre_class(p.vehicle_ground(id, 5.0)),
-                        braking: p.vehicle_braking(id),
+                        braking: crate::sound::others_brake(v.spec.tracked, p.vehicle_braking(id)),
                         reversing: p.vehicle_rolling(id) < 0.0,
+                        airborne: p.vehicle_gear(id).is_some()
+                            && p.vehicle_grounded(id, true) == Some(false),
                         gain: self.engine_gain(v, &world.index.template_db),
                     },
                 ))
@@ -5061,42 +5165,23 @@ impl Game {
             .as_ref()
             .and_then(|w| w.index.template_db.sound_gearbox_for_model(v.spec.model));
         let id = v.id;
-        let (mut revs, mut slide, mut surface, mut braking) = (None, 0.0, 0.0, false);
-        if let (Some(p), Some(id)) = (physics, id) {
-            // Over the sound gearbox's top revs (`UpExitRPM`, 0x823696E8),
-            // else its `GearMaxRPM` default of 8000. The rpm itself is the
-            // physics gearbox's, not the 360's sound-side simulation
-            // (0x82368080, not implemented).
-            let top_rpm = gears
-                .map(|g| g.max_rpm)
-                .filter(|&r| r > 0.0)
-                .unwrap_or(8000.0);
-            revs = p.vehicle_gear(id).map(|(_, rpm)| (rpm / top_rpm).min(1.0));
-            braking = p.vehicle_braking(id);
-            if let Some(at) = p.vehicle_transform(id) {
-                slide = p.vehicle_velocity(id).dot(at.x_axis.truncate());
-                surface = m2_engine::surface::tyre_class(p.vehicle_ground(id, 5.0));
-            }
-        }
-        Some(crate::sound::EngineInput {
-            bank,
-            set,
-            speed,
-            top: self.engine_top(v),
+        let mut input = crate::sound::EngineInput {
             throttle: self.throttle,
             horn: self.honking,
             heavy: heavy_horn(&v.spec.kind, &v.spec.label, v.spec.tracked),
-            revs,
-            slide,
-            surface,
-            braking,
             load_time: gears.map(|g| g.load_transition_time),
             gain: self
                 .scene
                 .world
                 .as_ref()
                 .map_or(1.0, |w| self.engine_gain(v, &w.index.template_db)),
-        })
+            ..crate::sound::EngineInput::standing(bank, set, self.engine_top(v))
+        };
+        if let (Some(p), Some(id)) = (physics, id) {
+            input.moved(p, id, gears);
+        }
+        input.speed = speed;
+        Some(input)
     }
 
     /// Vehicle `v`'s engine gain over its cue's: [`Game::semi_gain`] for
@@ -6622,6 +6707,7 @@ impl Game {
             crasher,
             touched,
             (crasher.velocity.length(), "props check's vehicle", None),
+            |_, _, _, _| {},
         );
     }
 }
@@ -6767,6 +6853,39 @@ fn round_sound_key(db: &m2_engine::Templates, round: u32) -> u32 {
         .unwrap_or(0)
 }
 
+/// The `SoundKey` of what was struck (0 for none known): a person's or
+/// vehicle's template's, a placed object's or prop's, the ground's
+/// surface word.
+fn struck_sound_key(
+    index: &m2_engine::WorldIndex,
+    props: &Props,
+    vehicles: &[ParkedVehicle],
+    people: &crate::npc::People,
+    hero: &str,
+    struck: combat::Struck,
+) -> u32 {
+    let db = &index.template_db;
+    let template_key = |t: Option<u32>| t.and_then(|t| db.sound_keys.get(&t).copied()).unwrap_or(0);
+    match struck {
+        combat::Struck::Person(j) => people
+            .npcs
+            .get(j)
+            .and_then(|n| people.kinds.get(n.kind))
+            .map_or(0, |k| template_key(db.id(&k.role))),
+        combat::Struck::Her => her_sound_key(db, hero),
+        combat::Struck::Vehicle(i) => vehicles.get(i).map_or(0, |v| {
+            vehicle_sound_key(db, &v.spec.label, v.spec.model).unwrap_or(0)
+        }),
+        combat::Struck::Static(Some(StaticKey::Cell(_)) | None, surface) => surface,
+        combat::Struck::Static(Some(StaticKey::Object(i) | StaticKey::Member(i, _)), _) => {
+            template_key(index.objects.get(i).map(|o| o.template))
+        }
+        combat::Struck::Static(Some(StaticKey::Entity(e)), _) => {
+            template_key(props.get(e).map(|(p, _)| p.template))
+        }
+    }
+}
+
 /// What `hits`, a tick's rounds striking things ([`combat::Hit`]), are
 /// heard as: the three that damage most ([`combat::heard_hits`]), each
 /// the sound table's cue ([`m2_engine::tuning::KeyTable::contact_cue`])
@@ -6795,7 +6914,6 @@ pub(crate) fn hit_cues(
     let Some(table) = db.sound_table.as_ref() else {
         return Vec::new();
     };
-    let template_key = |t: Option<u32>| t.and_then(|t| db.sound_keys.get(&t).copied()).unwrap_or(0);
     let modifier = |t: Option<u32>| t.and_then(|t| db.modifiers.get(&t).copied());
     let ranked: Vec<(combat::Hit, f32)> = hits
         .into_iter()
@@ -6826,24 +6944,7 @@ pub(crate) fn hit_cues(
         .collect();
     let mut out = Vec::new();
     for (h, cell) in combat::heard_hits(ranked) {
-        let struck = match h.struck {
-            combat::Struck::Person(j) => people
-                .npcs
-                .get(j)
-                .and_then(|n| people.kinds.get(n.kind))
-                .map_or(0, |k| template_key(db.id(&k.role))),
-            combat::Struck::Her => her_sound_key(db, hero),
-            combat::Struck::Vehicle(i) => vehicles.get(i).map_or(0, |v| {
-                vehicle_sound_key(db, &v.spec.label, v.spec.model).unwrap_or(0)
-            }),
-            combat::Struck::Static(Some(StaticKey::Cell(_)) | None, surface) => surface,
-            combat::Struck::Static(Some(StaticKey::Object(i) | StaticKey::Member(i, _)), _) => {
-                template_key(index.objects.get(i).map(|o| o.template))
-            }
-            combat::Struck::Static(Some(StaticKey::Entity(e)), _) => {
-                template_key(props.get(e).map(|(p, _)| p.template))
-            }
-        };
+        let struck = struck_sound_key(index, props, vehicles, people, hero, h.struck);
         let round = round_sound_key(db, h.round);
         match table.contact_cue(struck, round, cell > 0.0) {
             Some(cue) => {
@@ -7230,9 +7331,13 @@ fn knock_loose(
     destruction: &mut Destruction,
     install: Option<&Install>,
     hero: Vec3,
-) -> Vec<(m2_engine::VehicleId, String, f32)> {
+) -> (
+    Vec<(m2_engine::VehicleId, String, f32)>,
+    Vec<combat::LooseMet>,
+) {
     let mut knocked = Vec::new();
     let mut met = Vec::new();
+    let mut heard = Vec::new();
     // Its parts' times ([`crate::spans`]).
     let zero = std::time::Duration::ZERO;
     let (mut on_beds, mut hits, mut runs) = (zero, zero, zero);
@@ -7342,7 +7447,7 @@ fn knock_loose(
         if let Some(place) = world.physics.vehicle_transform(id) {
             let db = &world.index.template_db;
             let sound = vehicle_sound_key(db, &v.spec.label, v.spec.model).unwrap_or(0);
-            for (d, _, closing, prop_mass) in world.physics.vehicle_prop_hits(id) {
+            for (d, at, closing, prop_mass) in world.physics.vehicle_prop_hits(id) {
                 // A state layer's prop, or one of the island's placed
                 // objects that is a body of its own (q753e: the check's
                 // was one of these, and no meeting was ever taken).
@@ -7356,7 +7461,7 @@ fn knock_loose(
                     met.push((
                         index,
                         d,
-                        key,
+                        (key, at),
                         closing,
                         prop_mass,
                         Crasher {
@@ -7413,6 +7518,15 @@ fn knock_loose(
             &crasher,
             touched,
             (speed, &v.spec.label, bed.map(|b| ((index, id), b))),
+            |key, at, closing, mass| {
+                heard.push(combat::LooseMet {
+                    vehicle: index,
+                    key,
+                    at,
+                    closing,
+                    mass,
+                });
+            },
         );
         if shifted > 0.0 || ploughed {
             // What gave way didn't hold it: its speed and its spin as
@@ -7432,15 +7546,26 @@ fn knock_loose(
     let met_at = std::time::Instant::now();
     let pairs: Vec<(usize, m2_engine::DebrisId)> = met.iter().map(|m| (m.0, m.1)).collect();
     let fresh = props.met_bodies(&pairs);
-    if let Some(install) = install {
-        for (index, d, e, closing, prop_mass, crasher) in met {
-            if fresh.contains(&(index, d)) {
-                destruction.crash_body(world, props, install, &crasher, e, closing, prop_mass);
-            }
+    for (index, d, (key, at), closing, prop_mass, crasher) in met {
+        if !fresh.contains(&(index, d)) {
+            continue;
+        }
+        // One it breaks is heard as it breaks.
+        let broke = install.is_some_and(|install| {
+            destruction.crash_body(world, props, install, &crasher, key, closing, prop_mass)
+        });
+        if !broke {
+            heard.push(combat::LooseMet {
+                vehicle: index,
+                key,
+                at,
+                closing,
+                mass: prop_mass,
+            });
         }
     }
     crate::spans::add("knocks: crashes on bodies", met_at.elapsed());
-    knocked
+    (knocked, heard)
 }
 
 /// What `vehicle` does to what it runs into: what its body touched in
@@ -7451,6 +7576,9 @@ fn knock_loose(
 /// shifted (kg) and whether it ploughed on through something it broke.
 /// `label` names it for the log; `carrier` is the vehicle (its index and
 /// id) and its load bed, for what stands on it to ride ([`on_bed`]).
+/// `heard` is told each it knocks loose, where it met it, how fast it
+/// closed on it and its mass ([`combat::LooseMet`]).
+#[allow(clippy::too_many_arguments)]
 fn run_into(
     world: &mut World,
     props: &mut Props,
@@ -7459,6 +7587,7 @@ fn run_into(
     vehicle: &Crasher,
     mut touched: Vec<crate::destruct::Touch>,
     (speed, label, carrier): (f32, &str, Option<Carrier>),
+    mut heard: impl FnMut(StaticKey, Vec3, f32, f32),
 ) -> (f32, bool) {
     // A building of a merged batch touched is its own placed object (a
     // shanty town's shack), where it is placed by its own model too.
@@ -7560,6 +7689,8 @@ fn run_into(
         };
         if knocked {
             shifted += m;
+            let (at, closing) = knocked_at(vehicle, &touched, key);
+            heard(key, at, closing, raw);
             eprintln!(
                 "knocked loose: {key:?} ({raw:.0} kg, felt as {m:.0}; {}) by the {label} at {speed:.1} m/s",
                 match fake {
@@ -7571,6 +7702,25 @@ fn run_into(
         }
     }
     (shifted, ploughed)
+}
+
+/// Where `vehicle` met what is under `key`, and how fast it closed on it:
+/// the hardest of the places it `touched` it; its middle at its whole speed
+/// for what only its box meets (inferred: there is no contact).
+fn knocked_at(
+    vehicle: &Crasher,
+    touched: &[crate::destruct::Touch],
+    key: StaticKey,
+) -> (Vec3, f32) {
+    let (lo, hi) = vehicle.bounds;
+    let middle = vehicle.place.transform_point3((lo + hi) * 0.5);
+    touched
+        .iter()
+        .filter(|t| t.key == key)
+        .max_by(|a, b| a.closing.total_cmp(&b.closing))
+        .map_or((middle, vehicle.velocity.length()), |t| {
+            (t.at.unwrap_or(middle), t.closing)
+        })
 }
 
 /// How what a vehicle of `mass` (kg) going at `velocity` (m/s) knocks
@@ -11689,6 +11839,33 @@ mod tests {
         }
     }
 
+    /// The sky gets no time with the PDA open: a light the scripts set comes
+    /// after it.
+    #[test]
+    fn the_sky_waits_for_the_pda() {
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = crate::Scene::new(&mut backend).unwrap();
+        let mut world = m2_engine::World::by_hand(Default::default()).unwrap();
+        std::sync::Arc::get_mut(&mut world.index)
+            .unwrap()
+            .atmosphere = Some(m2_engine::atmosphere::Atmosphere::neutral());
+        scene.world = Some(world);
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let light = ScriptAtmosphere {
+            edits: Vec::new(),
+            interpolate: 0.0,
+            restore: None,
+        };
+        game.script_lights.push((0.5, light));
+        for (open, waiting) in [(true, 1), (false, 0)] {
+            game.support.pda = open;
+            for _ in 0..60 {
+                game.step(Intent::default(), 1.0 / 60.0);
+            }
+            assert_eq!(game.script_lights.len(), waiting, "open: {open}");
+        }
+    }
+
     /// The reticle at an emplaced gun is on what the gun points at, held
     /// within its turn, also with her own weapons put away; off it, on foot,
     /// only with a weapon in her hands.
@@ -12013,6 +12190,36 @@ mod tests {
             n.character.position = at;
         }
         game
+    }
+
+    /// A braking car someone else drives is not heard braking, a tank is
+    /// (0x823696E8, 0x82369518).
+    #[test]
+    fn traffic_is_heard_braking_only_on_tracks() {
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        let mut world = World::by_hand(m2_engine::WorldIndex::default()).unwrap();
+        let mut vehicles = Vec::new();
+        for (i, tracked) in [false, true].into_iter().enumerate() {
+            let mut spec = crate::npc::tests::tank(Default::default());
+            spec.tracked = tracked;
+            let at = Vec3::X * 20.0 * i as f32;
+            let id = world.physics.add_vehicle(&spec, at, 0.0);
+            let brake = VehicleControls {
+                brake: true,
+                ..Default::default()
+            };
+            world.physics.drive(id, brake);
+            assert!(world.physics.vehicle_braking(id));
+            game.scene.engine_sets.insert(spec.model, 5);
+            let mut v = crate::traffic::tests::parked(spec, id, i as u32);
+            v.crew = vec![("Driver".to_owned(), "VZ Heavy".to_owned())];
+            vehicles.push(v);
+        }
+        game.scene.vehicles = vehicles;
+        game.scene.world = Some(world);
+        let heard = game.others_engines(Vec3::ZERO);
+        let braking: Vec<_> = heard.iter().map(|h| (h.id, h.braking)).collect();
+        assert_eq!(braking, [(0, false), (1, true)]);
     }
 
     fn sent(game: &mut Game, kind: crate::pursuers::Kind) -> u32 {
@@ -13153,6 +13360,92 @@ mod tests {
             + strike.damage_at(0.0) * building(strike.key.unwrap());
         assert_eq!(hit, 900.0);
         assert_eq!((4000.0 / hit).ceil(), 5.0);
+    }
+
+    /// Playtest 2026-12-29, 59: a street lamp a vehicle ran over was
+    /// silent. The lamp is gone from the statics as it is knocked loose, so
+    /// the meeting is handed on; its cue is the sound table's cell for the
+    /// two keys, at the level of the closing speed (0x8235E3A8, 0x8235E798).
+    #[test]
+    fn a_lamp_knocked_loose_is_heard() {
+        const LAMP: u32 = 0x8000_4d12;
+        let mut index = m2_engine::WorldIndex::default();
+        index.objects.push(m2_engine::world::ObjectPlacement {
+            entity: 1,
+            model: 7,
+            position: Vec3::new(0.0, 0.0, 4.0),
+            rotation: m2_math::glam::Quat::IDENTITY,
+            named: false,
+            fade: None,
+            template: LAMP,
+        });
+        let db = &mut index.template_db;
+        db.sound_keys.insert(LAMP, 2);
+        // Rows (first the one keys unknown find), one column, cells of two
+        // words.
+        let mut d = vec![0u8; 0x48];
+        for w in [1u32, 1, 1, 2, 0xc0e, 0] {
+            d.extend_from_slice(&w.to_le_bytes());
+        }
+        db.sound_table = m2_engine::tuning::KeyTable::parse(&d);
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        let block =
+            m2_engine::LoosePiece::block(None, Vec3::Y * 3.0, Vec3::new(0.2, 3.0, 0.2), 90.0);
+        world.loose_by_hand(7, m2_engine::Loose::single(block));
+        let spec = crate::npc::tests::tank(Default::default());
+        let id = world.physics.add_vehicle(&spec, Vec3::ZERO, 0.0);
+        let vehicles = [crate::traffic::tests::parked(spec, id, 2)];
+        let crasher = Crasher {
+            place: Mat4::IDENTITY,
+            bounds: vehicles[0].spec.bounds,
+            velocity: Vec3::Z * 15.0,
+            mass: vehicles[0].spec.mass,
+            sound: 1,
+        };
+        let key = StaticKey::Object(0);
+        let at = Vec3::new(0.0, 1.0, 3.0);
+        let touch = |closing| crate::destruct::Touch {
+            key,
+            at: Some(at),
+            closing,
+        };
+        let mut met = Vec::new();
+        run_into(
+            &mut world,
+            &mut Props::default(),
+            &mut Destruction::default(),
+            None,
+            &crasher,
+            vec![touch(2.0), touch(15.0)],
+            (15.0, "test", None),
+            |key, at, closing, mass| {
+                met.push(combat::LooseMet {
+                    vehicle: 0,
+                    key,
+                    at,
+                    closing,
+                    mass,
+                });
+            },
+        );
+        assert_eq!(met.len(), 1);
+        assert_eq!((met[0].at, met[0].closing, met[0].mass), (at, 15.0, 90.0));
+        let mut combat = Combat::default();
+        combat.met_loose(&vehicles, |_| None, met.clone());
+        let contacts = std::mem::take(&mut combat.contacts);
+        let heard = contact_cues(
+            &world.index,
+            &world.physics,
+            &Props::default(),
+            &vehicles,
+            contacts,
+        );
+        assert_eq!(heard.len(), 1);
+        assert_eq!((heard[0].0, heard[0].1, heard[0].2), (at, 0xc0e, 0.75));
+        // One it leaned on already was heard as it met it.
+        combat.bumping_statics.insert((id, key));
+        combat.met_loose(&vehicles, |_| None, met);
+        assert!(combat.contacts.is_empty());
     }
 
     /// A strike's blast and its frag each hurt a tank by its row's cell

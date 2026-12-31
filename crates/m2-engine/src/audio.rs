@@ -424,6 +424,9 @@ pub struct Play {
     /// [`FIRE_CEILING`]. The number is the fire's own, which the voices of
     /// its tracks share.
     pub fire: Option<u64>,
+    /// Held while the world is ([`Mixer::hold`]), whatever its category: a
+    /// sound of play that is no category the pause menu holds.
+    pub waits: bool,
 }
 
 impl Play {
@@ -439,6 +442,7 @@ impl Play {
             wait: 0.0,
             ramps: (0.0, 0.0),
             fire: None,
+            waits: false,
         }
     }
 
@@ -479,6 +483,14 @@ impl Play {
         Self {
             wait: least + (most - least) * draw.clamp(0.0, 1.0),
             ramps: record.envelope.unwrap_or_default(),
+            ..self
+        }
+    }
+
+    /// Marks it held while the world is ([`Play::waits`]).
+    pub fn waits(self) -> Self {
+        Self {
+            waits: true,
             ..self
         }
     }
@@ -774,6 +786,9 @@ pub struct Mixer {
     send: Vec<f32>,
     /// The categories whose sounds start held ([`Self::hold`]).
     holding: [bool; Category::ALL],
+    /// Whether the world is held, and so those that wait with it
+    /// ([`Play::waits`]).
+    world_held: bool,
     /// The highest sample given out and the highest mixed, before the
     /// limiter ([`Self::take_peaks`]).
     peaks: (f32, f32),
@@ -804,6 +819,7 @@ impl Mixer {
             reverb: None,
             send: Vec::new(),
             holding: [false; Category::ALL],
+            world_held: false,
             peaks: (0.0, 0.0),
             mix_gain: 1.0,
             fires: Vec::new(),
@@ -815,16 +831,18 @@ impl Mixer {
     /// Holds the sounds playing in `playing`'s categories where they are,
     /// silent, and those starting from now on in `starting`'s, until
     /// [`Self::release`] (a pause menu: the world's sounds wait with the
-    /// world, while the menu's own, and its music, play).
+    /// world, while the menu's own, and its music, play). Those that wait
+    /// with the world ([`Play::waits`]) are held in any category.
     pub fn hold(&mut self, playing: &[Category], starting: &[Category]) {
         for v in &mut self.voices {
-            if playing.contains(&v.play.category) {
+            if v.play.waits || playing.contains(&v.play.category) {
                 v.held = true;
             }
         }
         for c in starting {
             self.holding[c.index()] = true;
         }
+        self.world_held = true;
     }
 
     /// Plays every held sound on from where it was held.
@@ -833,6 +851,7 @@ impl Mixer {
             v.held = false;
         }
         self.holding = [false; Category::ALL];
+        self.world_held = false;
     }
 
     pub fn rate(&self) -> u32 {
@@ -877,6 +896,14 @@ impl Mixer {
         self.volumes[category.index()]
     }
 
+    /// Each sound playing, by its hash, and the gain and rate it is set to.
+    pub fn playing(&self) -> Vec<(u32, f32, f32)> {
+        let voices = self.voices.iter().filter(|v| v.let_go.is_none());
+        voices
+            .map(|v| (v.play.buffer.hash, v.play.gain, v.play.pitch))
+            .collect()
+    }
+
     /// The sounds its voices play, for the memory log ([`crate::memory`]).
     pub fn buffers(&self) -> impl Iterator<Item = &SoundBuffer> {
         self.voices.iter().map(|v| &v.play.buffer)
@@ -889,7 +916,7 @@ impl Mixer {
         if waiting && !play.looping {
             return id;
         }
-        let held = self.holding[play.category.index()];
+        let held = self.holding[play.category.index()] || (play.waits && self.world_held);
         self.voices.push(Voice {
             id,
             play,
@@ -1508,6 +1535,17 @@ pub const PARAM_REVS: u32 = 0x8834_a6b4;
 pub const PARAM_SLIDE: u32 = 0x79a9_e4cc;
 pub const PARAM_BRAKE: u32 = 0xa922_b8ee;
 pub const PARAM_SURFACE: u32 = 0xb2ba_fff9;
+/// How far off the ground a wheeled vehicle counts as, 0 (a wheel down)
+/// to 1, which silences its tyres' tracks; and how far into pulling away
+/// from a stand it is ([`crate::sound_gears::DriveSounds`]).
+///
+/// From the 360 code: the wheeled controller's parameters (0x82369BE0, in
+/// its table at 0x820D9E90) send both, from its +0x64 and +0x9C.
+pub const PARAM_AIR: u32 = 0x04e8_f707;
+pub const PARAM_LAUNCH: u32 = 0x62ab_37e2;
+/// The gear, counted from 0, over how many there are (the wheeled
+/// controller's +0x28): 0 on every vehicle's set, which has one gear.
+pub const PARAM_GEAR: u32 = 0xb003_734c;
 /// How much of a person is under water, 0 (dry) to 1, which crossfades
 /// their footsteps' dry and wet tracks.
 ///
@@ -1517,8 +1555,8 @@ pub const PARAM_SURFACE: u32 = 0xb2ba_fff9;
 /// other clip sound sends 0.
 pub const PARAM_WATER: u32 = 0x4dfa_b0f8;
 
-/// A looping mixed cue played track by track, each moved by its curves
-/// (an engine: idle, low and high loops crossfaded as the data says).
+/// A cue played track by track, each moved by its curves (an engine:
+/// idle, low and high loops crossfaded as the data says).
 #[derive(Clone, Debug)]
 pub struct EngineCue {
     pub tracks: Vec<EngineTrack>,
@@ -1528,11 +1566,74 @@ pub struct EngineCue {
 #[derive(Clone, Debug)]
 pub struct EngineTrack {
     pub sound: SoundBuffer,
+    /// Its record's variants, each with its weight ([`Self::take`]).
+    pub takes: Vec<(SoundBuffer, f32)>,
+    /// Seconds from the cue's start.
+    pub start: f32,
+    /// Whether it plays until it is stopped, as its record says.
+    pub loops: bool,
+    /// The level and pitch a start is drawn at, about `volume`
+    /// ([`Self::started`]).
+    pub draw: m2_assets::voice::StartDraw,
     /// Its record's level.
     pub volume: f32,
     /// How far it carries, as its record says.
     pub falloff: Option<Falloff>,
     pub curves: Vec<m2_assets::voice::Curve>,
+}
+
+impl EngineTrack {
+    /// A record's track, from the cue's start and with no curves; `None`
+    /// where its first variant's sound is not there.
+    fn of(
+        record: &m2_assets::voice::Record,
+        banks: &mut impl FnMut(&[u32]) -> SoundLibrary,
+    ) -> Option<Self> {
+        let library = banks(&banks_of([record]));
+        let sound = |bank: u32, index: u32| {
+            let (_, list) = library.bank_hash(bank)?;
+            list.get(index as usize).cloned()
+        };
+        let &(bank, index, _) = record.variants.first()?;
+        Some(Self {
+            sound: sound(bank, index)?,
+            takes: record
+                .variants
+                .iter()
+                .filter_map(|&(b, i, w)| Some((sound(b, i)?, w.max(0.0))))
+                .collect(),
+            start: 0.0,
+            loops: record.loops,
+            draw: record.start,
+            volume: if record.volume > 0.0 {
+                record.volume
+            } else {
+                1.0
+            },
+            falloff: Falloff::of(record),
+            curves: Vec::new(),
+        })
+    }
+
+    /// The variant a start plays, `draw` (0 to 1) choosing by weight.
+    pub fn take(&self, draw: f32) -> &SoundBuffer {
+        let mut left = draw.clamp(0.0, 1.0) * self.takes.iter().map(|t| t.1).sum::<f32>();
+        for (s, w) in &self.takes {
+            if left < *w {
+                return s;
+            }
+            left -= w;
+        }
+        &self.sound
+    }
+
+    /// What a start scales its gain and its rate by, for draws of 0 to 1:
+    /// its record's level and pitch, each drawn between two ends as a
+    /// sound starts ([`m2_assets::voice::StartDraw`], 0x82838320; the
+    /// tyres' squeals, 2 semitones down to 1 up).
+    pub fn started(&self, level: f32, pitch: f32) -> (f32, f32) {
+        (self.draw.level_scale(level), self.draw.rate(pitch))
+    }
 }
 
 impl EngineCue {
@@ -1543,31 +1644,66 @@ impl EngineCue {
         tables: &[CueTable],
         cue: u32,
     ) -> Option<Self> {
+        Self::looping(tables, cue, |b| SoundLibrary::load_banks(source, b))
+    }
+
+    /// [`read`](Self::read) with the banks `banks` loads.
+    pub fn looping(
+        tables: &[CueTable],
+        cue: u32,
+        banks: impl FnMut(&[u32]) -> SoundLibrary,
+    ) -> Option<Self> {
         let mix = tables.iter().find_map(|t| t.mix(cue))?;
         if mix.seconds >= 0.0 {
             return None;
         }
-        let mut tracks = Vec::new();
-        for (t, curves) in mix.tracks.iter().zip(&mix.curves) {
-            let table = tables.iter().find(|c| c.hash == t.table)?;
-            let record = table.records.get(t.record as usize)?;
-            let &(bank, index, _) = record.variants.first()?;
-            let library = SoundLibrary::load_banks(source, &[bank]);
-            let (_, list) = library.bank_hash(bank)?;
-            let sound = list.get(index as usize)?.clone();
-            let volume = if record.volume > 0.0 {
-                record.volume
-            } else {
-                1.0
-            };
-            tracks.push(EngineTrack {
-                sound,
-                volume: volume * t.level,
-                falloff: Falloff::of(record),
-                curves: curves.clone(),
-            });
+        let read = Self::of(tables, cue, banks)?;
+        (read.tracks.len() == mix.tracks.len()).then_some(read)
+    }
+
+    /// Cue `cue` of the `tables`, plain or mixed, looping or not, whose
+    /// parameters move it as it plays (an engine pulling); its tracks
+    /// that find sounds. `None` for none.
+    pub fn read_any<R: Read + Seek>(
+        source: &mut AssetSource<R>,
+        tables: &[CueTable],
+        cue: u32,
+    ) -> Option<Self> {
+        Self::of(tables, cue, |b| SoundLibrary::load_banks(source, b))
+    }
+
+    /// [`read_any`](Self::read_any) with the banks `banks` loads.
+    pub fn of(
+        tables: &[CueTable],
+        cue: u32,
+        mut banks: impl FnMut(&[u32]) -> SoundLibrary,
+    ) -> Option<Self> {
+        if let Some(mix) = tables.iter().find_map(|t| t.mix(cue)) {
+            let tracks: Vec<EngineTrack> = mix
+                .tracks
+                .iter()
+                .zip(&mix.curves)
+                .filter_map(|(t, curves)| {
+                    let record = tables
+                        .iter()
+                        .find(|c| c.hash == t.table)?
+                        .records
+                        .get(t.record as usize)?;
+                    let mut track = EngineTrack::of(record, &mut banks)?;
+                    track.start = t.start;
+                    track.volume *= t.level;
+                    track.curves = curves.clone();
+                    Some(track)
+                })
+                .collect();
+            return (!tracks.is_empty()).then_some(Self { tracks });
         }
-        (!tracks.is_empty()).then_some(Self { tracks })
+        let (table, record) = tables.iter().find_map(|t| Some((t, t.cue_record(cue)?)))?;
+        let mut track = EngineTrack::of(record, &mut banks)?;
+        track.loops |= table.plain_cue(cue).is_some_and(|c| c.seconds < 0.0);
+        Some(Self {
+            tracks: vec![track],
+        })
     }
 
     /// How far it carries: its farthest track's record's distance.
@@ -1653,9 +1789,11 @@ pub struct KeySounds {
 /// From the 360 code: a cue of several waves (`PalCueVar_MultiWave`,
 /// 0x828451C0) starts a wave for each track as the cue's time reaches the
 /// track's start (0x82844A20, 0x82842088), each at its record's drawn
-/// level times its track's (0x82838558). Not done: a track that loops
-/// itself ([`m2_assets::voice::TrackLoop`]) over a record that doesn't is
-/// played once.
+/// level times its track's (0x82838558). A track that loops itself for
+/// ever ([`m2_assets::voice::TrackLoop`]) over a record that doesn't is
+/// played by its passes ([`Layer::pass`]) where a cue is started flat; on
+/// objects and fires it is still played once, and one with a count of
+/// passes is played once everywhere (not done).
 #[derive(Clone, Debug)]
 pub struct Layer {
     /// Seconds from the cue's start.
@@ -1663,6 +1801,44 @@ pub struct Layer {
     /// Its record's sounds; the volume is the record's level times the
     /// track's, on dry ground ([`level_at`]).
     pub sounds: KeySounds,
+    /// How its track loops.
+    pub looping: m2_assets::voice::TrackLoop,
+}
+
+impl Layer {
+    /// One pass of its track's loop, of `sound` played at `rate` times its
+    /// own, to be looped from the loop's start on; and that start, seconds
+    /// after the cue's. `None` for a track that doesn't loop for ever, or
+    /// whose record loops itself.
+    ///
+    /// From the 360 code: when the track's time reaches the loop's end it
+    /// goes back to the loop's start, and the record is started again as
+    /// its own start comes (0x82842088, 0x82841DA8, 0x82844BE8). A sound
+    /// longer than what is left of its pass is cut there, where the 360
+    /// starts another wave beside it (not done; the heartbeat's beats, the
+    /// one use, are far shorter).
+    pub fn pass(&self, sound: &SoundBuffer, rate: f32) -> Option<(SoundBuffer, f32)> {
+        let over = &self.looping;
+        let length = over.end - over.start;
+        if !over.is_endless()
+            || self.sounds.plays_on()
+            || over.start < 0.0
+            || length <= 0.0
+            || !(over.start..over.end).contains(&self.start)
+        {
+            return None;
+        }
+        let sound = SoundBuffer {
+            rate: (sound.rate as f32 * rate).round().max(1.0) as u32,
+            ..sound.clone()
+        };
+        let mut pass = mix_layers(sound.hash, &[(&sound, self.start - over.start, 1.0)])?;
+        let frames = (length * pass.rate as f32).round().max(1.0) as usize;
+        let mut samples = pass.samples.to_vec();
+        samples.resize(frames * usize::from(pass.channels), 0);
+        pass.samples = samples.into();
+        Some((pass, over.start))
+    }
 }
 
 /// A mixed cue's track as [`KeySounds`] mixes it.
@@ -1988,6 +2164,7 @@ impl KeySounds {
                 Some(Layer {
                     start: track.start,
                     sounds,
+                    looping: track.looping,
                 })
             });
             Arc::new(layers.collect())
@@ -3285,10 +3462,19 @@ mod tests {
             rate: 44100,
             samples: vec![0; 8].into(),
         };
+        let track = EngineTrack {
+            sound,
+            takes: Vec::new(),
+            start: 0.0,
+            loops: true,
+            draw: m2_assets::voice::StartDraw::FLAT,
+            volume: 1.0,
+            falloff: None,
+            curves: Vec::new(),
+        };
         EngineCue {
             tracks: vec![
                 EngineTrack {
-                    sound: sound.clone(),
                     volume: 1.0,
                     falloff: None,
                     curves: vec![Curve {
@@ -3296,9 +3482,9 @@ mod tests {
                         param: PARAM_SPEED,
                         points: vec![(0.0, 0.6), (0.2, 0.0), (1.0, 0.0)],
                     }],
+                    ..track.clone()
                 },
                 EngineTrack {
-                    sound,
                     volume: 0.5,
                     falloff: None,
                     curves: vec![
@@ -3313,6 +3499,7 @@ mod tests {
                             points: vec![(0.0, -12.0), (1.0, 0.0)],
                         },
                     ],
+                    ..track
                 },
             ],
         }
@@ -3379,6 +3566,38 @@ mod tests {
             rate,
             samples: (0..frames).map(|_| 16384i16).collect(),
         }
+    }
+
+    /// A pass of a track that loops for ever is as long as its loop, with
+    /// the sound where its record starts; a track that loops otherwise, or
+    /// whose record loops itself, has none.
+    #[test]
+    fn a_tracks_pass_is_as_long_as_its_loop() {
+        use m2_assets::voice::TrackLoop;
+        let layer = |start, passes, from, end| Layer {
+            start,
+            sounds: KeySounds::default(),
+            looping: TrackLoop {
+                passes,
+                start: from,
+                end,
+            },
+        };
+        let sound = tone(1000, 100);
+        let on = |s: &SoundBuffer| s.samples.iter().filter(|&&s| s != 0).count();
+        let (pass, from) = layer(0.3, 0xff, 0.1, 0.9).pass(&sound, 1.0).unwrap();
+        assert_eq!((pass.frames(), on(&pass), from), (800, 100, 0.1));
+        assert_eq!((pass.samples[199], pass.samples[200]), (0, 16384));
+        // A sound twice as fast, and one cut at the pass's end.
+        let (pass, _) = layer(0.3, 0xff, 0.1, 0.9).pass(&sound, 2.0).unwrap();
+        assert_eq!((pass.seconds(), on(&pass)), (0.8, 100));
+        let (pass, _) = layer(0.3, 0xff, 0.1, 0.35).pass(&sound, 1.0).unwrap();
+        assert_eq!((pass.frames(), on(&pass)), (250, 50));
+        assert!(layer(0.3, 3, 0.1, 0.9).pass(&sound, 1.0).is_none());
+        assert!(layer(0.0, 0, -1.0, -1.0).pass(&sound, 1.0).is_none());
+        let mut looping = layer(0.3, 0xff, 0.1, 0.9);
+        looping.sounds.layers = Some(Arc::default());
+        assert!(looping.pass(&sound, 1.0).is_none());
     }
 
     #[test]

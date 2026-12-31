@@ -429,6 +429,11 @@ pub struct Screen {
     /// `SetPlayerPDAWidget`: the Flash widget that is the player's PDA
     /// while it is open, with the player it was given for.
     pub pda_widget: Option<(u32, u32)>,
+    /// The scripts asked for the game state `PDA`, which stops play, and
+    /// have not left it: by `SetPlayerPDAWidget` with a widget, or by
+    /// `Sys.RequestGameState("PDA")`, as `MrxGuiPda`'s `Open` does after
+    /// naming no widget when her place on the map is scripted (in an HQ).
+    pub pda_state: bool,
     /// `RegisterForPdaUpdate`: the widgets that asked for the PDA's
     /// updates.
     pub pda_updates: BTreeSet<u32>,
@@ -437,6 +442,10 @@ pub struct Screen {
     /// The frame each playing movie widget is on, as the host says
     /// ([`Screen::set_movie_frame`]), for `GetMovieCurrentFrameNumber`.
     movie_frames: BTreeMap<u32, u32>,
+    /// The calls made of Flash widgets deleted before the host took them:
+    /// the 360 makes them at once, so their movies are to hear them still
+    /// (`MrxGuiPda` calls the map's `requestClose`, then deletes it).
+    last_calls: Vec<(u32, String, Vec<FlashArg>)>,
 }
 
 /// What `SetFlashPauseMenu` keeps (360 `0x82322D50`): the Flash widget,
@@ -534,9 +543,9 @@ impl Screen {
     }
 
     /// The Flash calls the scripts made since the last call, by widget, in
-    /// the order made.
+    /// the order made; first those of widgets deleted since.
     pub fn take_flash_calls(&mut self) -> Vec<(u32, String, Vec<FlashArg>)> {
-        let mut calls = Vec::new();
+        let mut calls = std::mem::take(&mut self.last_calls);
         for (&id, w) in &mut self.widgets {
             for (name, args) in w.flash_calls.drain(..) {
                 calls.push((id, name, args));
@@ -633,6 +642,11 @@ impl Screen {
         let Some(w) = self.widgets.remove(&id) else {
             return;
         };
+        self.last_calls.extend(
+            w.flash_calls
+                .into_iter()
+                .map(|(name, args)| (id, name, args)),
+        );
         if let Some(p) = w.parent.and_then(|p| self.widgets.get_mut(&p)) {
             p.children.retain(|&c| c != id);
         }
@@ -1827,6 +1841,48 @@ pub fn script_names(lua: &Lua) -> BTreeMap<u32, String> {
     names
 }
 
+/// The name the scripts' screen fades have (`MrxGui`'s `_sFadeWidgetName`).
+const FADE_WIDGET: &str = "Fullscreen Fade Effect Widget";
+
+/// The colour (RGBA, 0 to 1) a player's own screen fade covers the screen
+/// with now, if it shows at all: `MrxGui.FadeToColor` and `FadeFromColor`
+/// called with a player, as the hero's survival mode does (red, 100 of
+/// 255).
+///
+/// From the 360's scripts: with a player, the fade is an untextured image
+/// widget over the whole screen that the player owns, apart from the one
+/// global fade (black, for the movies and moves), which has no owner and
+/// is not told here.
+pub fn player_cover(lua: &Lua) -> Option<[f32; 4]> {
+    let screen = screen(lua)?;
+    let covers: Vec<(u32, [f32; 4])> = screen
+        .borrow()
+        .draw_list(VIRTUAL_SIZE.0, VIRTUAL_SIZE.1)
+        .into_iter()
+        .filter_map(|item| match item {
+            DrawItem::Fill { widget, colour, .. } if colour[3] > 0.0 => Some((widget, colour)),
+            _ => None,
+        })
+        .filter(|(id, _)| screen.borrow().widget(*id).is_some_and(|w| w.fullscreen))
+        .collect();
+    if covers.is_empty() {
+        return None;
+    }
+    let index = lua
+        .globals()
+        .get::<Option<Table>>("MrxGuiBase")
+        .ok()??
+        .get::<Option<Table>>("WidgetIdIndex")
+        .ok()??;
+    covers.into_iter().rev().find_map(|(id, colour)| {
+        let widget = index.get::<Option<Table>>(id).ok()??;
+        let basic = widget.get::<Option<Table>>("BasicData").ok()??;
+        let name = basic.get::<Option<String>>("name").ok()??;
+        let owned = !basic.get::<Value>("uOwnerGuid").ok()?.is_nil();
+        (name == FADE_WIDGET && owned).then_some(colour)
+    })
+}
+
 type Native = fn(&mut Screen, &Lua, &Args) -> mlua::Result<MultiValue>;
 
 /// Installs `_GuiInternal` over a new [`Screen`] (kept as the Lua state's
@@ -2626,8 +2682,10 @@ natives! {
         let id = a.id(1);
         if id == 0 {
             s.pda_widget = None;
+            s.pda_state = false;
         } else if s.widgets.get(&id).is_some_and(|w| w.kind == Kind::Flash) {
             s.pda_widget = Some((player, id));
+            s.pda_state = true;
         }
         Ok(MultiValue::new())
     },
@@ -3125,6 +3183,61 @@ mod tests {
 
     fn run(host: &ScriptHost, code: &str) {
         host.lua().load(code).exec().unwrap();
+    }
+
+    /// A player's own fade tells its colour as it comes in, is held and
+    /// goes, or is ended at once (her death); the global fade, which no
+    /// player owns, does not count.
+    #[test]
+    fn a_players_fade_covers_the_screen_as_the_scripts_time_it() {
+        let (host, screen) = host();
+        run(
+            &host,
+            r#"
+            local G = _GuiInternal
+            MrxGuiBase = { WidgetIdIndex = {} }
+            local function fade(owner)
+                local w = G.CreateImageWidget()
+                G.SetWidgetFullscreen(w, true)
+                G.SetWidgetColor(w, 255, 0, 0, 0)
+                MrxGuiBase.WidgetIdIndex[w] = { BasicData = {
+                    name = "Fullscreen Fade Effect Widget", uOwnerGuid = owner } }
+                return w
+            end
+            hers, global = fade(1), fade(nil)
+            function to(w, seconds, alpha)
+                local k = -4096
+                G.InterpolateWidget(w, seconds, k, k, k, k, k, k, k, alpha)
+            end
+            "#,
+        );
+        let lua = host.lua();
+        let alpha = || player_cover(lua).map_or(0.0, |c| c[3] * 255.0);
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 0.5, "{a}, not {b}");
+        added(&screen);
+        near(alpha(), 0.0);
+        run(&host, "to(global, 0, 255)");
+        tick(lua, 0.1);
+        near(alpha(), 0.0);
+        run(&host, "to(global, 0, 0) to(hers, 0.3, 100)");
+        tick(lua, 0.15);
+        near(alpha(), 50.0);
+        tick(lua, 0.15);
+        near(alpha(), 100.0);
+        assert_eq!(player_cover(lua).unwrap()[..3], [1.0, 0.0, 0.0]);
+        tick(lua, 2.7);
+        near(alpha(), 100.0);
+        run(&host, "to(hers, 3, 0)");
+        tick(lua, 1.5);
+        near(alpha(), 50.0);
+        tick(lua, 1.5);
+        assert_eq!(player_cover(lua), None);
+        run(&host, "to(hers, 0, 100)");
+        tick(lua, 0.1);
+        near(alpha(), 100.0);
+        run(&host, "to(hers, 0, 0)");
+        tick(lua, 0.1);
+        assert_eq!(player_cover(lua), None);
     }
 
     /// Activates every widget made so far, as the scripts'

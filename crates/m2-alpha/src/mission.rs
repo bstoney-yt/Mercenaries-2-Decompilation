@@ -61,6 +61,8 @@ use crate::ridehijack::{self, RideHijack};
 use crate::scene::NOT_DRIVABLE;
 use crate::support::{self, FALLBACK_AFTER, Kind};
 
+#[cfg(test)]
+mod pda_pause;
 mod script_buttons;
 pub use script_buttons::play_tick;
 
@@ -137,6 +139,9 @@ pub struct MissionView {
     /// How black the scripts' screen fade has it, 0 to 1 (as she is
     /// moved to the next contract).
     pub black: f32,
+    /// The colour (RGBA, 0 to 1) the scripts cover her screen with, over
+    /// the HUD: the red as her health falls under 10 ([`Cover`]).
+    pub cover: Option<[f32; 4]>,
     /// The objectives to do, readable.
     pub objectives: Vec<String>,
     /// The tutorial line up, readable.
@@ -569,6 +574,18 @@ end
 /// callback directly), so its hide, passed on as a `GuiManager` call, left
 /// the HUD's count at 1 and the HUD asleep once the contract's fanfare
 /// closed (VzaCon001's end, as she comes out at the PMC's hut).
+///
+/// `Pda:SetSuppressed` does nothing here when a fanfare calls it, for the
+/// same reason: `CommenceFanfare` suppresses the PDA and
+/// `_DeleteFanfareWidget` lets it go (`MrxGuiHudMessage`, `vz_da6af53d`,
+/// lines 648 to 650 and 1007 to 1008; recovered data). The HUD's copy does
+/// both to the HUD's PDA. Here only the first ran, and after one fanfare
+/// [`pda_refused`] held for good: the PDA never paused the game again.
+/// Told by the caller's module, not by `__m2_in_hud_call`: `Commence` only
+/// queues the fanfare, which starts after the call has returned when another
+/// is up or `MrxState` has the queue paused (`_tFanfareQueue`,
+/// `vz_7f4bf50e`, lines 1312 to 1374 and 1561 to 1567; recovered data).
+/// `MrxState`'s and `MrxBriefing`'s own calls count as they would.
 const HUD_CALLS: &str = r#"
 __m2_hud_calls = {}
 __m2_hud_call_count = 0
@@ -695,6 +712,19 @@ for group, names in pairs(methods) do
                 return r
             end
         end
+    end
+end
+if type(Pda) == "table" and type(Pda.SetSuppressed) == "function" then
+    local suppress = Pda.SetSuppressed
+    Pda.SetSuppressed = function(...)
+        -- The caller's environment is its module: 3 is past `pcall` and
+        -- this function.
+        local ok, caller = pcall(getfenv, 3)
+        if ok and type(caller) == "table"
+            and type(rawget(caller, "CommenceFanfare")) == "function" then
+            return
+        end
+        return suppress(...)
     end
 end
 "#;
@@ -1468,6 +1498,8 @@ pub struct MissionLink {
     pub sat_blip_check: Option<SatBlipCheck>,
     /// `--spawn-height-check` ([`SpawnHeightCheck`]).
     pub spawn_height_check: Option<SpawnHeightCheck>,
+    /// `--fling-check` ([`FlingCheck`]).
+    pub fling_check: Option<FlingCheck>,
     /// `--credits-check` ([`CreditsCheck`]).
     pub credits_check: Option<CreditsCheck>,
     /// The face rigs and sets read, and the sets the scripts mounted
@@ -1503,6 +1535,8 @@ pub struct MissionLink {
     profile_options: (bool, bool, bool),
     /// Time not yet given to the scripts.
     lag: f32,
+    /// Her own screen fade ([`MissionView::cover`]).
+    cover: Cover,
     /// The ten-second mark at which the scripts' place for her was last
     /// logged as apart from hers ([`log_held_apart`]).
     apart_logged: i64,
@@ -1727,6 +1761,9 @@ pub(crate) struct Fleet {
     /// Set out of a delivery's helicopter at its exit: not placed afresh
     /// where `Ai.Deploy` moves them (round the helicopter).
     set_out: HashSet<u32>,
+    /// Those that have been in the world: one the scripts move is placed
+    /// afresh here, but not sent off again ([`send_off`]).
+    made: HashSet<u32>,
     /// Those let go, by the scripts' time until which the scripts keep
     /// them at the drop point as they fall and land.
     landing: HashMap<u32, f64>,
@@ -1770,6 +1807,35 @@ fn is_subtitle_line(line: &str) -> bool {
 /// memory log.
 static DATA_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Her own screen fade ([`m2_game::gui_runtime::player_cover`]) between the
+/// scripts' steps: drawn as it goes from the step before the last to the
+/// last, so that it is smooth at any frame rate, and a step (0.1 s) late.
+/// The port's own, as the scripts' interface runs in the scripts' steps
+/// here; the 360 runs it each frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct Cover {
+    was: Option<[f32; 4]>,
+    now: Option<[f32; 4]>,
+}
+
+impl Cover {
+    /// The scripts took a step, after which it is `now`.
+    fn step(&mut self, now: Option<[f32; 4]>) {
+        self.was = std::mem::replace(&mut self.now, now);
+    }
+
+    /// Its colour `part` (0 to 1) of a step after the last.
+    fn at(&self, part: f32) -> Option<[f32; 4]> {
+        // Coming or going, it is clear at the other end.
+        let clear = |c: [f32; 4]| [c[0], c[1], c[2], 0.0];
+        let to = self.now.or(self.was.map(clear))?;
+        let from = self.was.unwrap_or(clear(to));
+        let part = part.clamp(0.0, 1.0);
+        let c = std::array::from_fn(|i| from[i] + (to[i] - from[i]) * part);
+        (c[3] > 0.0).then_some(c)
+    }
+}
+
 impl MissionLink {
     /// Starts reading the scripts and layers from `install` in the
     /// background; play goes on meanwhile. `drivers` (a name for errors,
@@ -1806,6 +1872,7 @@ impl MissionLink {
             part_destroy_check: None,
             sat_blip_check: None,
             spawn_height_check: None,
+            fling_check: None,
             credits_check: None,
             prop_nodes: HashMap::new(),
             faces: Default::default(),
@@ -1820,6 +1887,7 @@ impl MissionLink {
                 (p.invert_y != 0, p.rumble != 0, p.autosave != 0)
             },
             lag: 0.0,
+            cover: Cover::default(),
             apart_logged: -1,
             camera_log: crate::camera_log::CameraLog::default(),
             camera_kept: false,
@@ -2914,7 +2982,24 @@ impl MissionLink {
     /// Advances the scripts by `dt` seconds of play: tells them where the
     /// player is and who died, and carries out what they ask of the
     /// player.
+    ///
+    /// With the PDA open the world stands ([`Game::pda_pauses`]): what goes
+    /// by its time gets none here, and the scripts' own clocks see to
+    /// theirs ([`Mission::set_pda_paused`]).
     pub fn tick(&mut self, game: &mut Game, dt: f32) {
+        let refused = match &self.state {
+            State::Running(m) if game.support.pda => pda_refused(m.lua(), game.pda_paused),
+            _ => false,
+        };
+        if refused != std::mem::replace(&mut game.pda_refused, refused) && refused {
+            eprintln!("PDA: the scripts would not have it open now; play runs on");
+        }
+        let real_dt = dt;
+        let (dt, world_step) = if game.pda_paused {
+            (0.0, 0.0)
+        } else {
+            (dt, STEP)
+        };
         static SAID: Every = Every::new(SAY_EVERY);
         if SAID.due()
             && let State::Running(m) = &self.state
@@ -3484,7 +3569,10 @@ impl MissionLink {
                 self.ashore = 0;
             }
         }
-        self.blasts.extend(game.combat.explosions());
+        // The last step's, still there while the PDA has the world stand.
+        if !game.pda_paused {
+            self.blasts.extend(game.combat.explosions());
+        }
         lap.mark("scripts: blasts");
         // The support's steps (the satellite's, the PDA's), posted as the
         // game's interface posts them, for the scripts waiting on them
@@ -4339,6 +4427,9 @@ impl MissionLink {
         if let Some(check) = &mut self.spawn_height_check {
             check.tick(game, mission, dt);
         }
+        if let Some(check) = &mut self.fling_check {
+            check.tick(game, mission, dt);
+        }
         if let Some(check) = &mut self.credits_check {
             check.tick(mission, dt);
         }
@@ -4699,7 +4790,8 @@ impl MissionLink {
         lap.mark("scripts: context offer");
         // Each frame, as the 360's minimap does (`m2_game::radar_anim`).
         mission.world().borrow_mut().hud.step_radar(dt);
-        self.lag += dt;
+        self.lag += real_dt;
+        mission.set_pda_paused(game.pda_paused);
         let mut lines = Vec::new();
         while self.lag >= STEP {
             self.lag -= STEP;
@@ -4891,7 +4983,13 @@ impl MissionLink {
                 self.job.as_ref().map_or(&[][..], |j| j.bounty_quarry()),
             );
             scripts_foes_get_out(game, mission, &mut self.vehicles);
-            ride_along(game, mission, &mut self.vehicles, &mut self.out_for, STEP);
+            ride_along(
+                game,
+                mission,
+                &mut self.vehicles,
+                &mut self.out_for,
+                world_step,
+            );
             // Those she killed die by her hand: a job's hero-only bounty
             // counts them.
             let hero = mission.world().borrow().player;
@@ -5044,7 +5142,7 @@ impl MissionLink {
                 .collect();
             if game
                 .support
-                .fallback(Kind::SatelliteBomb, !sturdy.is_empty(), STEP)
+                .fallback(Kind::SatelliteBomb, !sturdy.is_empty(), world_step)
             {
                 // Their own free bomb, as the first contract gives it.
                 let given = mission.run(SAT_BOMB_FALLBACK, "satellite bomb fallback");
@@ -5057,7 +5155,7 @@ impl MissionLink {
             // by its speed of late, as the gate stops it.
             let driving = game.driving();
             let speed = driving.map_or(0.0, |(_, v)| v.abs());
-            self.speed = speed.max(self.speed - SPEED_FADE * STEP);
+            self.speed = speed.max(self.speed - SPEED_FADE * world_step);
             let ram = driving
                 .filter(|_| self.speed >= RAM_SPEED)
                 .map(|(at, _)| at);
@@ -5129,7 +5227,6 @@ impl MissionLink {
             // The scripts heal her and watch her health.
             game.combat.scripted_health = true;
             if std::mem::take(&mut game.combat.revived) {
-                mission.player_died();
                 // Stood up by the alpha (no revive from the scripts in
                 // time): her object lives again, as their `Object.Revive`
                 // would have it. Left dead, every later death watch on her
@@ -5175,7 +5272,11 @@ impl MissionLink {
                         && p.character.position.y > WATERLINE + ASHORE_HEIGHT
                 })
                 && self.vehicles.riding.is_none();
-            self.ashore_for = if on_land { self.ashore_for + STEP } else { 0.0 };
+            self.ashore_for = if on_land {
+                self.ashore_for + world_step
+            } else {
+                0.0
+            };
             if mission.now() >= SUPPORT_AFTER && self.ashore_for >= SUPPORT_ASHORE {
                 for key in std::mem::take(&mut self.support) {
                     mission.stock_support(&key, 1, SUPPORT_CASH, SUPPORT_FUEL);
@@ -5248,6 +5349,13 @@ impl MissionLink {
             // ... and settles there after a thrown marker's time: the
             // manager checks the spot in between (its validation queue),
             // and a mark settled at once is never taken up.
+            if game.pda_paused {
+                for t in (self.aimed.iter_mut().map(|a| &mut a.2))
+                    .chain(self.vehicles.landing.values_mut())
+                {
+                    *t += f64::from(STEP);
+                }
+            }
             let now = mission.now();
             for (g, at, _) in self.aimed.extract_if(.., |a| a.2 <= now) {
                 mission.designator_settled(g, at.to_array());
@@ -5400,6 +5508,7 @@ impl MissionLink {
             // 10_BRV_J and PmcCon003's 12_CAR_J never ended, rounds 23
             // and 28).
             m2_game::gui_runtime::tick(mission.lua(), f64::from(STEP));
+            (self.cover).step(m2_game::gui_runtime::player_cover(mission.lua()));
             lines.extend(mission.take_log());
             // The parts' states applied last step: what they hid no
             // longer keeps the object alive (0x82289020's shown-piece
@@ -6428,13 +6537,7 @@ impl MissionLink {
         let State::Running(mission) = &self.state else {
             return None;
         };
-        mission
-            .lua()
-            .load(CURRENT_CONTRACT)
-            .set_name("=current contract")
-            .eval::<(Option<String>, Option<i64>)>()
-            .ok()
-            .and_then(|(id, index)| Some((id?, index?)))
+        current_contract(mission.lua())
     }
 
     /// The marks ([`marks`](Self::marks)) a player on the contract goes
@@ -7129,6 +7232,7 @@ impl MissionLink {
         MissionView {
             status: None,
             black: mission.black(),
+            cover: self.cover.at(self.lag / STEP),
             tutorial: self.tutorial(),
             game_tutorial: self.tutorial.clone(),
             key_names: crate::input::token_keys(&self.keys),
@@ -7568,6 +7672,36 @@ fn allows_retry(lua: &mlua::Lua, seq: u64) -> bool {
     )
 }
 
+/// Whether the mission's scripts would not have the PDA open: the HUD's
+/// PDA, in a Lua state of its own, can't ask them.
+///
+/// Recovered data: `MrxGuiPda`'s `Open` gives up while `MrxState` is locked
+/// or the PDA is suppressed; its `SetSuppressed`, which `MrxState` calls as
+/// it fades out and in, also closes one that is open. So a lock counts only
+/// until the PDA is open (`open`). The rest that `Open` looks at (a dialog
+/// box up, someone else holding the controls) is the HUD's own to know.
+fn pda_refused(lua: &mlua::Lua, open: bool) -> bool {
+    lua.load(
+        r#"
+        local open = ...
+        local s = rawget(_G, "MrxState")
+        if not open and type(s) == "table" and type(s.IsLocked) == "function"
+            and s.IsLocked() then return true end
+        local g = rawget(_G, "MrxGui")
+        if type(g) ~= "table" or type(g.GetWidgetByNameAndOwner) ~= "function" then
+            return false
+        end
+        local w = g.GetWidgetByNameAndOwner("PDA", Player.GetLocalPlayer())
+        local d = type(w) == "table" and rawget(w, "CustomData")
+        local n = type(d) == "table" and d.nSuppressedCount
+        return type(n) == "number" and n > 0.5
+        "#,
+    )
+    .set_name("pda refused")
+    .call(open)
+    .unwrap_or(false)
+}
+
 fn waiting_fanfare(lua: &mlua::Lua) -> Option<u64> {
     let g = lua.globals();
     let seq = g.get::<Option<u64>>("__m2_fanfare").ok().flatten()?;
@@ -7822,6 +7956,10 @@ impl Fleet {
                                 return false;
                             }
                             self.floorless.remove(&g);
+                            if self.made.insert(g) {
+                                let name = w.placed_as.get(&g).unwrap_or(&o.name);
+                                send_off(physics, &world.index.template_db, v, name);
+                            }
                             // For `--parked-settle-check`.
                             if !v.spec.is_boat() && !flown {
                                 let given = turn.is_none();
@@ -8054,6 +8192,33 @@ impl Fleet {
                 }
             }
         }
+    }
+}
+
+/// Sends vehicle `v`, just made as template `name`, off at the speed and
+/// spin of the template's `InitialVelocity`, if it has one: all that makes
+/// the weapons wager's cars fly (PmcCon031's script only spawns them).
+///
+/// From the 360 code: 0x82186C58, as an object's physics actor first gets
+/// its bodies (0x821831B0). See [`m2_engine::initial_velocity`].
+fn send_off(
+    physics: &mut m2_engine::Physics,
+    db: &Templates,
+    v: &crate::scene::ParkedVehicle,
+    name: &str,
+) {
+    let ids = db.ids(name);
+    let Some(launch) = ids.iter().find_map(|id| db.initial_velocities.get(id)) else {
+        return;
+    };
+    let Some((id, m)) = (v.id).and_then(|id| Some((id, physics.vehicle_transform(id)?))) else {
+        return;
+    };
+    let (_, turn, at) = m.to_scale_rotation_translation();
+    if let Some((velocity, spin)) = launch.launch(turn) {
+        physics.set_vehicle_velocity(id, velocity);
+        physics.set_vehicle_spin(id, spin);
+        eprintln!("mission: {name} sent off from {at:.1} at {velocity:.1} m/s");
     }
 }
 
@@ -8290,6 +8455,15 @@ local index = data.GetMissionIndexFromId and data.GetMissionIndexFromId(id)
 if type(index) ~= "number" then return nil end
 return id, index
 "#;
+
+/// What [`CURRENT_CONTRACT`] finds.
+fn current_contract(lua: &mlua::Lua) -> Option<(String, i64)> {
+    lua.load(CURRENT_CONTRACT)
+        .set_name("=current contract")
+        .eval::<(Option<String>, Option<i64>)>()
+        .ok()
+        .and_then(|(id, index)| Some((id?, index?)))
+}
 
 /// The targets of the current contract's active action objectives: its
 /// task's children, depth first, that are active and act on a target
@@ -9050,6 +9224,209 @@ impl SpawnHeightCheck {
             }
         } else if self.t > SPAWN_HEIGHT_WAIT {
             self.fail("the helicopter never came up in the scene");
+        }
+    }
+
+    /// The run ended: one with no verdict fails.
+    pub fn finish(&mut self) {
+        if !self.done {
+            self.fail(&format!(
+                "the run ended at {:.1} s of play, before a verdict",
+                self.t
+            ));
+        }
+    }
+}
+
+/// `--fling-check`: the four cars of the weapons wager's recoilless rifle
+/// part, made as its script makes them (`Pg.Spawn(<template>, x, y, z)`),
+/// but on the ground round her ([`FLING_ROUND`]), all at once. Prints
+/// `fling-check: PASS` when each is first seen moving within
+/// [`FLING_SLACK`] of its template's launch velocity and rises at least
+/// [`FLING_RISE`] within [`FLING_WATCH`], else `fling-check: FAIL <why>`.
+///
+/// Run it with `--skip-to PmcCon001 --mission-seconds 125`: it waits until
+/// she has stood on the contract's ground for [`FLING_STOOD`], since the
+/// skip moves her there from the new game's start, kilometres away, and it
+/// takes up to [`FLING_WAIT`] over all, where play ends after 10 s unless
+/// told otherwise.
+#[derive(Debug, Default)]
+pub struct FlingCheck {
+    t: f32,
+    /// Where she stands on a contract, and for how long, seconds.
+    stood: Option<(Vec3, f32)>,
+    /// Each car made, in [`FLUNG`]'s order.
+    cars: Vec<FlungCar>,
+    done: bool,
+}
+
+#[derive(Debug)]
+struct FlungCar {
+    guid: u32,
+    /// Where and how fast it was first seen, at what time, and the highest
+    /// it has been since.
+    first: Option<(Vec3, Vec3, f32)>,
+    top: f32,
+}
+
+/// The wager's flung cars: template, where its script makes it, and how
+/// fast its template sends it off. From the scripts: PmcCon031's `_SpawnCar`
+/// (places). From samples: the templates' `InitialVelocity`
+/// `LinearVelocityLocalSpace`, m/s, here also the world's, since the script
+/// gives no yaw.
+const FLUNG: [(&str, Vec3, Vec3); 4] = [
+    (
+        "L300 (Fling Forward)",
+        Vec3::new(2759.98, -14.32, -867.99),
+        Vec3::new(0.0, 20.0, 17.0),
+    ),
+    (
+        "R90 (Fling Right)",
+        Vec3::new(2821.72, -14.03, -838.66),
+        Vec3::new(-15.0, 15.0, 10.0),
+    ),
+    (
+        "R90 (Fling Left)",
+        Vec3::new(2688.67, -14.32, -809.67),
+        Vec3::new(15.0, 20.0, 0.0),
+    ),
+    (
+        "L300 (Fling Backward)",
+        Vec3::new(2773.62, -21.57, -710.31),
+        Vec3::new(-5.0, 18.0, -20.0),
+    ),
+];
+/// How far off its launch velocity a car may be first seen, m/s; how high
+/// it must rise and within how long, metres and seconds; and how long all
+/// of it may take, seconds of play (test limits).
+const FLING_SLACK: f32 = 3.0;
+const FLING_RISE: f32 = 6.0;
+const FLING_WATCH: f32 = 1.5;
+const FLING_WAIT: f32 = 120.0;
+/// How long she must have stood in one place before the cars are made,
+/// seconds, and how far she may stir meanwhile, metres (test limits).
+const FLING_STOOD: f32 = 2.0;
+const FLING_STILL: f32 = 1.0;
+/// Moved this far from there before all cars came up, she gets new ones,
+/// metres (a test limit).
+const FLING_LEFT: f32 = 100.0;
+/// Where round her `--fling-check` makes [`FLUNG`]'s cars (x, z), metres:
+/// each flies away from her (a test's choice). The wager's own places are
+/// too far from any contract the check can be run in.
+const FLING_ROUND: [(f32, f32); 4] = [(0.0, 25.0), (-25.0, 0.0), (25.0, 0.0), (0.0, -25.0)];
+
+impl FlingCheck {
+    fn fail(&mut self, why: &str) {
+        self.done = true;
+        eprintln!("fling-check: FAIL {why}");
+    }
+
+    /// Where she is and where round her the cars go, once she has stood
+    /// still on a contract for [`FLING_STOOD`] and the ground there is in.
+    fn places(&mut self, game: &Game, mission: &Mission, dt: f32) -> Option<(Vec3, [Vec3; 4])> {
+        let player = game.scene.player.as_ref().filter(|p| p.landed);
+        let her = player.map(|p| p.character.position);
+        let her = her.filter(|_| !game.stopped && current_contract(mission.lua()).is_some());
+        let last = self.stood.take();
+        let her = her?;
+        let (from, stood) = last
+            .filter(|(from, _)| from.distance(her) <= FLING_STILL)
+            .map_or((her, 0.0), |(from, stood)| (from, stood + dt));
+        self.stood = Some((from, stood));
+        let world = game.scene.world.as_ref().filter(|_| stood >= FLING_STOOD)?;
+        let ground = world.physics.ground_snapshot();
+        let mut places = [Vec3::ZERO; 4];
+        for (place, (x, z)) in places.iter_mut().zip(FLING_ROUND) {
+            let (x, z) = (her.x + x, her.z + z);
+            *place = Vec3::new(x, ground.height(x, z)? + 0.3, z);
+        }
+        Some((her, places))
+    }
+
+    fn tick(&mut self, game: &Game, mission: &mut m2_game::mission::Mission, dt: f32) {
+        if self.done {
+            return;
+        }
+        self.t += dt;
+        if self.cars.is_empty() {
+            let Some((her, places)) = self.places(game, mission, dt) else {
+                if self.t > FLING_WAIT {
+                    self.fail("she never stood on a contract with ground round her");
+                }
+                return;
+            };
+            eprintln!("fling-check: she is at {her:.1}, {:.1} s into play", self.t);
+            for ((template, _, _), at) in FLUNG.into_iter().zip(places) {
+                let Some(guid) = mission.spawn(template, at.to_array()) else {
+                    self.fail(&format!("Pg.Spawn gave no {template}"));
+                    return;
+                };
+                self.cars.push(FlungCar {
+                    guid,
+                    first: None,
+                    top: f32::NEG_INFINITY,
+                });
+            }
+            return;
+        }
+        let Some(world) = game.scene.world.as_ref() else {
+            return;
+        };
+        // Moved on before they came up: too far off to load, they are made
+        // anew where she stands next.
+        let her = (game.scene.player.as_ref()).map(|p| p.character.position);
+        if self.cars.iter().any(|c| c.first.is_none())
+            && let (Some(her), Some((from, _))) = (her, self.stood)
+            && her.distance(from) > FLING_LEFT
+        {
+            eprintln!("fling-check: she was moved to {her:.1}; the cars are made anew");
+            self.cars.clear();
+            self.stood = None;
+            return;
+        }
+        for (car, (template, _, _)) in self.cars.iter_mut().zip(FLUNG) {
+            let id = (game.scene.vehicles.iter())
+                .find(|v| v.guid == Some(car.guid))
+                .and_then(|v| v.id);
+            let Some((id, m)) = id.and_then(|id| Some((id, world.physics.vehicle_transform(id)?)))
+            else {
+                continue;
+            };
+            let (at, v) = (m.w_axis.truncate(), world.physics.vehicle_velocity(id));
+            if car.first.is_none() {
+                eprintln!("fling-check: {template} first seen at {at:.2}, going {v:.2} m/s");
+            }
+            let &mut (_, _, from) = car.first.get_or_insert((at, v, self.t));
+            if self.t - from <= FLING_WATCH {
+                car.top = car.top.max(at.y);
+            }
+        }
+        let watched = (self.cars.iter())
+            .all(|c| (c.first).is_some_and(|(_, _, from)| self.t - from > FLING_WATCH));
+        if !watched {
+            if self.t > FLING_WAIT {
+                self.fail("not all four cars came up in the scene");
+            }
+            return;
+        }
+        let mut off = Vec::new();
+        for (car, (template, _, want)) in self.cars.iter().zip(FLUNG) {
+            let Some((at, v, _)) = car.first else {
+                continue;
+            };
+            let rose = car.top - at.y;
+            eprintln!("fling-check: {template} rose {rose:.1} m in {FLING_WATCH} s");
+            if v.distance(want) > FLING_SLACK || rose < FLING_RISE {
+                off.push(format!(
+                    "{template} went off at {v:.1} m/s, not {want:.1}, and rose {rose:.1} m"
+                ));
+            }
+        }
+        if off.is_empty() {
+            self.done = true;
+            eprintln!("fling-check: PASS all four cars fly off at their templates' speeds");
+        } else {
+            self.fail(&off.join("; "));
         }
     }
 
@@ -13962,6 +14339,27 @@ pub(crate) fn stand_in_faction_manager(labelled: &[u32]) -> Mission {
 #[cfg(test)]
 mod tests {
 
+    /// Her screen fade runs evenly between the scripts' steps, in and out,
+    /// and is gone a step after they end it at once.
+    #[test]
+    fn a_cover_is_smooth_between_the_scripts_steps() {
+        let red = |alpha: f32| Some([1.0, 0.0, 0.0, alpha]);
+        let alpha = |c: &Cover, part| c.at(part).map_or(0.0, |c| c[3]);
+        let mut c = Cover::default();
+        assert_eq!(c.at(0.5), None);
+        c.step(red(0.2));
+        assert!((alpha(&c, 0.5) - 0.1).abs() < 1e-6);
+        assert_eq!(c.at(0.5).unwrap()[..3], [1.0, 0.0, 0.0]);
+        c.step(red(0.4));
+        assert!((alpha(&c, 0.0) - 0.2).abs() < 1e-6);
+        assert!((alpha(&c, 0.5) - 0.3).abs() < 1e-6);
+        c.step(None);
+        assert!((alpha(&c, 0.5) - 0.2).abs() < 1e-6);
+        assert_eq!(c.at(1.0), None);
+        c.step(None);
+        assert_eq!(c.at(0.0), None);
+    }
+
     /// A target a blast catches falls to whoever's the blast is; one another's
     /// strike caught as well as hers is hers, and one she rams too. Another's
     /// is dead to the scripts at once, nobody's kill.
@@ -16003,6 +16401,135 @@ mod tests {
         }
     }
 
+    /// Stands in for `MrxGui`'s fade of her own screen and for the hero
+    /// module: `to(seconds, alpha)` fades, and her death ends the red and a
+    /// heartbeat at once, and is counted.
+    const RED: &str = r#"
+        local G = _GuiInternal
+        red = G.CreateImageWidget()
+        G.SetWidgetFullscreen(red, true)
+        G.SetWidgetColor(red, 255, 0, 0, 0)
+        G.ActivateWidget(red, true)
+        MrxGuiBase = { WidgetIdIndex = { [red] = { BasicData = {
+            name = "Fullscreen Fade Effect Widget", uOwnerGuid = 1 } } } }
+        function to(seconds, alpha)
+            local k = -4096
+            G.InterpolateWidget(red, seconds, k, k, k, k, k, k, k, alpha)
+        end
+        deaths = 0
+        Hero = { OnDeath = function(her)
+            if not Object.IsPlayerControlled(her) then return end
+            deaths = deaths + 1
+            to(0, 0)
+            Sound.StopSound(0, "made_up_beat")
+        end }
+    "#;
+
+    /// How strong the red over her screen is, of 255.
+    fn red_level(link: &super::MissionLink) -> f32 {
+        link.view().cover.map_or(0.0, |c| c[3] * 255.0)
+    }
+
+    /// The red of her survival mode, from the scripts' widget to the HUD's
+    /// view: in over 0.3 s, held, out over 3 s, a step late at most and
+    /// moving each frame.
+    #[test]
+    fn the_scripts_red_reaches_the_hud_in_their_time() {
+        const DT: f32 = 1.0 / 60.0;
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        run_script(&mut link, RED);
+        // The levels of the next `seconds`, a frame each.
+        let mut play = |link: &mut super::MissionLink, seconds: f32| -> Vec<f32> {
+            (0..(seconds / DT).round() as u32)
+                .map(|_| {
+                    link.tick(&mut game, DT);
+                    red_level(link)
+                })
+                .collect()
+        };
+        assert!(play(&mut link, 0.5).iter().all(|&a| a == 0.0));
+        run_script(&mut link, "to(0.3, 100)");
+        let up = play(&mut link, 3.0);
+        let full = up.iter().position(|&a| a > 99.5).unwrap() as f32 * DT;
+        assert!((0.28..=0.52).contains(&full), "{full}");
+        assert!(up[(0.55 / DT) as usize..].iter().all(|&a| a > 99.5));
+        run_script(&mut link, "to(3, 0)");
+        let out = play(&mut link, 3.5);
+        let gone = out.iter().position(|&a| a == 0.0).unwrap() as f32 * DT;
+        assert!((2.95..=3.25).contains(&gone), "{gone}");
+        let fading = &out[(0.3 / DT) as usize..(2.7 / DT) as usize];
+        assert!(fading.windows(2).all(|w| w[1] < w[0]), "{fading:?}");
+    }
+
+    /// Her death ends the red while she still lies there, and her
+    /// heartbeat with it: the scripts' own `OnDeath` is told as she dies,
+    /// once, not as she is stood up again.
+    #[test]
+    fn her_death_ends_the_scripts_red_at_once() {
+        for stood_up_by_the_scripts in [true, false] {
+            let mut game = test_game();
+            let mut link = linked(&mut game, false);
+            run_script(&mut link, RED);
+            run_script(&mut link, "to(0, 100)");
+            for _ in 0..3 {
+                link.tick(&mut game, 0.1);
+            }
+            assert!(red_level(&link) > 99.5);
+            link.take_sounds();
+            die(&mut link, &mut game);
+            assert!(game.combat.down > 0.0, "still down");
+            assert_eq!(red_level(&link), 0.0);
+            assert_eq!(link.take_sounds(), [("made_up_beat".to_owned(), true)]);
+            if stood_up_by_the_scripts {
+                run_script(&mut link, "Object.Revive(Player.GetCharacter(1))");
+                link.tick(&mut game, 0.1);
+                assert!(game.combat.revive_hp.is_some());
+            } else {
+                // As the alpha stands her up ([`crate::combat`]).
+                game.combat.down = 0.0;
+                game.combat.hp = 100.0;
+                game.combat.revived = true;
+            }
+            for _ in 0..3 {
+                link.tick(&mut game, 0.1);
+            }
+            let told: i64 = lua_of(&link).load("return deaths").eval().unwrap();
+            assert_eq!(told, 1);
+        }
+    }
+
+    /// A retry loads in place, in the same scripts: the red up then goes
+    /// as their load ends her survival mode, over 0.1 s (from the 360's
+    /// script b4420059). A save loaded starts everything anew.
+    #[test]
+    fn a_retry_load_ends_the_scripts_red() {
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        run_script(&mut link, RED);
+        run_script(
+            &mut link,
+            r#"for _, s in pairs(Scripts) do
+                   local load = s.LoadSingleton
+                   if load then s.LoadSingleton = function(...) load(...) to(0.1, 0) end end
+               end
+               to(0, 100)"#,
+        );
+        let super::State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        mission.world().borrow_mut().retry_save = Some("{}".into());
+        for _ in 0..3 {
+            link.tick(&mut game, 0.1);
+        }
+        assert!(red_level(&link) > 99.5);
+        run_script(&mut link, r#"Pg.LoadGame("retry")"#);
+        for _ in 0..5 {
+            link.tick(&mut game, 0.1);
+        }
+        assert_eq!(red_level(&link), 0.0);
+    }
+
     // The 360's minimap steps its blips' animations every frame. Stepped
     // with the scripts, ten times a second, a truck's fade between 0.1 and
     // 0.5 at 4 a second had only those two values, and a round took longer.
@@ -16144,6 +16671,21 @@ mod tests {
             let prompts = link.hijack_prompts().unwrap();
             let hint = crate::hijack::key_hint(&prompts[0], &keys);
             assert_eq!(hint.as_deref(), Some(key));
+            // Pressed in the PDA, it is not the hijack's.
+            game.support.pda = true;
+            input.button(action, true);
+            crate::ridehijack::tick_hijacks(
+                Some(&mut link),
+                Some(&mut hijacks),
+                &mut game,
+                &mut input,
+                0.1,
+            );
+            game.support.pda = false;
+            input.button(action, false);
+            input.clear_pressed();
+            link.tick(&mut game, 0.1);
+            assert_eq!(up(&link), Some(button), "still asked for");
             input.button(action, true);
             crate::ridehijack::tick_hijacks(
                 Some(&mut link),
@@ -18852,6 +19394,258 @@ mod tests {
         let mut check = SpawnHeightCheck::default();
         check.finish();
         assert!(check.done, "a run with no verdict ends failed");
+    }
+
+    #[test]
+    fn a_fling_check_without_a_verdict_fails_at_the_end() {
+        let mut check = FlingCheck::default();
+        check.finish();
+        assert!(check.done, "a run with no verdict ends failed");
+    }
+
+    /// The fling check waits for her to stand on a contract, and has its
+    /// verdict within the time its game check plays (`--mission-seconds`),
+    /// even where no car ever comes up. The 10 s played without that option
+    /// are not enough for it.
+    #[test]
+    fn a_fling_check_waits_for_the_contract_and_ends_within_its_play() {
+        const DT: f32 = 1.0 / 60.0;
+        let line = "--fling-check --mission --skip-to PmcCon001 --mission-seconds 125";
+        let options: Vec<String> = line.split(' ').map(str::to_owned).collect();
+        let options = crate::parse_args(&options).unwrap();
+        assert!(options.fling_check && options.mission);
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = crate::Scene::new(&mut backend).unwrap();
+        let mut world = m2_engine::World::by_hand(Default::default()).unwrap();
+        world.physics.add_static(
+            m2_engine::physics::StaticKey::Cell(1),
+            &m2_engine::physics::CollisionShape::cuboid(Vec3::new(100.0, 1.0, 100.0)),
+            -Vec3::Y,
+            m2_math::glam::Quat::IDENTITY,
+        );
+        world.physics.step(DT);
+        scene.world = Some(world);
+        let mut player = crate::player::Player::new(0.0, 0.0, 0.0, None);
+        player.landed = true;
+        scene.player = Some(player);
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let mut check = FlingCheck::default();
+        let mut play = |check: &mut FlingCheck, game: &Game, seconds: f32| {
+            for _ in 0..(seconds / DT).round() as u32 {
+                check.tick(game, &mut m, DT);
+            }
+            m.lua().clone()
+        };
+        let lua = play(&mut check, &game, 9.0);
+        assert!(check.cars.is_empty(), "off a contract no car is made");
+        lua.load(
+            r#"MrxPlayState = {GetCurrentMission = function()
+                return {GetName = function() return "PmcCon001Mission" end}
+            end}
+            WifMissionData = {GetMissionIndexFromId = function() return 1 end}"#,
+        )
+        .exec()
+        .unwrap();
+        play(&mut check, &game, 1.0);
+        assert!(check.cars.is_empty(), "she has not stood there long");
+        assert!(!check.done, "no verdict in the 10 s of a plain run");
+        // Moved, she must stand there anew.
+        game.scene.player.as_mut().unwrap().character.position.x += 50.0;
+        play(&mut check, &game, FLING_STOOD - 0.5);
+        assert!(check.cars.is_empty(), "she was only just put there");
+        play(&mut check, &game, 1.0);
+        assert_eq!(check.cars.len(), FLUNG.len());
+        // Moved far off before they came up, she gets new ones there.
+        let first = check.cars[0].guid;
+        game.scene.player.as_mut().unwrap().character.position.x -= 101.0;
+        play(&mut check, &game, FLING_STOOD + 0.5);
+        assert_ne!(check.cars[0].guid, first);
+        let played = 10.0 + 2.0 * FLING_STOOD + 1.0;
+        play(&mut check, &game, options.mission_seconds - played);
+        assert!(check.done, "its own verdict, not the run's end");
+    }
+
+    /// The weapons wager's four cars (PmcCon031), made as its script makes
+    /// them, where it makes them, fly at their templates' speeds and come
+    /// down in front of its recoilless rifles, which look along +z.
+    #[test]
+    fn the_wagers_cars_fly_from_where_its_script_makes_them() {
+        use m2_engine::initial_velocity::InitialVelocity;
+        use m2_math::glam::Quat;
+        const DT: f32 = 1.0 / 60.0;
+        // The nearer rifle to the first car, from the wager's layer.
+        let rifle = Vec3::new(2759.3, -14.0, -854.1);
+        // The ground there, read in the 360's terrain cells: a level lawn,
+        // and the slope past its edge the fourth car is made over, along
+        // that car's way. (z, height), the same all along x.
+        const LAWN: f32 = -14.04;
+        const GROUND: [(f32, f32); 7] = [
+            (-1000.0, LAWN),
+            (-745.0, LAWN),
+            (-740.0, -14.4),
+            (-730.0, -17.1),
+            (-720.0, -20.7),
+            (-710.3, -23.9),
+            (-700.0, -24.7),
+        ];
+        let mut index = m2_engine::world::WorldIndex::default();
+        for (i, (name, _, velocity)) in FLUNG.into_iter().enumerate() {
+            let id = 0x8000_0100 + i as u32;
+            index.template_db.names.insert(id, name.into());
+            let launch = InitialVelocity {
+                linear_local: velocity,
+                angular: Vec3::Y * 15.0,
+                ..Default::default()
+            };
+            index.template_db.initial_velocities.insert(id, launch);
+        }
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = crate::Scene::new(&mut backend).unwrap();
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        // A mesh seen from above, as a terrain cell is.
+        let across = GROUND.map(|(z, y)| [Vec3::new(2600.0, y, z), Vec3::new(2900.0, y, z)]);
+        let strips: Vec<_> = (0..GROUND.len() as u32 - 1)
+            .map(|i| 2 * i)
+            .flat_map(|i| [[i, i + 2, i + 1], [i + 1, i + 2, i + 3]])
+            .collect();
+        world.physics.add_static(
+            m2_engine::physics::StaticKey::Cell(1),
+            &m2_engine::physics::CollisionShape::mesh(across.as_flattened(), &strips).unwrap(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        world.physics.step(DT);
+        scene.world = Some(world);
+        scene.catalogue = Some(Default::default());
+        scene.player = Some(crate::player::Player::new(rifle.x, rifle.z, 0.0, None));
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let mut fleet = Fleet::default();
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let guids = FLUNG.map(|(name, at, _)| {
+            let guid = m.spawn(name, at.to_array()).unwrap();
+            let mut spec = crate::npc::tests::tank(Default::default());
+            (spec.kind, spec.tracked, spec.mass) = ("car".into(), false, 1500.0);
+            // Its springs, from its template's `_CarPhysicsV2`: the first
+            // and third cars are made with their wheels in the lawn, and
+            // the springs push them up out of it.
+            let (strength, damping, stretch, squeeze, radius) = if name.starts_with("L300") {
+                ((25.0, 23.0), (1.6, 1.6), (0.07, 0.07), (0.1, 0.1), 0.32)
+            } else {
+                ((45.0, 45.0), (3.0, 3.0), (0.1, 0.1), (0.2, 0.2), 0.37)
+            };
+            spec.tuning.springs = Some(m2_engine::tuning::Springs {
+                strength,
+                damping,
+                stretch,
+                squeeze,
+                extra: if name.starts_with("L300") { 0.15 } else { 0.0 },
+                gravity_factor: if name.starts_with("L300") { 2.0 } else { 1.7 },
+                radius: (radius, radius),
+            });
+            for w in &mut spec.wheels {
+                (w.radius, w.centre.y, w.steers) = (radius, radius, w.centre.z > 0.0);
+            }
+            game.scene.vehicles.push(crate::scene::ParkedVehicle {
+                spec,
+                model: crate::npc::tests::empty_model(),
+                id: None,
+                wrecked: false,
+                guid: Some(guid),
+                spot: None,
+                crew: Vec::new(),
+                turret: 0.0,
+                hijack_nodes: Vec::new(),
+                door_turns: Vec::new(),
+                gun: 0.0,
+                aims: Vec::new(),
+                rolled: 0.0,
+                fake_wheels: None,
+                fired: 0,
+                mg_fired: 0,
+                mount_fired: Vec::new(),
+                damage: 0.0,
+                hit: 0.0,
+                parts: None,
+                loose: Vec::new(),
+                debris_thrown: false,
+                gone: false,
+            });
+            guid
+        });
+        fleet.sync(&mut game, &mut m, &[]);
+        let ids: Vec<_> = (game.scene.vehicles.iter())
+            .map(|v| v.id.expect("placed"))
+            .collect();
+        for (&id, (name, at, velocity)) in ids.iter().zip(FLUNG) {
+            let physics = &game.scene.world.as_ref().unwrap().physics;
+            let from = physics.vehicle_transform(id).unwrap().w_axis.truncate();
+            assert!(from.distance(at) < 1e-2, "{name} at {from}");
+            let v = physics.vehicle_velocity(id);
+            assert!(v.distance(velocity) < 1e-3, "{name} goes off at {v}");
+            // Its 15 radians a second, held to what a body may turn.
+            let spin = physics.vehicle_spin(id).y;
+            assert!((spin - m2_engine::physics::MAX_ANGULAR_SPEED).abs() < 1e-3);
+        }
+        // A second on, each is where a thrown body would be: the fourth just
+        // so, those made on or in the lawn moved a little by their wheels.
+        for _ in 0..60 {
+            fleet.sync(&mut game, &mut m, &[]);
+            game.scene.world.as_mut().unwrap().physics.step(DT);
+        }
+        for (&id, (name, at, velocity)) in ids.iter().zip(FLUNG) {
+            let physics = &game.scene.world.as_ref().unwrap().physics;
+            let now = physics.vehicle_transform(id).unwrap().w_axis.truncate();
+            let want = at + velocity - Vec3::Y * (0.5 * m2_engine::physics::WORLD_GRAVITY);
+            println!("{name}: {now:.1} after 1 s, {want:.1} as thrown");
+            let off = if at.y < LAWN - 1.0 { 0.1 } else { 2.0 };
+            assert!(now.distance(want) < off, "{name} at {now}, not {want}");
+        }
+        // All come down on the lawn in front of the rifles, 40 to 80 m out.
+        let mut down = [None; 4];
+        for _ in 0..240 {
+            let world = game.scene.world.as_mut().unwrap();
+            world.physics.step(DT);
+            for (&id, down) in ids.iter().zip(&mut down) {
+                let now = world.physics.vehicle_transform(id).unwrap().w_axis;
+                if now.y < LAWN + 1.0 {
+                    down.get_or_insert(now.truncate().with_y(rifle.y) - rifle);
+                }
+            }
+        }
+        for (down, (name, ..)) in down.into_iter().zip(FLUNG) {
+            let ahead = down.expect("it comes down");
+            println!("{name}: comes down {ahead:.1} from the rifle");
+            assert!(ahead.z > ahead.x.abs(), "{name} {ahead}");
+            assert!((40.0..80.0).contains(&ahead.length()), "{name} {ahead}");
+        }
+        // And stay on it.
+        for (&id, (name, ..)) in ids.iter().zip(FLUNG) {
+            let physics = &game.scene.world.as_ref().unwrap().physics;
+            let y = physics.vehicle_transform(id).unwrap().w_axis.y;
+            assert!((LAWN - 1.0..LAWN + 4.0).contains(&y), "{name} at {y}");
+        }
+
+        // Moved by the scripts, one is placed there and left standing.
+        let to = Vec3::new(rifle.x + 100.0, LAWN, rifle.z);
+        m.lua()
+            .globals()
+            .set("flung", m2_game::events::guid_value(guids[0]))
+            .unwrap();
+        m.run(
+            &format!("Object.SetPosition(flung, {}, {}, {})", to.x, to.y, to.z),
+            "a flung car moved",
+        )
+        .unwrap();
+        for c in m.take_commands() {
+            obey(&mut game, &m, &mut fleet, &c);
+        }
+        fleet.sync(&mut game, &mut m, &[]);
+        let id = game.scene.vehicles[0].id.expect("placed again");
+        let physics = &game.scene.world.as_ref().unwrap().physics;
+        let at = physics.vehicle_transform(id).unwrap().w_axis.truncate();
+        assert!(at.distance(to) < 1.0, "{at}");
+        assert_eq!(physics.vehicle_velocity(id), Vec3::ZERO);
     }
 
     #[test]

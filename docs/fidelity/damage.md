@@ -116,6 +116,13 @@ A 4-byte record per object: two 16-bit masks. Traced:
 
 ## Damage stages of a ridden vehicle (chatter)
 
+**Correction (2026-12-30, inferred).** The list 0x83657FC0 below holds the
+players, not vehicles: `Object.IsPlayerControlled` reads it, and the
+heroes' own chatter tables answer both events. So the stages are a
+player's own health
+([playtest-1229-missing-sounds.md](gaps/playtest-1229-missing-sounds.md)).
+Read "vehicle" as "player" in the first two points.
+
 The chatter manager (see [contracts.md](contracts.md)) hears how a
 vehicle someone rides is doing. Traced:
 

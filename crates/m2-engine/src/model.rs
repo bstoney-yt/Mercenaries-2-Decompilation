@@ -1900,6 +1900,15 @@ impl Looks {
         })
     }
 
+    /// One of a model whose nodes are the parts `names` alone, one worn at
+    /// a time, all of them allowed by `profile` (for tests).
+    pub fn by_hand(names: &[u32], profile: u32) -> Self {
+        Self {
+            mixer: Mixer::by_hand(names, profile),
+            nodes: Vec::new(),
+        }
+    }
+
     /// A look for profile `profile` (a template's `ModelMixerProfile`;
     /// `None`, or one the mixer lacks, may wear every part), the parts
     /// shuffled by `roll` (`roll(k)` below `k`): the parts picked, and per

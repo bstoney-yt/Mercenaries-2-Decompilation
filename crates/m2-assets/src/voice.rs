@@ -1123,25 +1123,23 @@ fn mixed_cues(region: &[u8], hash: u32, count: usize) -> Vec<MixedCue> {
             }
         }
         if at >= 12
-            && at + 12 <= region.len()
             && w != 0
             && word(at - 4) == 0x10
-            && word(at - 12) == 1
             && let Some(m) = current.as_mut()
+            && let Some((record, size)) = track_records(region, at, word(at - 12))
         {
             let start = float(at - 8);
-            let weight = float(at + 8);
-            if start.is_finite() && start >= 0.0 && weight.is_finite() {
+            if start.is_finite() && start >= 0.0 {
                 m.tracks.push(Track {
-                    table: w,
-                    record: word(at + 4),
+                    table: record.0,
+                    record: record.1,
                     start,
-                    weight,
+                    weight: record.2,
                     level: track_block(region, at - 16).unwrap_or(1.0),
                     looping,
                 });
                 m.curves.push(std::mem::take(&mut pending));
-                at += 12;
+                at += size;
                 continue;
             }
         }
@@ -1149,6 +1147,49 @@ fn mixed_cues(region: &[u8], hash: u32, count: usize) -> Vec<MixedCue> {
     }
     close(current, &mut mixes);
     mixes
+}
+
+/// The most records one track entry lists (invented, a check that a list
+/// is one; the lists seen hold up to 15).
+const TRACK_RECORDS: u32 = 16;
+
+/// The record a mixed cue's track entry plays: of the `count` listed at
+/// `at` (table, record and weight each), the heaviest, the first of
+/// equals; and the list's size in bytes. `None` where no such list is.
+///
+/// From samples: most entries list one record of weight 1; 108 entries of
+/// 79 cues list 2 to 15, their weights adding up to 1 on 86 (the other
+/// vehicles' tyres rolling on tarmac, two of 0.5; a bash's cue `1f24971b`,
+/// 0.23 and 0.77) and to less, 0.05 to 0.88, on 22: a start picks one of
+/// them (inferred; so that the rest of a sum under 1 is a start with no
+/// sound). Passed over before, such an entry left its track out and its
+/// curves on the track after it. Approximated: the heaviest always, not a
+/// draw by weight.
+fn track_records(region: &[u8], at: usize, count: u32) -> Option<((u32, u32, f32), usize)> {
+    if !(1..=TRACK_RECORDS).contains(&count) {
+        return None;
+    }
+    let size = count as usize * 12;
+    let list = region.get(at..at + size)?;
+    let word = |o: usize| u32::from_le_bytes([list[o], list[o + 1], list[o + 2], list[o + 3]]);
+    let records: Vec<(u32, u32, f32)> = (0..size)
+        .step_by(12)
+        .map(|o| (word(o), word(o + 4), f32::from_bits(word(o + 8))))
+        .collect();
+    if !records.iter().all(|r| r.0 != 0 && r.2.is_finite()) {
+        return None;
+    }
+    let sum: f32 = records.iter().map(|r| r.2).sum();
+    if count > 1 && !(sum > 0.0 && sum < 1.05) {
+        return None;
+    }
+    let mut best = records[0];
+    for r in &records[1..] {
+        if r.2 > best.2 {
+            best = *r;
+        }
+    }
+    Some((best, size))
 }
 
 /// The value a mixed cue's track entry at `entry` (its first word) is
@@ -1587,6 +1628,34 @@ mod tests {
         assert_eq!(volume.at(0.25), 0.25);
         assert_eq!(pitch.at(0.25), 1.0);
         assert_eq!(pitch.at(0.75), 3.0);
+    }
+
+    // The other vehicles' engine cue: a track listing two records stands
+    // with its own curves, and the track after it keeps only its own.
+    #[test]
+    fn a_track_of_several_records_is_a_track() {
+        let f = |v: f32| v.to_bits();
+        let curve = |end: f32| {
+            let c = [CURVE_VOLUME, 0, 2, 0x15ba_509e, 0x14, 0];
+            let mut c = c.to_vec();
+            c.extend([f(0.0), f(1.0), f(end)]);
+            c
+        };
+        let mut words = vec![0x1234_5678, 0x100, f(0.84), f(-1.0)];
+        words.extend(curve(0.5));
+        words.extend([0x102_0200, 2, f(0.0), 0x10]);
+        words.extend([0xabcd, 0, f(0.25), 0xabcd, 1, f(0.75)]);
+        words.extend(curve(1.0));
+        words.extend([0x102_0200, 1, f(0.0), 0x10, 0xabcd, 0, f(1.0)]);
+        let t = listed(&words);
+        let m = t.mix(0x1234_5678).unwrap();
+        // The heavier of the two, then the plain one.
+        assert_eq!(
+            m.tracks.iter().map(|t| t.record).collect::<Vec<_>>(),
+            [1, 0]
+        );
+        assert_eq!(m.curves.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
+        assert_eq!((m.curves[0][0].at(1.0), m.curves[1][0].at(1.0)), (0.5, 1.0));
     }
 
     // The Semi's engine start: a header block holding a track header
