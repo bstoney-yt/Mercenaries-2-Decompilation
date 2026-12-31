@@ -214,6 +214,7 @@ mod tests {
             player_use: true,
             toss_speed: 0.0,
             min_ditch_speed: 5.0,
+            die_action: Default::default(),
             rows: vec![EntranceToSeatRow {
                 link_name: entrance,
                 can_enter: true,

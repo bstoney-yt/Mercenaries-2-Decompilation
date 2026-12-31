@@ -2397,6 +2397,55 @@ pub fn equipment(db: &Layer<'_>) -> HashMap<u32, Vec<u32>> {
         .collect()
 }
 
+/// The gun in each template's hands: of its `EquipmentLink`s, the one
+/// marked in use that is a weapon and no thrown thing.
+///
+/// From the 360 code: the inventory a person is made with (0x8228EB50)
+/// goes through the links in order; one whose bit is set (the record's one
+/// bit field, 0x823ED4E0) and whose `Equipment` record's first word is 0
+/// is the primary (+0x00), the last such one; one of another kind (a
+/// grenade, 1) is the thrown item (+0x04). From the 360's data: a
+/// `VZ Soldier`'s is his rifle, the RPG soldier's his RPG and not the
+/// pistol he has put away. Inferred: where the links have no such field,
+/// their first weapon.
+pub fn primaries(db: &Layer<'_>) -> HashMap<u32, u32> {
+    primaries_of(
+        &Table::new(db, "EquipmentLink"),
+        &Table::new(db, "Equipment"),
+    )
+}
+
+fn primaries_of(link: &Table<'_>, equipment: &Table<'_>) -> HashMap<u32, u32> {
+    let in_use = link.fields.iter().find(|(_, f)| f.2 == 1).map(|(&f, _)| f);
+    let kind = equipment
+        .fields
+        .iter()
+        .find(|(_, f)| f.0 == 0)
+        .map(|(&f, _)| f);
+    let weapon = |id: u32| {
+        equipment
+            .of_template(id)
+            .last()
+            .zip(kind)
+            .and_then(|(r, f)| equipment.word(r, f))
+            == Some(0)
+    };
+    link.templates()
+        .filter_map(|id| {
+            let mut guns = link.of_template(id).iter().filter_map(|r| {
+                let gun = link.word(r, LINK).filter(|&t| t != 0 && weapon(t))?;
+                let used = in_use.is_none_or(|f| link.word(r, f) == Some(1));
+                used.then_some(gun)
+            });
+            let gun = match in_use {
+                Some(_) => guns.next_back(),
+                None => guns.next(),
+            };
+            Some((id, gun?))
+        })
+        .collect()
+}
+
 pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, VehicleTuning> {
     let tank = Table::new(db, "_TankPhysics");
     let car = Table::new(db, "_CarPhysicsV2");
@@ -3005,6 +3054,45 @@ pub fn cover_hints(db: &Layer<'_>) -> HashMap<u32, Vec<crate::ai_cover::Hint>> {
 
 #[cfg(test)]
 mod tests {
+    // The gun in hand (0x8228EB50): marked in use and a weapon; not the
+    // grenade, in use as well, nor the pistol put away.
+    #[test]
+    fn the_gun_in_hand_is_the_weapon_in_use() {
+        let (rifle, pistol, grenade) = (10u32, 11u32, 12u32);
+        let (soldier, bomber) = (1u32, 2u32);
+        let row = |words: [u32; 2]| words.map(u32::to_le_bytes).concat();
+        let links = [
+            (soldier, row([pistol, 0])),
+            (soldier, row([rifle, 1])),
+            (soldier, row([grenade, 1])),
+            (bomber, row([grenade, 1])),
+            (bomber, row([pistol, 0])),
+        ];
+        let kinds = [
+            (rifle, row([0, 0])),
+            (pistol, row([0, 0])),
+            (grenade, row([1, 0])),
+        ];
+        fn table<'a>(rows: &'a [(u32, Vec<u8>)], fields: &[(u32, (usize, u8, u8))]) -> Table<'a> {
+            let mut records: HashMap<u32, Vec<&[u8]>> = HashMap::new();
+            for (id, r) in rows {
+                records.entry(*id).or_default().push(r);
+            }
+            Table {
+                fields: fields.iter().copied().collect(),
+                records,
+            }
+        }
+        let equipment = table(&kinds, &[(7, (0, 0, 0))]);
+        let link = table(&links, &[(LINK, (0, 0, 0)), (8, (4, 0, 1))]);
+        assert_eq!(
+            primaries_of(&link, &equipment),
+            HashMap::from([(soldier, rifle)])
+        );
+        // Without the mark, the first weapon.
+        let link = table(&links, &[(LINK, (0, 0, 0))]);
+        assert_eq!(primaries_of(&link, &equipment)[&soldier], pistol);
+    }
 
     #[test]
     fn a_key_table_finds_its_cell_and_either_way_round() {

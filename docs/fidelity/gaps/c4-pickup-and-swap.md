@@ -56,10 +56,10 @@ code already cite, and the pickups' records are read from the play log.
   is not kept in a save.
 - **Invented:** she always carries grenades, even when a loadout leaves them
   out: the port cannot take up a thrown weapon lying there as a weapon.
-- The 360 takes ammunition boxes by walking over them. The port asks for the
-  use key, from PC footage (`mission::offer`, decided 2026-10-27).
-- "Take Ammo" is not shown when she is full, though the key still takes the
-  box.
+- No longer: ammunition boxes asked for the use key, from PC footage (decided
+  2026-10-27), without a prompt when she was full. Brendan decided on
+  2026-12-29 that they are walked over, as in the 360 code:
+  [pickups-walked-over.md](pickups-walked-over.md).
 - Which of grenades and C4 is up first after a loadout: the port starts with
   the grenades (not traced).
 
@@ -69,7 +69,7 @@ Synthetic data only, both failing without the fix:
 `a_c4_crate_is_taken_with_no_c4_left_and_rockets_are_not` (`game.rs`) and
 `she_switches_between_grenades_and_c4_with_none_and_throws_each` (`combat.rs`).
 
-**Play check:** with no C4, take a C4 crate with the use key; switch between
+**Play check:** with no C4, walk over a C4 crate; switch between
 grenades and C4 and watch the icon and count; throw each; pick up grenades
 at 0. To settle the switch, trace the code that reads its button (0xB422F25E)
 on foot.
