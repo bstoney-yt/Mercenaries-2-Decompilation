@@ -183,3 +183,59 @@ pub fn run(game: &mut Game, install: Option<&Install>, tick: f32) {
         Err(line) => eprintln!("flyby-sound-check: FAIL {line}"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sound::tests::{PLANES, audio_with_flyby, looping_mix};
+    use m2_engine::audio::{Falloff, KeySounds, SoundBuffer};
+
+    /// The check on a flat world with one plane, whose cue is an 8 s sound
+    /// heard to `far` metres, changed by `change`.
+    fn checked(far: f32, change: impl FnOnce(&mut KeySounds)) -> Result<String, String> {
+        const ID: u32 = 0x8000_0001;
+        let mut scene = crate::Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+        let mut index = m2_engine::WorldIndex::default();
+        let db = &mut index.template_db;
+        db.names.insert(ID, "Test Plane".into());
+        let sound = m2_engine::spawn_sound::SpawnSound {
+            set: PLANES,
+            mode: 0,
+            chance: 1.0,
+            reach: None,
+            engine: false,
+        };
+        db.spawn_sounds.insert(ID, sound);
+        scene.world = Some(m2_engine::World::by_hand(index).unwrap());
+        let camera = crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+        let mut game = Game::new(scene, camera);
+        let mut audio = audio_with_flyby(|k| {
+            let long = SoundBuffer {
+                rate: 1000,
+                samples: vec![6554i16; 8000].into(),
+                ..k.sounds[0].0.clone()
+            };
+            k.sounds = vec![(long, 1.0)];
+            k.falloff = Falloff::of_record(far / 3.0, far, 1.0);
+            change(k);
+        });
+        check(&mut game, &mut audio, 1.0 / 30.0)
+    }
+
+    /// It passes for a mix whose tracks all play on, and hears them within
+    /// the 600 m the 360's cues reach though the sound is long.
+    #[test]
+    fn the_flyby_check_hears_every_track_of_a_long_cue() {
+        let tracks = [(0.0, (0.4, 0.6)), (0.0, (0.6, 1.0))];
+        let line = checked(600.0, |k| looping_mix(k, &tracks)).unwrap();
+        assert!(line.contains("Test Plane 2 at 17.0 s"), "{line}");
+    }
+
+    /// Loops that play on unheard, out of earshot and without a wave, do
+    /// not pass.
+    #[test]
+    fn the_flyby_check_fails_loops_nobody_hears() {
+        let line = checked(60.0, |k| k.looped = Some(true)).unwrap_err();
+        assert!(line.contains("0 of 1 tracks heard"), "{line}");
+    }
+}
