@@ -135,7 +135,12 @@ Each vehicle with an engine has a controller run each frame
   ramp at the frame time follows whether the vehicle is touching and
   moving slower than 2 m/s sideways. The ramp leaving 0 starts event
   0x376DE087; reaching 1 stops it and starts 0xD0A412B0. Both use the
-  parameter 0xB2BAFFF9. Their names are open.
+  parameter 0xB2BAFFF9. Their names are open. **Correction
+  (2026-12-30):** it is a pull away from a stand, throttle on under a
+  small speed, with the surface's class as the parameter
+  (`sound_gears::DriveSounds`).
+- **The throttle** (0x823685B8): 0xA99C0571 starts as it comes over 0 and
+  0x3C4E6551 as it goes; each stops the other. Only the player's vehicle.
 
 The names in `code font` for events (`Suspension_Hit`,
 `Suspension_Landing`, `Rotor_Loop`) were found by hashing guesses.

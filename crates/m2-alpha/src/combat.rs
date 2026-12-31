@@ -2041,6 +2041,13 @@ pub enum Sound {
     Reload {
         set: Option<u32>,
     },
+    /// A melee blow landing on something whose `SoundKey` is `key` (0:
+    /// none), by someone whose weapon's sound set is `set` ([`Blow`]).
+    Blow {
+        at: Vec3,
+        set: Option<u32>,
+        key: u32,
+    },
     /// A gun taken up off the ground (heard as her own, flat): its sound
     /// set, whose `equip_pickup` cue the `Sounds` table gives.
     Pickup {
@@ -2133,6 +2140,20 @@ pub struct Contact {
     pub damaging: bool,
 }
 
+/// A vehicle meeting something that gives way rather than stands: a placed
+/// object it knocks loose (gone from the statics by the time
+/// [`Combat::world_crashes`] looks), or a prop that is a body of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LooseMet {
+    /// The vehicle's index.
+    pub vehicle: usize,
+    pub key: m2_engine::StaticKey,
+    pub at: Vec3,
+    pub closing: f32,
+    /// What it met's mass, kg.
+    pub mass: f32,
+}
+
 /// What a round struck.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Struck {
@@ -2162,6 +2183,18 @@ pub struct Hit {
     /// known here (the world's is looked up where it is heard): over 0,
     /// the hit damages (the sound table's first word).
     pub cell: Option<f32>,
+}
+
+/// A melee blow landing on something, the sound event the 360 posts for
+/// each thing a bash strikes (0x8222B2E8): the striker, the sound set of
+/// the weapon in their hands (without one nothing is heard) and what was
+/// struck, whose `SoundKey` picks the cue
+/// ([`m2_engine::spawn_sound::BASH_EVENT`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Blow {
+    pub at: Vec3,
+    pub set: Option<u32>,
+    pub struck: Struck,
 }
 
 /// The [`m2_engine::tuning::CONTACTS_HEARD`] of `hits` that damage most,
@@ -2403,6 +2436,12 @@ pub enum Remark {
     Down,
     /// She got into a vehicle.
     Vehicle,
+    /// Her health fell to a lower stage
+    /// ([`m2_engine::chatter_lines::HealthStage`]): that stage's event.
+    Worn(u32),
+    /// A fire near her in her view first hurt something
+    /// ([`m2_engine::chatter_lines::FIRE`]).
+    Fire,
 }
 
 /// What her rifle's round in flight does where it strikes.
@@ -2988,6 +3027,8 @@ pub struct Combat {
     part_fx_next: f32,
     /// What happened to her since [`take_remarks`](Self::take_remarks).
     remarks: Vec<Remark>,
+    /// How worn she is, for her pain lines.
+    health_stage: m2_engine::chatter_lines::HealthStage,
     /// People shot and blasts set off, for the screenshot check.
     pub hits: u32,
     /// The engine's random numbers a knockdown's length is spread by
@@ -3320,6 +3361,8 @@ pub struct Combat {
     /// Every round that struck something this tick, for its sound
     /// ([`Hit`]).
     pub hit_events: Vec<Hit>,
+    /// Every melee blow that landed this tick, for its sound ([`Blow`]).
+    pub blows: Vec<Blow>,
     /// The template of the round being fired (its ammunition's, or the
     /// gun's where only that is known; 0 none): what [`Hit::round`]
     /// names.
@@ -3673,6 +3716,7 @@ impl Default for Combat {
             wrecks: Vec::new(),
             part_fx_next: 0.0,
             remarks: Vec::new(),
+            health_stage: Default::default(),
             hits: 0,
             knock_rng: m2_game::script_math::EngineRng::default(),
             ignitors: m2_engine::fire::FireAreas::default(),
@@ -3798,6 +3842,7 @@ impl Default for Combat {
             crashes: Vec::new(),
             wrecked_now: Vec::new(),
             hit_events: Vec::new(),
+            blows: Vec::new(),
             firing: 0,
             vehicle_contacts_heard: 0,
             impact_kinds: std::collections::BTreeMap::new(),
@@ -4885,12 +4930,20 @@ impl Combat {
             a + ab * s
         };
         let mut hurts: Vec<(Who, f32, Vec3, bool)> = Vec::new();
+        let mut first: Vec<(usize, bool)> = Vec::new();
         {
             let physics: &Physics = f.physics;
             let vehicles: &[ParkedVehicle] = f.vehicles;
             let table = self.damage_table.as_ref();
             let hers = table.map_or(1.0, |t| t.cell(m2_assets::name_hash("Hero"), FIRE_KEY));
-            for area in &self.ignitors.areas {
+            let seen = |c: Vec3| {
+                let eye = self
+                    .pilot_view
+                    .map_or(f.player.character.position, |(eye, _)| eye);
+                eye.distance(c) < m2_engine::chatter_lines::FIRE_SEEN
+                    && crate::npc::in_view(self.pilot_view, c)
+            };
+            for (i, area) in self.ignitors.areas.iter().enumerate() {
                 let c = area.at;
                 // Another's strike lit it, or wore down what it rides on.
                 let rides = area.owner.and_then(|(k, _)| {
@@ -4927,15 +4980,35 @@ impl Combat {
                     Who::Person(j) => self.on_person(&f.people.npcs[j], Some(FIRE_KEY)),
                     Who::Vehicle(i) => blast_cell(table, &vehicles[i], Some(FIRE_KEY)),
                 };
+                let before = hurts.len();
                 for (w, amount) in burnt(area, bodies, None, scale, dt) {
                     hurts.push((w, amount, c, others));
                 }
+                if hurts.len() > before && !area.hurt {
+                    first.push((i, seen(c)));
+                }
+            }
+        }
+        // The player's word for it, once a fire, whether or not she was by
+        // to see its first (0x8220D160).
+        for (i, seen) in first {
+            self.ignitors.areas[i].hurt = true;
+            if seen {
+                self.remarks.push(Remark::Fire);
             }
         }
         for (w, amount, at, others) in hurts {
             match w {
                 Who::Her => {
+                    // No `Damage` line: the 360 names the fire itself as
+                    // its speaker (0x822882C0 of 0x8220CC30's record), which
+                    // has no voice. Her health falling is what she cries
+                    // out at ([`Remark::Worn`]).
+                    let said = self.remarks.len();
                     self.hurt_player(f, amount, Some(at));
+                    if self.remarks.get(said) == Some(&Remark::Hurt) {
+                        self.remarks.truncate(said);
+                    }
                 }
                 Who::Person(j) => {
                     // Whose fire it is is not kept, but that it is another's
@@ -5594,6 +5667,9 @@ impl Combat {
         self.burn(f, dt);
         if std::mem::take(&mut self.sank_dead) {
             self.hurt_player_as(f, SANK_OUT, None, false);
+        }
+        if let Some(event) = self.health_stage.step(self.hp / self.max_hp.max(1.0)) {
+            self.remarks.push(Remark::Worn(event));
         }
         // Up again (revived, respawned, or put on her feet by a script):
         // her limp body goes. The state table's `Resurrect` leads from
@@ -9678,6 +9754,7 @@ impl Combat {
             owner: Some((vehicle_owner(i), Vec3::ZERO)),
             from: None,
             others: false,
+            hurt: false,
         });
     }
 
@@ -9870,6 +9947,51 @@ impl Combat {
         out
     }
 
+    /// What `met` are heard as: a [`Contact`] each, as one that stands
+    /// gives. From the 360 code: a body that gives way posts the same
+    /// collision event as a fixed one (0x82163758 weighs either; 0x82162BB8
+    /// to queue 0x8320C6F0, heard by 0x8235E3A8). One the vehicle leaned on
+    /// already was heard then.
+    pub fn met_loose(
+        &mut self,
+        vehicles: &[ParkedVehicle],
+        key_of: impl Fn(m2_engine::StaticKey) -> Option<u32>,
+        met: Vec<LooseMet>,
+    ) {
+        for m in met {
+            let Some(v) = vehicles.get(m.vehicle) else {
+                continue;
+            };
+            if v.id
+                .is_some_and(|id| self.bumping_statics.contains(&(id, m.key)))
+            {
+                continue;
+            }
+            self.contacts.push(Contact {
+                vehicle: m.vehicle,
+                met: Met::Static(m.key),
+                at: m.at,
+                normal: Vec3::ZERO,
+                closing: m.closing.max(0.0),
+                mass: v.spec.mass + m.mass,
+                damaging: self.world_cell(v, key_of(m.key)) > 0.0,
+            });
+        }
+    }
+
+    /// The damage table's cell for vehicle `v` against a thing of the world
+    /// of key `key` (none: `Any`).
+    fn world_cell(&self, v: &ParkedVehicle, key: Option<u32>) -> f32 {
+        let any = m2_assets::name_hash("Any");
+        match (self.damage_table.as_ref(), v.spec.tuning.key) {
+            (Some(t), Some(row)) => t
+                .scale(row, key.unwrap_or(any))
+                .or_else(|| t.scale(row, any)),
+            _ => None,
+        }
+        .unwrap_or(0.0)
+    }
+
     /// Vehicles running into the world: each of `vehicles` whose body
     /// has met a static since the last tick (the terrain, a rock, a wall,
     /// a building) takes the crash's damage as one meeting another
@@ -9912,17 +10034,11 @@ impl Combat {
             }
         }
         self.bumping_statics = now;
-        let any = m2_assets::name_hash("Any");
         let mut out = Vec::new();
         for (i, key, at, normal, mass) in met {
             let Some(a) = vehicles[i].id else { continue };
             let closing = physics.vehicle_velocity_before(a).dot(normal).max(0.0);
-            let column = key_of(key).unwrap_or(any);
-            let cell = match (self.damage_table.as_ref(), vehicles[i].spec.tuning.key) {
-                (Some(t), Some(row)) => t.scale(row, column).or_else(|| t.scale(row, any)),
-                _ => None,
-            }
-            .unwrap_or(0.0);
+            let cell = self.world_cell(&vehicles[i], key_of(key));
             self.contacts.push(Contact {
                 vehicle: i,
                 met: Met::Static(key),
@@ -10493,7 +10609,16 @@ impl Combat {
         // The shove pushes from her position raised by the box's height.
         let pushed_from = feet + Vec3::Y * reach.push_height;
         let mut landed = 0;
-        for n in f.people.npcs.iter_mut().filter(|n| n.alive) {
+        let set = self.held_sound_set();
+        let blow = |struck| Blow {
+            at: feet + Vec3::Y,
+            set,
+            struck,
+        };
+        for (i, n) in f.people.npcs.iter_mut().enumerate() {
+            if !n.alive {
+                continue;
+            }
             let at = n.character.position;
             let tall = body_height(n);
             if !melee::reaches(&reach, feet, facing, at, n.character.radius, tall) {
@@ -10525,6 +10650,7 @@ impl Combat {
             n.knock_down_for(seconds, push);
             self.hits += 1;
             landed += 1;
+            self.blows.push(blow(Struck::Person(i)));
         }
         eprintln!(
             "bash: {} blow lands on {landed} ({})",
@@ -10554,6 +10680,15 @@ impl Combat {
             }
         }
         if let Some((t, _, key)) = f.physics.cast_ray_keyed(from, ahead, box_reach(&reach)) {
+            // Heard as what it met: a vehicle, or a static.
+            let vehicle = f
+                .physics
+                .cast_ray_vehicle(from, ahead, box_reach(&reach), None)
+                .and_then(|(_, id)| id)
+                .and_then(|id| f.vehicles.iter().position(|v| v.id == Some(id)));
+            self.blows.push(blow(
+                vehicle.map_or(Struck::Static(key, 0), Struck::Vehicle),
+            ));
             self.struck.push(Strike {
                 at: from + ahead * t,
                 damage: BASH_BREAK,
@@ -11711,6 +11846,8 @@ impl Combat {
     /// human, and her 0.15 camera shake.
     fn npc_melee(&mut self, f: &mut Field<'_>, i: usize) {
         let n = &f.people.npcs[i];
+        // His gun's sound set, which his blow is heard by ([`Blow`]).
+        let set = n.gun.as_ref().and_then(|g| self.gun_sound_set(g.template));
         // Going for another army, he strikes the enemy his blow reaches,
         // by their own row for a `MeleeBash`, not to her account (the same
         // boxes as hers, inferred).
@@ -11734,6 +11871,11 @@ impl Combat {
             if let Some(j) = struck {
                 let taken = self.on_person(&f.people.npcs[j], melee);
                 let killed = f.people.npcs[j].shot_by_army(taken, Vec3::ZERO, by);
+                self.blows.push(Blow {
+                    at: from + Vec3::Y,
+                    set,
+                    struck: Struck::Person(j),
+                });
                 f.people.war_tally.1 += 1;
                 f.people.war_tally.2 += u32::from(killed);
             }
@@ -11752,6 +11894,11 @@ impl Combat {
         if !meets(&m2_engine::melee::HIGH) && !meets(&m2_engine::melee::LOW) {
             return;
         }
+        self.blows.push(Blow {
+            at: from + Vec3::Y,
+            set,
+            struck: Struck::Her,
+        });
         let melee = m2_assets::name_hash("MeleeBash");
         let damage = self
             .damage_table
@@ -14494,7 +14641,7 @@ pub(crate) mod tests {
         combat
             .ignitors
             .start(7, &large, Vec3::new(0.0, 1.0, 0.0), None, None, 0.5);
-        combat.hp = 1000.0;
+        (combat.hp, combat.max_hp) = (1000.0, 1000.0);
         let (her, his, far) = (combat.hp, people.npcs[0].hp, people.npcs[1].hp);
         for _ in 0..60 {
             let mut field = Field {
@@ -14507,6 +14654,9 @@ pub(crate) mod tests {
             };
             combat.step(&mut field, Trigger::default(), dt);
         }
+        // One word about the fire, and no `Damage` of hers (its speaker is
+        // the fire, 0x822882C0); 885 of her 1000 health is stage 5 still.
+        assert_eq!(combat.take_remarks(), [Remark::Fire]);
         // Her line from feet to head passes 0.5 m from the fire: 115 a
         // second; his 1 m: 80 (no table: all of it).
         let took = |a: f32, b: f32| a - b;
@@ -14528,6 +14678,83 @@ pub(crate) mod tests {
         };
         combat.step(&mut field, Trigger::default(), dt);
         assert!(combat.ignitors.areas.is_empty());
+    }
+
+    /// Each stage her health falls past is remarked on once, as a step
+    /// finds it; mending says nothing.
+    #[test]
+    fn a_step_remarks_on_health_falling_past_a_stage() {
+        use m2_engine::chatter_lines::{NEARLY_DEAD, WORN};
+        let mut physics = ground();
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut combat = Combat {
+            max_hp: 1000.0,
+            ..Default::default()
+        };
+        let mut at = |hp: f32| {
+            combat.hp = hp;
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut Vec::new(),
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            combat.step(&mut field, Trigger::default(), 1.0 / 60.0);
+            combat.take_remarks()
+        };
+        assert_eq!(at(1000.0), []);
+        assert_eq!(at(800.0), []);
+        assert_eq!(at(700.0), [Remark::Worn(WORN)]);
+        assert_eq!(at(690.0), []);
+        assert_eq!(at(1000.0), []);
+        assert_eq!(at(300.0), [Remark::Worn(WORN)]);
+        assert_eq!(at(100.0), [Remark::Worn(NEARLY_DEAD)]);
+    }
+
+    /// A soldier's blow is heard on what it reaches: her, or the enemy of
+    /// another army he goes for; one that reaches nobody is not.
+    #[test]
+    fn a_soldiers_blow_is_heard_on_whom_it_strikes() {
+        let mut physics = ground();
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut combat = Combat::default();
+        for (z, army) in [(1.0, "Vza"), (1.8, "Oil")] {
+            let post = Brain::Post { facing: 0.0 };
+            let about = std::f32::consts::PI;
+            let mut n = Npc::new(0, &rig(), Vec3::Z * z, about, post, Some(1));
+            n.faction = Some(army);
+            people.npcs.push(n);
+        }
+        people.set_relations([(("Vza", "Oil"), -80.0)].into_iter().collect());
+        let mut blow = |player: &mut Player, people: &mut People| {
+            let mut field = Field {
+                physics: &mut physics,
+                player,
+                people,
+                vehicles: &mut Vec::new(),
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            combat.npc_melee(&mut field, 0);
+            let blows = combat.blows.drain(..);
+            blows.map(|b| (b.at, b.struck)).collect::<Vec<_>>()
+        };
+        let from = Vec3::new(0.0, 1.0, 1.0);
+        assert_eq!(blow(&mut player, &mut people), [(from, Struck::Her)]);
+        player.character.position = Vec3::Z * -9.0;
+        assert_eq!(blow(&mut player, &mut people), []);
+        // Turned about, on the other army's soldier.
+        people.npcs[0].facing = 0.0;
+        people.npcs[0].foe_at = Some(Vec3::Z * 1.8);
+        assert!(people.enemies(0, 1), "two armies at war");
+        let struck = blow(&mut player, &mut people);
+        assert_eq!(struck, [(from, Struck::Person(1))]);
     }
 
     #[test]
@@ -14595,6 +14822,9 @@ pub(crate) mod tests {
         assert!(!people.npcs[0].alive, "two drop him");
         assert!(people.npcs[1].alive && people.npcs[1].hp >= 100.0);
         assert_eq!(combat.hits, 2);
+        // Each blow that landed is heard as him being struck, where she is.
+        let struck: Vec<_> = combat.blows.drain(..).map(|b| b.struck).collect();
+        assert_eq!(struck, [Struck::Person(0); 2]);
         // A crate on the ground ahead of her knees, below her chest: the
         // blow goes low and strikes it.
         people.npcs.clear();
@@ -14609,6 +14839,10 @@ pub(crate) mod tests {
         let s = combat.struck.first().copied().expect("struck");
         assert_eq!(s.key, Some(StaticKey::Entity(7)));
         assert!(s.at.y < 0.8 && s.damage >= 100.0, "{s:?}");
+        assert_eq!(
+            combat.blows.iter().map(|b| b.struck).collect::<Vec<_>>(),
+            [Struck::Static(Some(StaticKey::Entity(7)), 0)]
+        );
         // What it wears of the world is the struck row's `MeleeBash` cell
         // itself (0x8222B2E8): a blow of one.
         assert_eq!((s.round, s.kind), (1.0, m2_assets::name_hash("MeleeBash")));

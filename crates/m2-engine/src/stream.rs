@@ -1204,6 +1204,12 @@ impl World {
         Ok(Self::of(Arc::new(index), 0, settings, loader, sea))
     }
 
+    /// Placed objects of model `model` come loose as `loose`, in a world
+    /// made [`by_hand`](Self::by_hand).
+    pub fn loose_by_hand(&mut self, model: u32, loose: Loose) {
+        self.loose.insert(model, Arc::new(loose));
+    }
+
     /// What the island holds besides its physics, for the memory log
     /// ([`crate::memory`]).
     pub fn memory(&self, seen: &mut Seen) -> Vec<Held> {

@@ -125,6 +125,23 @@ impl Mixer {
         })
     }
 
+    /// One of the parts `names`, each the model's node of its place, one
+    /// worn at a time, with one profile that allows them all (for tests).
+    pub fn by_hand(names: &[u32], profile: u32) -> Self {
+        Self {
+            version: 1,
+            parts: (0u16..)
+                .zip(names)
+                .map(|(i, &name_hash)| MixerPart {
+                    name_hash,
+                    node: Some(i),
+                })
+                .collect(),
+            together: vec![false; names.len() * names.len()],
+            profiles: vec![(profile, vec![true; names.len()])],
+        }
+    }
+
     /// Whether `EXMX` says parts `a` and `b` can be worn together (row
     /// `a`; [`pick`](Self::pick) and [`looks`](Self::looks) want both
     /// ways).

@@ -189,6 +189,7 @@ mod ui;
 mod unload;
 mod vehicle_lines;
 mod vehicle_round_check;
+mod vehicle_sounds_check;
 mod walk_check;
 mod walk_over_check;
 mod warmup;
@@ -409,6 +410,10 @@ struct Options {
     /// `--vehicle-round-check`: how fast her vehicles' shells and rockets
     /// fly, and an AI gunner's ([`vehicle_round_check`]).
     vehicle_round_check: bool,
+    /// `--vehicle-sounds-check`: each vehicle's idle, pull, brake and
+    /// handbrake, in its data and as ours plays them
+    /// ([`vehicle_sounds_check`]).
+    vehicle_sounds_check: bool,
     /// `--gunner-wander-check`: how far apart a crewed gun truck's rounds
     /// at her go ([`gunner_wander_check`]).
     gunner_wander_check: bool,
@@ -1270,6 +1275,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--crew-gun-check" => o.crew_gun_check = true,
             "--mounted-gun-check" => o.mounted_gun_check = true,
             "--vehicle-round-check" => o.vehicle_round_check = true,
+            "--vehicle-sounds-check" => o.vehicle_sounds_check = true,
             "--gunner-wander-check" => o.gunner_wander_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
@@ -2656,6 +2662,13 @@ fn run(
             anyhow::bail!("--vehicle-round-check needs the game (--install)");
         };
         let pass = vehicle_round_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.vehicle_sounds_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--vehicle-sounds-check needs the game (--install)");
+        };
+        let pass = vehicle_sounds_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.gunner_wander_check {

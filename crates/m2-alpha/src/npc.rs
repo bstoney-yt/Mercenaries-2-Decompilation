@@ -2114,6 +2114,8 @@ pub struct Npc {
     /// and kit their mixer didn't pick, [`People::dress`]); empty for the
     /// model's own.
     pub outfit: Vec<bool>,
+    /// The chatter table their looks give them ([`People::voice_of`]).
+    voice: Option<u32>,
     /// The grenade pause all fighters share (one global in the 360,
     /// [`m2_engine::ai_mover::PAUSE`]): what is left of it as his turn comes
     /// ([`People::grenade_pause`]), and a new one he set in it.
@@ -2919,6 +2921,7 @@ impl Npc {
             step: None,
             throws: None,
             outfit: Vec::new(),
+            voice: None,
             grenade_pause: 0.0,
             grenade_pause_set: None,
             smart: SmarterAi::default(),
@@ -7622,6 +7625,14 @@ pub struct People {
     /// Each person template's mixer profile, by name, lower case
     /// ([`m2_engine::world::Templates::mixer_profiles`]).
     pub mixer_profiles: HashMap<String, u32>,
+    /// Whose voice each look has ([`m2_engine::world::Templates::voices`]).
+    pub voices: m2_engine::chatter_lines::VoicesByLook,
+    /// The chatter tables [`voices`](Self::voices) names, by asset hash
+    /// ([`People::set_chatter`]).
+    voice_tables: HashMap<u32, m2_assets::chatter::ChatterTable>,
+    /// The kinds said to have had a line to say and no table to say it
+    /// from (log).
+    voiceless: HashSet<usize>,
     /// What each template that is handed a weapon carries, by its name in
     /// lower case ([`carried`]).
     pub carried: HashMap<String, Carried>,
@@ -8550,6 +8561,7 @@ impl People {
             Some(guid),
         );
         n.outfit = outfit.unwrap_or_else(|| self.dress_as(kind, template));
+        n.voice = self.voice_of(kind, template, &n.outfit);
         n.held = true;
         // Unarmed and not fighting (inferred: the scripts give the HQ's
         // starters no weapon).
@@ -8590,6 +8602,7 @@ impl People {
         };
         let mut n = Npc::new(kind, &self.kinds[kind].rig, at, 0.0, brain, Some(guid));
         n.outfit = self.dress_as(kind, template);
+        n.voice = self.voice_of(kind, template, &n.outfit);
         n.soldier = true;
         n.template = Some(template.to_owned());
         n.faction = faction_of(template);
@@ -9178,8 +9191,9 @@ impl People {
         }
     }
 
-    /// Takes each army's chatter table from the templates' `ChatterSet`s
-    /// (once): the table of the army's soldier template (`VZ Soldier`,
+    /// Takes the chatter tables people's looks give them
+    /// ([`People::voice_of`]) and, for those whose looks give none, each
+    /// army's from the templates' `ChatterSet`s (once): the table of the army's soldier template (`VZ Soldier`,
     /// `Allied Soldier`, ...; inferred: the port keeps no template for
     /// each person, so his army's soldier stands for him). A civilian has
     /// their own template's, where they stand in its model.
@@ -9202,6 +9216,15 @@ impl People {
         if !self.chatter.is_empty() {
             return;
         }
+        self.voice_tables = templates
+            .voices
+            .tables()
+            .filter_map(|h| Some((h, templates.chatter_tables.get(&h)?.clone())))
+            .collect();
+        eprintln!(
+            "voice: {} chatter tables by people's looks",
+            self.voice_tables.len()
+        );
         for (side, name) in CHATTER_TEMPLATES {
             if let Some(t) = templates
                 .chatter_of
@@ -9280,10 +9303,13 @@ impl People {
         }
     }
 
-    /// The chatter table person `i` speaks from: his army's, or a
-    /// civilian's own template's.
+    /// The chatter table person `i` speaks from: the one his looks give
+    /// him, else his army's, or a civilian's own template's.
     fn table_of(&self, i: usize) -> Option<&m2_assets::chatter::ChatterTable> {
         let n = &self.npcs[i];
+        if let Some(t) = n.voice.and_then(|h| self.voice_tables.get(&h)) {
+            return Some(t);
+        }
         match n.faction {
             Some(f) => self.chatter.get(f),
             None if n.is_civilian() => self.kind_chatter.get(n.kind)?.as_ref(),
@@ -9352,6 +9378,15 @@ impl People {
             return false;
         }
         let Some(table) = self.table_of(i) else {
+            let kind = n.kind;
+            if self.voiceless.insert(kind)
+                && let Some(k) = self.kinds.get(kind)
+            {
+                eprintln!(
+                    "voice: {:?} (model {:08x}) has a line to say for {event:08x} and no chatter table",
+                    k.role, k.model.hash
+                );
+            }
             return false;
         };
         let sets = m2_engine::chatter_lines::matching(table, event, facts);
@@ -10290,6 +10325,7 @@ impl People {
             None,
         );
         n.outfit = outfit.unwrap_or_else(|| self.dress_as(kind, template));
+        n.voice = self.voice_of(kind, template, &n.outfit);
         n.put_out = true;
         n.template = Some(template.to_owned());
         if let Some(f) = faction_of(template).filter(|f| self.fights_for(f)) {
@@ -13482,6 +13518,7 @@ impl People {
                 None => (s.gun.or(self.kinds[kind].gun), s.launcher),
             };
             npc.outfit = self.dress(kind, s);
+            npc.voice = self.voice_of(kind, s.template.as_deref().unwrap_or(&s.name), &npc.outfit);
             // Anchored by the scripts before they stood, else by their
             // spawner if it is of the type that anchors whom it sends
             // (from the 360 code, 82243320: to its place, within 50 m),
@@ -13574,16 +13611,9 @@ impl People {
         let Some(looks) = k.model.looks.clone() else {
             return Vec::new();
         };
-        let template = if k.named {
-            k.role.clone()
-        } else {
-            template.to_owned()
-        };
+        let template = if k.named { &k.role } else { template }.to_owned();
         let model = k.model.hash;
-        let profile = self
-            .mixer_profiles
-            .get(&template.to_ascii_lowercase())
-            .copied();
+        let profile = self.profile_of(k, &template);
         let rng = &mut self.rng;
         let (picked, hidden) = looks.pick(profile, |n| {
             ((rng.next() * n as f32) as usize).min(n.saturating_sub(1))
@@ -13598,6 +13628,28 @@ impl People {
             );
         }
         hidden
+    }
+
+    /// The mixer profile of one of kind `k` spawned as `template`.
+    fn profile_of(&self, k: &PersonKind, template: &str) -> Option<u32> {
+        let name = if k.named { &k.role } else { template };
+        self.mixer_profiles.get(&name.to_ascii_lowercase()).copied()
+    }
+
+    /// The chatter table the looks `outfit` give one of kind `kind` spawned
+    /// as `template` ([`m2_engine::chatter_lines::VoicesByLook`]); `None`
+    /// for a model with no mixer or in no row.
+    fn voice_of(&self, kind: usize, template: &str, outfit: &[bool]) -> Option<u32> {
+        let k = &self.kinds[kind];
+        let parts = &k.model.looks.as_ref()?.mixer.parts;
+        self.voices
+            .table(k.model.hash, self.profile_of(k, template)?, |node| {
+                parts.iter().any(|p| {
+                    p.name_hash == node
+                        && p.node
+                            .is_some_and(|n| outfit.get(usize::from(n)) == Some(&false))
+                })
+            })
     }
 
     /// Says whom spawn `s` first stands as, once per kind and template:
@@ -20614,6 +20666,64 @@ pub(crate) mod tests {
         people.her_now = Some(Vec3::new(0.0, 0.0, 60.0));
         people.fright(Vec3::ZERO, SHOT_CHATTER);
         assert!(posted(&mut people).is_empty(), "out of her hearing");
+    }
+
+    // Playtest 2026-12-29, 24: only `VZ Soldier` names a chatter table
+    // itself; the other armies' people speak by their looks (0x8222D618).
+    #[test]
+    fn a_soldier_speaks_from_the_table_his_looks_give() {
+        use m2_assets::chatter::{ChatterLine, ChatterSet, ChatterTable, NO_KEY};
+        use m2_engine::chatter_lines::VoicesByLook;
+        let table = |id| ChatterTable {
+            version: 3,
+            sets: vec![ChatterSet {
+                keys: [SHOT_CHATTER, NO_KEY, NO_KEY, NO_KEY, NO_KEY, NO_KEY],
+                lines: vec![ChatterLine {
+                    id,
+                    weight: 1.0,
+                    missions: [0; 3],
+                    flags: 0x19,
+                    second: 100.0,
+                }],
+            }],
+        };
+        let mut oc = kind("OC Soldier", true);
+        // Two heads, nodes 1 and 2, of a mixer with one profile.
+        oc.model.looks = Some(m2_engine::Looks::by_hand(&[0x41, 0x2a], 0xfd7f).into());
+        let model = oc.model.hash;
+        let mut people = People {
+            voices: VoicesByLook::from_rows([
+                [model, 0xfd7f, 0x41, 0x905e],
+                [model, 0xfd7f, 0x2a, 0xfdbb],
+            ]),
+            mixer_profiles: [("oc soldier".to_owned(), 0xfd7f)].into(),
+            her_now: Some(Vec3::ZERO),
+            ..Default::default()
+        };
+        people.add_kind(oc);
+        let mut templates = m2_engine::Templates {
+            voices: people.voices.clone(),
+            ..Default::default()
+        };
+        templates.chatter_tables = [(0x905e, table(1)), (0xfdbb, table(2))].into();
+        people.set_chatter(&templates);
+        for (hidden, line) in [([true, false], 2), ([false, true], 1)] {
+            people.npcs.clear();
+            assert!(people.put_out(
+                "OC Soldier",
+                Some(1),
+                Some(hidden.into()),
+                Vec3::X,
+                Vec3::ZERO
+            ));
+            people.npcs[0].faction = Some("Oil");
+            let facts = m2_engine::chatter_lines::Facts::default();
+            assert!(
+                people.post(0, SHOT_CHATTER, &facts, None, 25.0, 0),
+                "{line}"
+            );
+            assert_eq!(posted(&mut people), [(0, SHOT_CHATTER, vec![line])]);
+        }
     }
 
     // Inferred: held in the seat, one who panicked never ran (PR 1654).

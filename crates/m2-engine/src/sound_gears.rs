@@ -45,6 +45,9 @@
 //! at the set's `LoadTransitionTime` (0.1 s for the semis' set, 0.25 s
 //! for the Belmont's and the Capuchin's).
 //!
+//! The controllers' sounds that come and go with the throttle are
+//! [`DriveSounds`].
+//!
 //! Not implemented: the controller's own gear and rpm simulation
 //! (0x82368080, 0x823682D0), which the revs numerator comes from, and its
 //! gear changes, during which the load aims at 0 (none of the one-gear
@@ -125,6 +128,111 @@ pub fn ease_load(load: f32, target: f32, dt: f32, transition: f32) -> f32 {
         load
     };
     moved.clamp(0.0, 1.0)
+}
+
+/// The speed under which a pulling vehicle's launch sound rises, m/s
+/// (0x82366DF8, the float at 0x820C77A4).
+pub const LAUNCH_SPEED: f32 = 2.0;
+/// How fast the off-the-ground value moves, per second (0x82368880, by
+/// twice the frame time while a wheel hangs at its full reach, over 0.998
+/// of it; the 360 asks the last wheel, the port whether none is down).
+pub const AIR_RATE: f32 = 2.0;
+
+/// A sound event the player's vehicle posts as it is driven.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveEvent {
+    /// The cue of this `Sounds` event starts.
+    Start(u32),
+    /// The sound of this event stops.
+    Stop(u32),
+}
+
+/// The sounds of the player's vehicle being driven that come and go: its
+/// engine pulling and letting go, and its tyres pulling away.
+///
+/// From the 360 code, all under the wheeled controller's update
+/// (0x823696E8) and only for the vehicle the player drives (its +0x1C):
+///
+/// - 0x82366DF8: while the throttle is above 0 and the speed under
+///   [`LAUNCH_SPEED`] a value rises a second per second to 1, and falls so
+///   to 0 otherwise. Leaving 0 starts
+///   [`LAUNCH_LOOP_EVENT`](crate::spawn_sound::LAUNCH_LOOP_EVENT), coming
+///   back to it stops that; dropping from 1 with the throttle on starts
+///   [`LAUNCH_END_EVENT`](crate::spawn_sound::LAUNCH_END_EVENT).
+/// - 0x823685B8: the throttle, or minus the brake while that is on,
+///   coming above 0 stops
+///   [`THROTTLE_OFF_EVENT`](crate::spawn_sound::THROTTLE_OFF_EVENT) and
+///   starts [`THROTTLE_ON_EVENT`](crate::spawn_sound::THROTTLE_ON_EVENT);
+///   coming down to 0 or below, the other way about.
+///
+/// The tracked controller (0x82369518) and the boats' (0x8236A040) run
+/// the second alone, a tank's with its throttle as it is.
+///
+/// Not done: that the second waits while the gearbox changes gear (every
+/// vehicle's set has one gear), and its switch for a vehicle rolling
+/// backwards off the ground.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DriveSounds {
+    throttle: f32,
+    launch: f32,
+    air: f32,
+}
+
+impl DriveSounds {
+    /// The launch value, 0 to 1 ([`crate::audio::PARAM_LAUNCH`]).
+    pub fn launch(&self) -> f32 {
+        self.launch
+    }
+
+    /// How far off the ground it counts as, 0 to 1
+    /// ([`crate::audio::PARAM_AIR`]).
+    pub fn air(&self) -> f32 {
+        self.air
+    }
+
+    /// A frame of `dt` seconds at `throttle` (-1 to 1) and `speed` (m/s),
+    /// `braking` or not, no wheel down where `airborne`; `wheeled` or
+    /// tracked. What it starts and stops, in order.
+    pub fn step(
+        &mut self,
+        throttle: f32,
+        speed: f32,
+        braking: bool,
+        airborne: bool,
+        wheeled: bool,
+        dt: f32,
+    ) -> Vec<DriveEvent> {
+        use crate::spawn_sound::{
+            LAUNCH_END_EVENT, LAUNCH_LOOP_EVENT, THROTTLE_OFF_EVENT, THROTTLE_ON_EVENT,
+        };
+        let mut out = Vec::new();
+        if wheeled {
+            let step = if airborne { AIR_RATE } else { -AIR_RATE } * dt;
+            self.air = (self.air + step).clamp(0.0, 1.0);
+            let was = self.launch;
+            let up = throttle > 0.0 && speed.abs() < LAUNCH_SPEED;
+            self.launch = (was + if up { dt } else { -dt }).clamp(0.0, 1.0);
+            if was == 0.0 && self.launch > 0.0 {
+                out.push(DriveEvent::Start(LAUNCH_LOOP_EVENT));
+            } else if was > 0.0 && self.launch == 0.0 {
+                out.push(DriveEvent::Stop(LAUNCH_LOOP_EVENT));
+            }
+            if was == 1.0 && self.launch < 1.0 && throttle > 0.0 {
+                out.push(DriveEvent::Start(LAUNCH_END_EVENT));
+            }
+        }
+        let now = if wheeled && braking { -1.0 } else { throttle };
+        if (self.throttle > 0.0) != (now > 0.0) {
+            let (stop, start) = if now > 0.0 {
+                (THROTTLE_OFF_EVENT, THROTTLE_ON_EVENT)
+            } else {
+                (THROTTLE_ON_EVENT, THROTTLE_OFF_EVENT)
+            };
+            out.extend([DriveEvent::Stop(stop), DriveEvent::Start(start)]);
+        }
+        self.throttle = now;
+        out
+    }
 }
 
 impl SoundGearbox {
@@ -309,6 +417,61 @@ mod tests {
         assert_eq!(ease_load(0.5, 0.5, 1.0 / 60.0, 0.1), 0.5);
         assert_eq!(ease_load(0.3, 1.0, 1.0 / 60.0, 0.0), 1.0);
         assert_eq!(ease_load(0.3, 0.0, 1.0 / 60.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn the_throttle_and_a_launch_start_and_stop_their_sounds() {
+        use crate::spawn_sound::{
+            LAUNCH_END_EVENT, LAUNCH_LOOP_EVENT, THROTTLE_OFF_EVENT, THROTTLE_ON_EVENT,
+        };
+        use DriveEvent::{Start, Stop};
+        let dt = 0.25;
+        let mut d = DriveSounds::default();
+        // Standing with nothing pressed: nothing.
+        assert_eq!(d.step(0.0, 0.0, false, false, true, dt), []);
+        // The throttle pressed: the tyres' loop and the pull.
+        assert_eq!(
+            d.step(1.0, 0.0, false, false, true, dt),
+            [
+                Start(LAUNCH_LOOP_EVENT),
+                Stop(THROTTLE_OFF_EVENT),
+                Start(THROTTLE_ON_EVENT)
+            ]
+        );
+        for _ in 0..3 {
+            assert_eq!(d.step(1.0, 1.0, false, false, true, dt), []);
+        }
+        assert_eq!(d.launch(), 1.0);
+        // Under way: the launch ends, its loop fading out.
+        assert_eq!(
+            d.step(1.0, 5.0, false, false, true, dt),
+            [Start(LAUNCH_END_EVENT)]
+        );
+        for _ in 0..2 {
+            assert_eq!(d.step(1.0, 5.0, false, false, true, dt), []);
+        }
+        assert_eq!(
+            d.step(1.0, 5.0, false, false, true, dt),
+            [Stop(LAUNCH_LOOP_EVENT)]
+        );
+        // Braking with the throttle on lets go of the pull.
+        let off = [Stop(THROTTLE_ON_EVENT), Start(THROTTLE_OFF_EVENT)];
+        assert_eq!(d.step(1.0, 5.0, true, false, true, dt), off);
+        assert_eq!(d.step(-1.0, 5.0, true, false, true, dt), []);
+        // A tank's goes by its throttle alone, and has no launch.
+        let mut t = DriveSounds::default();
+        assert_eq!(
+            t.step(1.0, 0.0, true, true, false, dt),
+            [Stop(THROTTLE_OFF_EVENT), Start(THROTTLE_ON_EVENT)]
+        );
+        assert_eq!((t.launch(), t.air()), (0.0, 0.0));
+        // Off the ground and down again, half a second each way.
+        d.step(0.0, 5.0, false, true, true, dt);
+        assert_eq!(d.air(), 0.5);
+        d.step(0.0, 5.0, false, true, true, dt);
+        assert_eq!(d.air(), 1.0);
+        d.step(0.0, 5.0, false, false, true, 0.5);
+        assert_eq!(d.air(), 0.0);
     }
 
     #[test]
