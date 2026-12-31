@@ -5351,14 +5351,7 @@ impl Scene {
                     rig.two_handed && !fight.designator,
                 )
             {
-                // The RPG's rocket shows only while one is loaded, a gun's
-                // magazine only while it is in ([`crate::magazine`]).
-                let gun = match fight.weapon {
-                    Weapon::Rifle => &fight.rifle,
-                    _ => &fight.launcher,
-                };
-                let loaded = (fight.weapon != Weapon::Rpg || fight.launcher.clip > 0)
-                    && (fight.designator || !fight.magazines.is_out(gun.template));
+                let loaded = fight.designator || fight.shows_round(fight.weapon);
                 w.draw(queue, at, loaded);
             }
             if !player.down
@@ -5417,14 +5410,9 @@ impl Scene {
                 };
                 if let Some(w) = model
                     && let Some(at) = self.arsenal.on_back(w, body, &nodes, slot)
+                    && let Some(slung) = slung
                 {
-                    let gun = match slung {
-                        Some(Weapon::Rifle) => &fight.rifle,
-                        _ => &fight.launcher,
-                    };
-                    let loaded = (slung != Some(Weapon::Rpg) || fight.launcher.clip > 0)
-                        && !fight.magazines.is_out(gun.template);
-                    w.draw(queue, at, loaded);
+                    w.draw(queue, at, fight.shows_round(slung));
                 }
             }
         }
@@ -5514,10 +5502,7 @@ impl Scene {
         // The magazines thrown out of her guns, each a part of its gun's
         // model ([`crate::magazine`]).
         for f in fight.magazines.falling() {
-            if let Some(w) = self.arsenal.of_model(f.gun)
-                && let Some(states) = &w.model.part_states
-                && let Some(rest) = m2_engine::magazine::all_but_the_thrown(&states.0, &states.1)
-            {
+            if let Some((w, rest)) = self.arsenal.thrown(f) {
                 w.model.draw_hiding(queue, f.at, &rest);
             }
         }
