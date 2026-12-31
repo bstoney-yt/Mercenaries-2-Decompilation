@@ -58,8 +58,9 @@ It is left as it was.
   another base would be missed.
 - The box is taken scaled by the radius all round, as the matrix has it:
   **Inferred**. It moves the fade by a few metres at most, looking down.
-- The original draws a fading model in two passes with two dither keys
-  (0x821C4498). The port scales its alpha.
+- The original draws a fading model in two passes, its depth and then its
+  colour blended (0x821C4498, [lod.md](../lod.md)). The port scales its
+  alpha.
 - The same defaults may fade the tripwire and the pin (flags 0xA90 and
   0x290). Not changed here: out of scope.
 - The original's disc stays where its target stood when called: its record

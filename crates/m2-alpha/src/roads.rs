@@ -578,6 +578,8 @@ impl RoadTraffic {
             self.loading.insert(entity, 0.0);
         }
         for (entity, at, yaw, crew, models) in loads {
+            // It comes up over its time (`SpawnRequest_Create` 0x8226C2F0).
+            scene.spawn_fades.ask(entity);
             scene.load_world_vehicle(entity, at, yaw, crew, models);
         }
         for w in walkers {
@@ -2076,6 +2078,78 @@ mod tests {
         assert_eq!(passers_by_with(&[0xc1]), 6, "the city's layer alone");
         assert_eq!(passers_by_with(&[0xc0, 0xc1]), 6, "the contract's too");
         assert_eq!(passers_by_with(&[]), 0, "no zone sends anyone");
+    }
+
+    // `SpawnRequest_Create` 0x8226C2F0 asks for the fade of each vehicle
+    // road traffic puts out.
+    #[test]
+    fn each_vehicle_put_on_the_roads_comes_up() {
+        const LIST: u32 = 0x8000_0007;
+        const TAXI: u32 = 0x8000_0006;
+        let mut street = road(10, &[(0.0, -300.0), (0.0, 300.0)]);
+        street.width = 26.0;
+        street.lanes = Some(m2_engine::population::RoadLanes {
+            strips: [(3, 5.0), (0, 8.0), (1, 4.0), (3, 5.0)],
+            direction: None,
+        });
+        let corner = |x: f32, z: f32| Vec2::new(x * 400.0, z * 400.0);
+        let zone = DensityZone {
+            entity: 1,
+            name: String::new(),
+            layer: 0xc0,
+            static_layer: false,
+            outline: vec![
+                corner(-1.0, -1.0),
+                corner(1.0, -1.0),
+                corner(1.0, 1.0),
+                corner(-1.0, 1.0),
+            ],
+            vehicles: 6,
+            people: 0,
+            vehicle_list: LIST,
+            people_list: 0,
+            priority: 32,
+            faction: 0,
+        };
+        let mut index = m2_engine::world::WorldIndex {
+            roads: vec![street],
+            zones: vec![zone],
+            ..Default::default()
+        };
+        let db = &mut index.template_db;
+        db.population.lists.insert(LIST, vec![(TAXI, 1.0)]);
+        db.names.insert(TAXI, "A Taxi".into());
+        let info = m2_engine::world::TemplateInfo {
+            model: Some(1),
+            vehicle: Some(m2_engine::world::VehicleKind::Car),
+            engine: None,
+            person: false,
+            human: false,
+        };
+        db.by_name.insert("a taxi".into(), info);
+        let mut scene = Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        world.physics = crate::npc::tests::ground();
+        scene.world = Some(world);
+        scene.catalogue = Some(Default::default());
+        let mut t = RoadTraffic::default();
+        let eye = Vec3::Y * 1.6;
+        for _ in 0..600 {
+            let viewer = Viewer {
+                at: eye,
+                look: Vec3::Z,
+                view_proj: Mat4::perspective_rh(1.0, 1.5, 0.1, 1000.0)
+                    * Mat4::look_at_rh(eye, eye + Vec3::Z, Vec3::Y),
+            };
+            t.spawn(&mut scene, Vec3::ZERO, Some(viewer), |_| true, 1.0 / 60.0);
+        }
+        assert!(!t.cars.is_empty(), "none put out");
+        for (slot, &e) in t.cars.keys().enumerate() {
+            scene.spawn_fades.model_up(slot, Some(e));
+            assert_eq!(scene.spawn_fades.vehicle(slot), 0.0, "{e:#x}");
+        }
+        scene.spawn_fades.model_up(0, Some(0x55));
+        assert_eq!(scene.spawn_fades.vehicle(0), 1.0, "a layer's");
     }
 
     // 0x822B9A30's clamp: before the first point or past the last.

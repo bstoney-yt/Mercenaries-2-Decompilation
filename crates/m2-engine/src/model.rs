@@ -3522,7 +3522,8 @@ impl GpuModel {
                     },
                 },
                 layer: Layer::WORLD,
-                translucent,
+                // Part faded away, a solid is drawn over what is behind it.
+                translucent: translucent || (self.tint[3] < 1.0 && !self.display_blend),
                 sort_origin: origin,
                 user: 0,
             });
@@ -3791,6 +3792,40 @@ mod tests {
 
     fn small_texture(side: u32) -> DecodedTexture {
         mips_of(side, side, 1)
+    }
+
+    /// Part faded away, its solid pieces are drawn over the world with what
+    /// is seen through, unless it blends on display values as a marker
+    /// does; whole, before it.
+    #[test]
+    fn a_fading_models_solid_pieces_are_drawn_over_the_world() {
+        let mut backend = m2_render::RecordingBackend::new();
+        let mut cache = MaterialCache::new();
+        let cpu = crate::osprey::model();
+        let mut m = GpuModel::upload(&mut backend, &mut cache, &cpu).unwrap();
+        m.pieces.retain(|p| p.ranges.iter().all(|r| !r.3));
+        m.pieces.truncate(1);
+        assert_eq!(m.pieces.len(), 1, "a solid piece");
+        // The nearer of the two is drawn first of solids, last of what is
+        // seen through.
+        let view = m2_render::View::perspective(Vec3::ZERO, Vec3::NEG_Z, 1.0, 1.0, 0.1, 100.0);
+        let mut first = |m: &GpuModel| {
+            let mut queue = DrawQueue::new();
+            for z in [-20.0, -80.0] {
+                m.draw(&mut queue, Mat4::from_translation(Vec3::Z * z));
+            }
+            backend.take_commands();
+            backend.begin_frame(&view).unwrap();
+            queue.flush(&view, &mut backend).unwrap();
+            backend.end_frame().unwrap();
+            let order: Vec<f32> = backend.draws().map(|d| d.world.w_axis.z).collect();
+            order[0]
+        };
+        let whole = first(&m);
+        m.tint[3] = 0.5;
+        assert_ne!(first(&m), whole, "farthest first");
+        m.display_blend = true;
+        assert_eq!(first(&m), whole, "a marker");
     }
 
     /// A far model brought a sign's specular and normal maps in as solid

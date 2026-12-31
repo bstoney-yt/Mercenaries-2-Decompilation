@@ -106,9 +106,17 @@ A segment is drawn when all of these hold:
 - the view's fade (+0x2E4, from 0x821C7F88) is at least 0.0001.
 
 When the crossfade factor (+0x2D8 × the model's +0x88) is strictly between
-0 and 1, or either fade value is under 1, the segment is drawn twice with
-two dither keys, so the two LODs blend. **Traced**; the exact dither
-pattern is in the GPU state and is **Open**.
+0 and 1, or either fade value (the view's, or the model's own opacity
++0x19C) is under 1, the segment is drawn twice, with two sort numbers one
+after the other. There is no dither (corrected 2026-12-31: this page took
+the sort numbers for dither keys). `Prim_Add` 0x8256AF40 puts both in phase
+5, which turns alpha blending on (0x8256CAE0), and `Prim_SubmitToGpu`
+0x8256BBA8 draws the first with colour writes off and the second with depth
+writes off. So the model's **depth is laid first, then its colour is
+blended over what is behind it** by the segment's alpha: only its nearest
+surface shows, not its inside. **Traced**. At opacity 0 it is not drawn.
+The renderable's two other draw slots (0x821C4F30, 0x821C50C0) read the
+view's fade but not +0x19C.
 
 ## `GenericLOD`: a stand-in object by distance
 
@@ -232,8 +240,9 @@ follow a draw distance.
    + 1`, kept between the finest loaded tier's lowest mask bit and
    `count − 1`, with `d` the nearest box-corner depth and `s` = 1 until its
    writer is found (invented). Draw segments whose LOD byte has bit `L`.
-3. Crossfade (flag 0x200): also draw `L ± 1` with a dither split by the
-   fraction `r − 2^(L−1)`. Mark the dither pattern as invented.
+3. Crossfade (flag 0x200): also draw `L ± 1`, the two blended by the
+   fraction `r − 2^(L−1)`, each with its depth laid first (`m2-render`
+   draws a solid with a `DrawCall::tint` alpha under 1 so).
 4. Drop the invented object draw distances (2,000 m and 80 × size) once
    LODs and hibernation decide what is drawn. Keep a generous cap only as a
    PC performance setting, listed in GAPS.md.
@@ -288,7 +297,6 @@ never above 2).
 
 - What writes the view's LOD scale `s`, and what reads the two
   `SetLodParams` floats.
-- The dither pattern of the crossfade.
 - What the 53 `GenericLOD` and 4 `TerrainFade` records hold (a data read).
 - What 0x821C4F30 (the renderable's fourth slot, drawing by mask +0x2CC)
   is for; it looks like the shadow or depth pass.

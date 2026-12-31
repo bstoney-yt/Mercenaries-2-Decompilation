@@ -258,6 +258,7 @@ impl Traffic {
         };
         self.index(&world.index);
         let people = &scene.people;
+        let mut sent = Vec::new();
         let gone = self.pass(
             &scene.vehicles,
             |e| scene.world_loads.get(&e).copied().unwrap_or(0),
@@ -287,9 +288,15 @@ impl Traffic {
                     t.name, models[0].label, at.x, at.y, at.z
                 );
                 scene.load_world_vehicle(entity, at, forward.x.atan2(forward.z), crew, models);
+                sent.push(entity);
                 true
             },
         );
+        // A live spawner's come up over their time (`Spawner_SpawnOne`
+        // 0x82243CA0 asks for it); a layer's own boat stands there whole.
+        for e in sent.into_iter().filter(|&e| self.sends(e)) {
+            scene.spawn_fades.ask(e);
+        }
         for line in self.log.report("vehicle", dt) {
             eprintln!("{line}");
         }
@@ -1510,6 +1517,38 @@ pub(crate) mod tests {
         let near: Vec<u32> = town.out().into_iter().filter(|&e| e >= 200).collect();
         assert_eq!(near, (200..212).collect::<Vec<u32>>());
         assert_eq!(town.traffic.log.of(200), Some((1, 1, "its one is out")));
+    }
+
+    // `Spawner_SpawnOne` 0x82243CA0 asks for the fade; a layer's own boat on
+    // its patrol is made by the layer reader (0x823E6AB8), which does not.
+    #[test]
+    fn a_live_spawners_vehicle_comes_up_and_a_layers_boat_stands_whole() {
+        let (sent, boat) = (100, 101);
+        let mut index = WorldIndex {
+            traffic: vec![gun_truck(sent, 0.0), gun_truck(boat, 0.0)],
+            ..Default::default()
+        };
+        index.traffic[1].placed = true;
+        let info = m2_engine::world::TemplateInfo {
+            model: Some(1),
+            vehicle: Some(m2_engine::world::VehicleKind::Car),
+            engine: None,
+            person: false,
+            human: false,
+        };
+        index.template_db.by_name.insert("guntruck".into(), info);
+        let mut scene = Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+        scene.world = Some(m2_engine::World::by_hand(index).unwrap());
+        scene.catalogue = Some(Default::default());
+        let mut t = Traffic::default();
+        for _ in 0..10 {
+            t.spawn(&mut scene, Vec3::ZERO, |_| false, TICK);
+        }
+        for (slot, (e, opacity)) in [(sent, 0.0), (boat, 1.0)].into_iter().enumerate() {
+            assert!(t.loading.contains_key(&e), "{e} is not asked for");
+            scene.spawn_fades.model_up(slot, Some(e));
+            assert_eq!(scene.spawn_fades.vehicle(slot), opacity, "{e}");
+        }
     }
 
     // Left alone far behind, they are taken away, and stand there again

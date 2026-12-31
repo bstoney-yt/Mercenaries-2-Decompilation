@@ -8050,6 +8050,11 @@ impl Fleet {
                 }
                 crate::scene::ScriptsFind::Nothing => {
                     self.asked.insert(g, mission.now());
+                    // The waves' helicopters come up over their time
+                    // (0x8223AB38), no other of the scripts' spawns does.
+                    if w.heli_waves.following().contains(&g) {
+                        game.scene.spawn_fades.ask(g);
+                    }
                     game.scene.load_vehicle(g, models);
                 }
             }
@@ -14486,6 +14491,65 @@ mod tests {
         assert!(!comes(true, 102.0));
         assert!(!comes(true, 102.9));
         assert!(comes(true, 103.0));
+    }
+
+    /// The scripts' helicopter waves come up over their time (0x8223AB38
+    /// asks for it); a helicopter the scripts spawn themselves (0x82336790
+    /// does not) stands there whole.
+    #[test]
+    fn a_waves_helicopter_comes_up_and_the_scripts_own_stands_whole() {
+        use m2_game::api::Object;
+        const WAVES: u32 = 0x4000_0070;
+        const SCRIPTS: u32 = 0x4000_0071;
+        struct Sends;
+        impl m2_game::heliwaves::WaveWorld for Sends {
+            fn player(&self) -> Option<([f32; 3], f32)> {
+                Some(([0.0; 3], 0.0))
+            }
+            fn spawn(&mut self, _: u32, _: [f32; 3], _: f32) -> Option<u32> {
+                Some(WAVES)
+            }
+            fn alive_at(&self, _: u32) -> Option<[f32; 3]> {
+                Some([0.0; 3])
+            }
+        }
+        let mut index = m2_engine::world::WorldIndex::default();
+        let info = m2_engine::world::TemplateInfo {
+            model: Some(1),
+            vehicle: Some(m2_engine::world::VehicleKind::Helicopter),
+            engine: None,
+            person: false,
+            human: false,
+        };
+        index.template_db.by_name.insert("a copter".into(), info);
+        let mut scene = crate::Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+        scene.world = Some(m2_engine::World::by_hand(index).unwrap());
+        scene.catalogue = Some(Default::default());
+        scene.player = Some(crate::player::Player::new(0.0, 0.0, 0.0, None));
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        {
+            let mut w = m.world().borrow_mut();
+            for g in [WAVES, SCRIPTS] {
+                w.insert(g, Object::new("A Copter", [0.0, 0.0, 20.0]));
+            }
+            w.heli_waves.start(vec![m2_game::heliwaves::Wave {
+                count: 1,
+                delay: 0.0,
+                distance: 200.0,
+                units: vec![(1, 1)],
+            }]);
+            w.heli_waves.update(0.1, &mut Sends);
+            assert_eq!(w.heli_waves.following(), [WAVES]);
+        }
+        let mut fleet = Fleet::default();
+        fleet.sync(&mut game, &mut m, &[]);
+        let fades = &mut game.scene.spawn_fades;
+        for (slot, (g, opacity)) in [(WAVES, 0.0), (SCRIPTS, 1.0)].into_iter().enumerate() {
+            assert!(fleet.requested.contains(&g), "{g:#x} is not loaded");
+            fades.model_up(slot, Some(g));
+            assert_eq!(fades.vehicle(slot), opacity, "{g:#x}");
+        }
     }
 
     /// JetCon001's attack, on made-up data: a layer with a helicopter, its

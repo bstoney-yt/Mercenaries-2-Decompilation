@@ -39,11 +39,14 @@ now given to these functions in the project's Ghidra database
   on the player slot (+0x37C); 0x82260278 hands the points to the PDA
   widget that `SetPlayerPDAWidget` names.
 - Traced: a new vehicle **fades in over 0.75 s** (`SpawnFade_Start`
-  0x82261BF0, `SpawnFade_Update` 0x82261F28, at most 128 at once). Its
-  riders' models get an opacity of `1 - left x 4/3` (+0x19C of each
-  model). A second value, the vehicle's own (component 0x83654EE0 +0x20,
-  else 1), is passed on scaled by the opacity squared, and only once the
-  opacity is past 0.5. The fade ends at once when the player is aboard.
+  0x82261BF0, `SpawnFade_Update` 0x82261F28, at most 128 at once). The
+  **vehicle's** model gets an opacity `p = 1 - left x 4/3` (+0x19C of the
+  model); its **riders'** models get `p²` once p is past 0.5, and 0 until
+  then. The vehicle's blob shadow gets its darkness times p⁴. The fade ends
+  at once when the player is aboard. Only spawns that ask for it fade:
+  traffic, the spawners and the helicopter waves ([below](#the-fade-in-recovered-code)).
+  (Corrected 2026-12-31: this page had the vehicle and the riders the
+  wrong way round.)
 - Traced: each viewer has **probes ahead** of the camera
   (`ViewProbe_Far` 0x82265C58, `ViewProbe_Near` 0x822659F0). The far
   probe is `min(180, (1 - |forward.y|) x speed x 2.5)` m along the view,
@@ -68,8 +71,9 @@ now given to these functions in the project's Ghidra database
   (`DynRoad_SetBox` 0x82268620); points past ±8,192 m are refused
   (`DynRoad_CheckBounds` 0x82268370).
 - The port: its routes are a grid search over the ground (`route.rs`),
-  not the road graph; it has the spawn rings but no fade-in, no camera
-  probes of this form and no dynamic roads.
+  not the road graph; it has the spawn rings and, since 2026-12-31, the
+  fade-in ([gaps/vehicle-fade-in.md](gaps/vehicle-fade-in.md)), but no
+  camera probes of this form and no dynamic roads.
 
 ## The route search (recovered code)
 
@@ -100,12 +104,43 @@ The road graph (0x82F0EC8C; edges of 0x14 bytes from +0x10, junctions of
 ## The fade-in (recovered code)
 
 `SpawnFade_Start` 0x82261BF0 adds a vehicle (table 0x82DBE860, 128
-slots; list 0x82DBEA60) with 0.75 s left. Each frame `SpawnFade_Update`
-takes off dt, sets the opacity on every rider's model through
-`Vehicle_SetPlayerRiderValue` 0x82261CE8 (which also says whether the
-player rides it), and calls the vehicle model's virtual +0x28 with the
-second value. When the time is up, the player is aboard or the model is
-gone, `SpawnFade_Finish` 0x82261E80 sets opacity 1 and drops the entry.
+slots; list 0x82DBEA60) with 0.75 s left (0x820CAF1C). Its one caller,
+0x823FCB98, makes an object's model as it wakes, and sets the new model's
+opacity to 0. Each frame `SpawnFade_Update` takes off dt and works out
+`p = 1 - left x 4/3` (0x820AD158). Then:
+
+- the **riders'** models (those on the vehicle's seat links, 0x83653DF8)
+  get `p²` if p is over 0.5 (0x820D9EDC), else 0, through
+  `Vehicle_SetPlayerRiderValue` 0x82261CE8, which also says whether the
+  player rides it;
+- the **vehicle's** model gets p (+0x19C);
+- the vehicle model's virtual +0x28 gets `base x p² x p²`, where `base` is
+  the vehicle's `BlobShadow` darkness (component 0x83654EE0 +0x20, the
+  value 0x823FCB98 gives the model at first); with no such component it is
+  not called.
+
+When the time is up or the player is aboard, `SpawnFade_Finish` 0x82261E80
+sets the opacity of the vehicle and its riders to 1 and the shadow to its
+base, and drops the entry; an entry whose model is gone is dropped too.
+With all 128 slots taken, 0x823FCB98 still starts the model at 0, and
+nothing brings it up.
+
+**Which spawns ask.** `Template_Spawn` 0x82409B38 and 0x82409AA8 keep bit 2
+of their flags in the object (byte +0x1B, bit 0), and 0x823FCB98 tests it.
+Riders and other children (0x82408C30) are made without it. Every call was
+read:
+
+| Asks | Does not |
+|---|---|
+| Road traffic, 0x8226C2F0 | The layers' own objects, 0x823E6AB8 |
+| The live spawners, 0x82243CA0 (people too) and 0x82244D40 | The pursuit's cars, boats, helicopters and men, 0x82239AD0 |
+| Skirmish points, 0x8223BE08 | The scripts' spawns, 0x82336790, 0x82336E58, 0x82336490 |
+| The scripts' helicopter waves, 0x8223AB38 | Rides, 0x822439C0, 0x82392AE8, 0x82392940 |
+
+0x8244C2B8 passes the bit too; what it makes is **Open**. Nothing was found
+that clears the bit, so such a vehicle fades in again each time it wakes
+(**Inferred**). How a model whose opacity is under 1 is drawn is in
+[lod.md](lod.md).
 
 ## Probes and timers (recovered code)
 
@@ -174,14 +209,15 @@ otherwise a one-way link costing their distance (0x8225F8C0) is added.
 **Open:** 70 junctions still sit within 5 m of one in another piece;
 whether the 360 joins those some other way is not traced. The trail now
 holds road points only (no straight leg to the destination).
-| New vehicle | fades in over 0.75 s | appears at once |
+| New vehicle | fades in over 0.75 s | the same, for traffic, the spawners and the helicopter waves (`m2-engine` `spawn_fade.rs`; 2026-12-31) |
 | Spawn rings | seeded from probes 100-200 m ahead, ±30° | rings from the road she was last on (`roads.rs`, invented) |
 | Dynamic roads | built from hardpoints, ends +4 m | not found |
 
 ## Port checklist
 
-1. Fade a new vehicle and its riders in over 0.75 s (opacity
-   `1 - left x 4/3`), ending at once when the player boards it.
+1. Done 2026-12-31: fade a new vehicle in over 0.75 s (opacity
+   `p = 1 - left x 4/3`), its riders at p² past one half, ending at once
+   when the player boards it.
 2. Route AI vehicles over the road graph with A* (cost from the road
    type, |dx| + |dz| to the goal, at most 1,200 junctions), and replan
    only when an end moves 1 m.
@@ -195,12 +231,11 @@ Coverage: 106 functions named (tag `roadroute-2026-12-02`), all new:
 6,791 to 6,897 of 38,832 functions (17.49% to 17.76%).
 
 For the port: count the frames between a traffic vehicle being placed and
-reaching full opacity (360: 0.75 s; port today: 0).
+reaching full opacity (360: 0.75 s). `--spawn-fade-check` reads it.
 
 ## Still open
 
-- What the faded second value is (model virtual +0x28; Inferred: a
-  shadow or level of detail).
+- What 0x8244C2B8 makes (it asks for the fade).
 - What the four `PopTuning_Read` values tune, and the cycle slots 10,
   14, 16, 20.
 - Which hardpoint tables (0x820BB2F8) the five dynamic road kinds use.
