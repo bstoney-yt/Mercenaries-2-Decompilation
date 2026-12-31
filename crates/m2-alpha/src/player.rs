@@ -1602,6 +1602,11 @@ impl Player {
             .unwrap_or_default()
     }
 
+    /// Whether she is in a jump: its take-off, the air or its landing.
+    pub fn in_jump(&self) -> bool {
+        self.leap != Leap::No
+    }
+
     /// Whether she is free to bash: not throwing, bashing or in a jump.
     pub fn can_bash(&self) -> bool {
         self.throwing.is_none() && self.bashing.is_none() && self.leap == Leap::No

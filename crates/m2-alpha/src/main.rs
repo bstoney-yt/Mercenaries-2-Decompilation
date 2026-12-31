@@ -111,6 +111,7 @@ mod homing;
 mod input;
 mod jobs;
 mod jump_check;
+mod jump_fire_check;
 mod keytable;
 mod knockdown_check;
 mod ladders;
@@ -683,6 +684,8 @@ struct Options {
     passers_by_check: bool,
     /// `--walk-check`: steps lost with the stick held ([`walk_check`]).
     walk_check: bool,
+    /// `--jump-fire-check` ([`jump_fire_check`]).
+    jump_fire_check: bool,
     /// `--knock-nearest <s>` with `--screenshot` on foot: that many
     /// seconds in, she is put 1.2 m from the nearest person, facing
     /// them, and bashes them a fifth of a second after; then each second
@@ -1745,6 +1748,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--drown-check" => o.drown_check = true,
             "--passers-by-check" => o.passers_by_check = true,
             "--walk-check" => o.walk_check = true,
+            "--jump-fire-check" => o.jump_fire_check = true,
             "--walk-seconds" => o.walk_seconds = Some(value()?.parse()?),
             "--part-destroy-check" => {
                 o.part_destroy_check = true;
@@ -4622,6 +4626,16 @@ fn screenshot_scene(
     } else if options.jump_check && game.on_foot && game.scene.player.is_some() {
         let mut i = 0u32;
         jump_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
+    } else if options.jump_fire_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        jump_fire_check::run(&mut game, tick, |game, intent| {
             game.step(intent, tick);
             i += 1;
             if i.is_multiple_of(30) {
