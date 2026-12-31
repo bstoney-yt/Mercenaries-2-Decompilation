@@ -90,9 +90,13 @@ fires only with one of its crew at that seat (`manned` in `combat.rs`,
   is one gun with one clip, even if a record links another to it. No vehicle of
   the 360's records is affected (**recovered data**, read 2026-12-31): every
   linked chain of the 41 templates is the driver's own. 30 are helicopters,
-  whose drivers fire their mounts, linked ones together. 11 are boats, whose
-  slowest linked weapon fires 200 or 450 shots a minute, so the port gives them
-  no cannon (its own limit is 120, `VehicleSpec::cannon`) and they fire their
+  whose drivers fire their mounts, linked ones together. 11 are boats. The
+  port's own cannon rule looks at the slowest of all the weapons a vehicle
+  mounts, linked or not, and its limit is 120 shots a minute
+  (`VehicleSpec::cannon`). On 7 of the boats (`RIB36 (VZ Driver)`, `omen` and
+  others) that is the `Mounted Grenade Launcher` at 200, which is not linked; on
+  the other 4 (`patrol boat (vz)` and others) every weapon fires 450, as the
+  linked guns of all 11 do. So the port gives them no cannon and they fire their
   mounts too. The PC's records were not read.
 - **Invented:** the port's own tilt-rotor has its missiles alternate and its
   guns linked, as the game's helicopters do.
