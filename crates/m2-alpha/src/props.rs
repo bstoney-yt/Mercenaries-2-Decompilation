@@ -1382,6 +1382,26 @@ impl Props {
         m.gpu.hardpoints = Arc::new(vec![(1, Mat4::IDENTITY), hardpoint]);
     }
 
+    /// Tests: `entity` shown at `at` with a model that draws something, its
+    /// box `half` to each side.
+    #[cfg(test)]
+    pub(crate) fn show_drawn_for_test(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        entity: u32,
+        at: Vec3,
+        half: f32,
+    ) {
+        self.show_for_test(entity, at);
+        let model = self.shown[&entity].model;
+        let Some(Some(m)) = self.models.get_mut(&model) else {
+            unreachable!()
+        };
+        let cpu = m2_engine::osprey::model();
+        m.gpu = GpuModel::upload(backend, &mut MaterialCache::new(), &cpu).unwrap();
+        m.gpu.bounds = (Vec3::splat(-half), Vec3::splat(half));
+    }
+
     /// Tests: `entity` is one of `template`.
     #[cfg(test)]
     pub(crate) fn retemplate_for_test(&mut self, entity: u32, template: u32) {
@@ -5333,6 +5353,23 @@ mod tests {
             let all = (&Frustum::everything(), &Casters::none());
             props.linked_weapons(physics, &arms, at, all, 200.0)
         };
+        // Out of view beside it, it is drawn where its shadow falls in.
+        let mut v = m2_render::View::perspective(
+            at + Vec3::new(20.0, 2.0, 10.0),
+            Vec3::NEG_Z,
+            1.0,
+            1.0,
+            0.1,
+            500.0,
+        );
+        for (sun, drawn) in [(1.0, 1), (-1.0, 0)] {
+            v.lighting.sun_direction = Vec3::new(sun, -1.0, 0.0);
+            let look = Frustum::from_view_proj(v.projection * v.view);
+            assert!(!look.sees(at, 2.0));
+            let look = (&look, &Casters::of(&v, at.y));
+            let found = props.linked_weapons(&physics, &arms, v.eye(), look, 200.0);
+            assert_eq!(found.len(), drawn, "the light going {sun} in x");
+        }
         // Nobody at it; the crate has none, the far one is out of reach.
         let place = Mat4::from_translation(at);
         assert_eq!(seen(&props, &physics), [(1, 0, 0xbb03, place * up)]);

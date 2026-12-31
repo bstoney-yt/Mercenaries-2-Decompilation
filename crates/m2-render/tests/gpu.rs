@@ -1221,6 +1221,54 @@ fn draws_out_of_view_only_cast_and_the_picture_stays() {
     assert_eq!(s0, s1, "every caster still casts");
 }
 
+/// As the camera turns past them in small steps, drawing what is seen and
+/// what [`Casters`] takes gives the picture that drawing everything gives,
+/// to the byte; what is seen alone loses shadows that are in view (playtest
+/// item 35).
+#[test]
+fn turning_past_what_casts_into_view_keeps_its_shadow() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    b.set_material(MaterialId(1), &MaterialDesc::default())
+        .unwrap();
+    let flat = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let ground = Mat4::from_scale(Vec3::splat(60.0)) * flat;
+    // Slabs 6 m up all round, each 2 m to a side.
+    let slabs: Vec<Vec3> = (0..24)
+        .map(|k| {
+            let (s, c) = (k as f32 / 24.0 * std::f32::consts::TAU).sin_cos();
+            Vec3::new(c * 12.0, 6.0, s * 12.0)
+        })
+        .collect();
+    let radius = 2f32.sqrt();
+    let (mut lost, mut left_out) = (0, 0);
+    for step in 0..36 {
+        let (s, c) = (step as f32 * 10f32.to_radians()).sin_cos();
+        let ahead = Vec3::new(c, -0.3, s);
+        let mut v = View::perspective(Vec3::Y * 2.0, ahead, 1.0, 1.0, 0.1, 200.0);
+        v.lighting.sun_direction = Vec3::new(1.0, -0.8, 0.3);
+        let seen = Frustum::from_view_proj(v.projection * v.view);
+        let casters = Casters::of(&v, 0.0);
+        let mut frame = |takes: &dyn Fn(Vec3) -> bool| {
+            b.begin_frame(&v).unwrap();
+            b.draw(&draw(vb, ib, 1, ground)).unwrap();
+            for &at in slabs.iter().filter(|&&at| takes(at)) {
+                let slab = Mat4::from_translation(at) * flat;
+                b.draw(&draw(vb, ib, 1, slab)).unwrap();
+            }
+            b.end_frame().unwrap();
+            b.read_pixels().unwrap()
+        };
+        let takes = |at: Vec3| seen.sees(at, radius) || casters.reach(at, radius);
+        let all = frame(&|_| true);
+        assert!(all == frame(&takes), "step {step}: the pictures differ");
+        lost += usize::from(all != frame(&|at| seen.sees(at, radius)));
+        left_out += slabs.iter().filter(|&&at| !takes(at)).count();
+    }
+    assert!(lost > 5, "what is seen alone lost shadows in {lost} views");
+    assert!(left_out > 100, "only {left_out} were left out");
+}
+
 #[test]
 fn exposure_grade_and_bloom_finish_the_frame() {
     let Some(mut b) = backend() else { return };
@@ -1839,6 +1887,132 @@ fn post_cost_at_1440p() {
             );
         } else {
             eprintln!("no GPU timestamps");
+        }
+    }
+}
+
+/// What drawing the casters out of view costs, in a made-up town of evenly
+/// strewn blocks and props, the camera turning in its middle (`cargo test
+/// -p m2-render --features wgpu --release --test gpu -- --ignored
+/// casters_cost --nocapture`).
+#[test]
+#[ignore = "a timing, run by hand"]
+fn casters_cost_at_1080p() {
+    let _turn = GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Ok(mut b) = WgpuBackend::headless(1920, 1080) else {
+        eprintln!("no GPU");
+        return;
+    };
+    eprintln!("adapter: {:?}", b.adapter_summary());
+    let (vb, ib) = quad(&mut b);
+    // A patch of 512 triangles for everything that stands.
+    const N: u16 = 16;
+    let layout = VertexLayout::packed(&[
+        (VertexSemantic::Position, VertexFormat::Float3),
+        (VertexSemantic::Normal, VertexFormat::Float3),
+        (VertexSemantic::TexCoord(0), VertexFormat::Float2),
+    ])
+    .unwrap();
+    let vertices: Vec<f32> = (0..=N)
+        .flat_map(|y| (0..=N).map(move |x| (x, y)))
+        .flat_map(|(x, y)| {
+            let (u, v) = (f32::from(x) / f32::from(N), f32::from(y) / f32::from(N));
+            let (x, y) = (u * 2.0 - 1.0, 1.0 - v * 2.0);
+            [x, y, (x * 9.0).sin() * 0.3, 0.0, 0.0, -1.0, u, v]
+        })
+        .collect();
+    let desc = VertexBufferDesc {
+        layout,
+        vertex_count: u32::from(N + 1) * u32::from(N + 1),
+        usage: BufferUsage::Static,
+    };
+    let patch = (b.create_vertex_buffer(&desc, Some(bytemuck_bytes(&vertices)))).unwrap();
+    let indices: Vec<u8> = (0..N)
+        .flat_map(|y| (0..N).map(move |x| y * (N + 1) + x))
+        .flat_map(|i| [i, i + 1, i + N + 2, i, i + N + 2, i + N + 1])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let desc = IndexBufferDesc {
+        format: IndexFormat::U16,
+        index_count: u32::from(N) * u32::from(N) * 6,
+        usage: BufferUsage::Static,
+    };
+    let patch_indices = b.create_index_buffer(&desc, Some(&indices)).unwrap();
+    b.set_material(MaterialId(1), &MaterialDesc::default())
+        .unwrap();
+    let flat = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let ground = Mat4::from_scale(Vec3::splat(900.0)) * flat;
+    // One thing every 12 m out to 600 m: each sixth a block 14 m high in
+    // four draws, seen to the end, the rest 2 m props seen for 240 m.
+    let things: Vec<(Vec3, f32, u32)> = (-50..=50)
+        .flat_map(|x| (-50..=50).map(move |z| (x, z)))
+        .filter(|&(x, z)| (x, z) != (0, 0))
+        .map(|(x, z)| {
+            let block = (x + 3 * z) % 6 == 0;
+            let (half, draws) = if block { (7.0, 4) } else { (1.0, 1) };
+            let at = Vec3::new(x as f32 * 12.0, half, z as f32 * 12.0);
+            (at, half, draws)
+        })
+        .filter(|&(at, half, _)| at.length() <= if half > 2.0 { 600.0 } else { 240.0 })
+        .collect();
+    for (sun, slope) in [("high", -1.0), ("low", -0.25)] {
+        for casting in [false, true, false, true] {
+            let mut cpu = 0.0;
+            let _ = (b.take_gpu_times(), b.take_draw_work());
+            const FRAMES: u32 = 180;
+            for i in 0..FRAMES {
+                let turn = i as f32 / FRAMES as f32 * std::f32::consts::TAU;
+                let ahead = Vec3::new(turn.sin(), -0.05, turn.cos());
+                let eye = Vec3::Y * 3.0;
+                let mut v = View::perspective(eye, ahead, 1.0, 16.0 / 9.0, 0.1, 2000.0);
+                v.lighting.sun_direction = Vec3::new(1.0, slope, 0.4);
+                let started = std::time::Instant::now();
+                let seen = Frustum::from_view_proj(v.projection * v.view);
+                let casters = if casting {
+                    Casters::of(&v, 0.0)
+                } else {
+                    Casters::none()
+                };
+                b.begin_frame(&v).unwrap();
+                b.draw(&draw(vb, ib, 1, ground)).unwrap();
+                for &(at, half, draws) in &things {
+                    let radius = half * 1.75;
+                    if !seen.sees(at, radius) && !casters.reach(at, radius) {
+                        continue;
+                    }
+                    for k in 0..draws {
+                        let side = Mat4::from_rotation_y(k as f32 * 1.6);
+                        let world =
+                            Mat4::from_translation(at) * side * Mat4::from_scale(Vec3::splat(half));
+                        let mut call = draw(patch, patch_indices, 1, world);
+                        if let Geometry::Indexed { count, .. } = &mut call.geometry {
+                            *count = u32::from(N) * u32::from(N) * 6;
+                        }
+                        b.draw(&call).unwrap();
+                    }
+                }
+                b.end_frame().unwrap();
+                cpu += started.elapsed().as_secs_f64() * 1000.0;
+                b.wait_for_frame_before_last().unwrap();
+            }
+            b.read_pixels().unwrap();
+            let work = b.take_draw_work();
+            let Some(t) = b.take_gpu_times() else {
+                eprintln!("no GPU timestamps");
+                return;
+            };
+            let frames = f64::from(t.frames.max(1));
+            eprintln!(
+                "sun {sun}, casters out of view {}: GPU {:.2} ms a frame, {:.2} of it shadows; CPU {:.2} ms; {} draws into the shadow maps, {} into the world",
+                if casting { "drawn" } else { "left out" },
+                t.per_frame(),
+                t.stages[0] / frames,
+                cpu / f64::from(FRAMES),
+                work.passes[0].draws / work.frames.max(1),
+                work.passes[2].draws / work.frames.max(1),
+            );
         }
     }
 }
