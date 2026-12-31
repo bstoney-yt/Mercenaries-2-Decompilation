@@ -586,6 +586,7 @@ impl Assaults {
                         throttle: t.throttle,
                         steer: t.steer,
                         brake: false,
+                        foot_brake: 0.0,
                         parked: false,
                     },
                 );
@@ -1131,6 +1132,7 @@ impl Pursuers {
                         throttle: b.throttle,
                         steer: b.steer,
                         brake: false,
+                        foot_brake: 0.0,
                         parked: false,
                     },
                 );
@@ -1200,6 +1202,7 @@ impl Pursuers {
                         throttle: t.throttle,
                         steer: t.steer,
                         brake: false,
+                        foot_brake: 0.0,
                         parked: false,
                     },
                 );

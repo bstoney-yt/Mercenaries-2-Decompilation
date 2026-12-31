@@ -21040,6 +21040,7 @@ fn gravity_check(game: &Game) {
                 Vec3::new(0.0, ledge + spec.ride_height() + 0.5, -200.0),
                 0.0,
             );
+            p.set_player_aboard(id, true);
             let full = VehicleControls {
                 throttle: 1.0,
                 ..VehicleControls::default()

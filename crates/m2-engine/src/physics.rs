@@ -2819,7 +2819,13 @@ pub struct VehicleId(usize);
 pub struct VehicleControls {
     pub throttle: f32,
     pub steer: f32,
+    /// The handbrake.
     pub brake: bool,
+    /// How hard its brake is held, 0 to 1, where its driver sends that
+    /// beside the throttle (the 360's message 0x55B8E0A1); a driver who
+    /// brakes with the throttle back leaves it 0. Only the push of a car no
+    /// player is aboard goes by it ([`UNRIDDEN_BRAKE`]).
+    pub foot_brake: f32,
     /// Nobody at the wheel: it brakes to a stop (gently while it still
     /// rolls fast) and then holds, even on a hill. A tank instead rolls on
     /// its tracks' grip with no throttle until its body sleeps ([`Rest`]).
@@ -8934,7 +8940,7 @@ impl Physics {
                 // nothing in the car code.
                 let ease = max_speed_fade(v.top, level);
                 if !v.player_aboard {
-                    if pressed < UNRIDDEN_BRAKE {
+                    if pressed.max(controls.foot_brake) < UNRIDDEN_BRAKE {
                         v.unridden = UNRIDDEN_PUSH * torque * ease;
                     }
                 } else if gb.clutch < 0.0 && !controls.brake {
@@ -16341,6 +16347,7 @@ mod tests {
             VehicleControls {
                 throttle,
                 brake,
+                foot_brake: 0.0,
                 steer,
                 parked: throttle == 0.0 && !brake,
             },
@@ -19389,6 +19396,7 @@ mod tests {
         throttle: 1.0,
         steer: 0.0,
         brake: false,
+        foot_brake: 0.0,
         parked: false,
     };
 
@@ -19465,6 +19473,17 @@ mod tests {
         assert!(braked(0.89) < -0.5, "{}", braked(0.89));
         assert_eq!(braked(0.9), 0.0);
         assert_eq!(braked(1.0), 0.0);
+        // Sent beside an open throttle, as road traffic's drivers do.
+        let sent = |foot_brake: f32| {
+            let asked = VehicleControls {
+                foot_brake,
+                brake: true,
+                ..FLAT_OUT
+            };
+            engine_push(&spec, false, asked, |_, _| {}).0.z / DT
+        };
+        assert!(sent(0.89) > 5.0, "{}", sent(0.89));
+        assert_eq!(sent(0.9), 0.0);
     }
 
     // With half its wheels on the ground it is pushed, with fewer not

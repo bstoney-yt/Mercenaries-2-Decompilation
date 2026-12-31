@@ -816,6 +816,7 @@ impl Traffic {
                         throttle: ((want - speed) * 0.1).clamp(-1.0, 1.0),
                         steer: (off * 10.0 / std::f32::consts::PI).clamp(-1.0, 1.0),
                         brake: false,
+                        foot_brake: 0.0,
                         parked: false,
                     },
                 );

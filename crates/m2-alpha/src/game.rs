@@ -2219,6 +2219,7 @@ impl Game {
                             // Wheels turned the positive way steer left.
                             steer,
                             brake: intent.hold_jump,
+                            foot_brake: 0.0,
                             parked: false,
                         },
                     );

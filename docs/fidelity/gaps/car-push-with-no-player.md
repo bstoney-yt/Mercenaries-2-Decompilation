@@ -48,6 +48,17 @@ and a car that stands empty, whose engine only drags. The switch is
 `Physics::set_player_aboard`, told each tick. A car with a player aboard, as
 driver or passenger, keeps the wheel drive as it was.
 
+The brake the gate reads is the stick held against the gear, or the amount a
+driver sends beside the throttle (`VehicleControls::foot_brake`). Road traffic
+sends that: for a car close ahead its reactions 1, 2 and 5 hold the brake at 1
+(Recovered code: message 0x55B8E0A1, for 2 at 0x822AB358 and for 5 at
+0x822AB488 by 0x822D3148; for 1 see [ai-driving.md](../ai-driving.md)).
+How such a car is stopped is as before, by the port's handbrake.
+
+The examples `drivetest`, `handlingtest`, `steertest` and `biketest` and the
+drive off a ledge in `--gravity-check` measure her vehicle, so they say she is
+aboard, which also shapes her steering and steadies it.
+
 A light car gathers speed more slowly than before, a heavy one faster: the
 push no longer goes by the car's weight.
 
@@ -57,13 +68,15 @@ Headless: our `Traffic::drive`, driver and physics on the trucks' own patrol
 points, on flat ground with no other vehicles, 60 steps a second. The truck
 has 7,000 kg, its own body box, 0.42 m wheels and a torque split of 0.5.
 
-| Truck | Before | Now | Original (6 rides in Xenia, mean) |
+| Truck | Before | Now | Original (mean of 6 rides) |
 |---|---|---|---|
 | Target02, 2 minutes | 840 m | 909 m | 906 m |
 | Target03, 2 minutes | 833 m | 912 m | 910 m |
 | Target04, 44 s | 289 m | 330 m | 337 m |
 
-The original's rides had the real ground and traffic, so this shows the size
+The original's figures are recorded Xenia rides, from the comparison service's
+report `20261229-103503-pr1897-pair-1529` (scene `trucks-oilcon002`; the build
+it set beside them was our 8ddf01d3). They had the real ground and traffic, so this shows the size
 of the change, not a match in the game.
 
 ## Open
@@ -78,9 +91,14 @@ of the change, not a match in the game.
 - **The player's push and the PIT timer.** The port holds the player's push
   too while that timer runs. No read of the timer was found in 0x8219C7A8.
   Not changed.
-- The examples `drivetest`, `handlingtest`, `steertest` and `biketest` tell
-  the physics of no player aboard, so they now measure an empty car's push.
-  The numbers in the notes from them are the wheel drive's.
+
+- Road traffic can still jam at a junction by chance. In the headless pair of
+  one-way roads (`round_the_one_way_pair`, seeds 1 to 100, 2 minutes) one car
+  or more stood at the end for 4 seeds with the old push and 2 with this one.
+  `traffic_at_a_junction_of_one_way_roads_keeps_moving` asked for none in its
+  eight seeds and now allows one (its fifth jams). It no longer tells the
+  old one-way rules from the new: with those put back no seed of 40 jams, with
+  the old push as with this. That was so before this change.
 
 ## Verification
 
@@ -91,7 +109,8 @@ In `physics.rs`:
 `a_car_with_under_half_its_wheels_down_has_no_push_with_no_player`,
 `a_struck_car_has_no_push_with_no_player_till_its_timer_is_out`,
 `a_push_with_no_player_fades_by_max_speed_and_slope`. In `traffic.rs`:
-`a_truck_on_its_patrol_gathers_speed_by_its_engines_own_push`.
+`a_truck_on_its_patrol_gathers_speed_by_its_engines_own_push`. In
+`roads.rs`: `a_car_braking_for_one_ahead_gets_no_push_as_it_rolls_back`.
 
 In play: watch the trucks in OilCon002's hostage part, watch road traffic and
 a pursuit, and drive a car, which must feel as before.
