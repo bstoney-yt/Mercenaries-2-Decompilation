@@ -714,6 +714,10 @@ const KEEP_PICKUP_BY: f32 = 2.0;
 /// A vehicle she goes for and hasn't got into in this long (seconds) is
 /// left. Invented.
 const BOARD_FOR: f32 = 90.0;
+/// A way on foot to a parked vehicle's door that ends farther short of it
+/// than this (metres, flat) doesn't get there: the vehicle itself can stand
+/// on the last cells ([`FOOT_CELL`]). Invented.
+const DOOR_SHORT: f32 = 5.0;
 const OPEN_FROM: f32 = 0.9;
 const OPEN_FACING: f32 = 0.2;
 const OPEN_FOR: f32 = 45.0;
@@ -3502,7 +3506,9 @@ impl Autoplay {
                 && worth_a_ride(here, at)
                 && game.combat.manned.is_none()
                 && self.gun_by(game, here, m.target, at).is_none()
-                && let Some(i) = self.ride_near(game, here, &live)
+                && let Some(i) = self
+                    .ride_near(game, here, &live)
+                    .or_else(|| self.ride_for(game, here, at, &live))
             {
                 return Some((
                     Goal::Board(i),
@@ -3749,7 +3755,9 @@ impl Autoplay {
         let m = nearest(places, here)?;
         if driving.is_none() {
             if worth_a_ride(here, m.at)
-                && let Some(i) = self.ride_near(game, here, &live)
+                && let Some(i) = self
+                    .ride_near(game, here, &live)
+                    .or_else(|| self.ride_for(game, here, m.at, &live))
             {
                 return Some((
                     Goal::Board(i),
@@ -3884,7 +3892,12 @@ impl Autoplay {
     /// the next leg), else hers from before or another of theirs.
     fn ride_near(&self, game: &Game, here: Vec3, live: &[&Mark]) -> Option<usize> {
         let vehicles = &game.scene.vehicles;
-        let near = |i: usize, within: f32| self.may_ride(game, i, here, within, live);
+        // Set out for one the map parked, and someone else drove it off: not
+        // kept to.
+        let near = |i: usize, within: f32| {
+            (self.ridden.contains(&i) || takeable(game, i))
+                && self.may_ride(game, i, here, within, live)
+        };
         // The one she set out for while it is still close (round 6 turned
         // from vehicle to vehicle of the Chinese camp as she passed them).
         if let Some(Goal::Board(i)) = self.goal
@@ -4025,7 +4038,7 @@ impl Autoplay {
         let fit = |i: usize| -> Option<f32> {
             let v = vehicles.get(i)?;
             let stands = vehicle_at(game, i)?.w_axis.truncate();
-            (v.guid.is_some()
+            (takeable(game, i)
                 && v.crew.is_empty()
                 && !self.stalled_rides.contains(&i)
                 // Goods on it are for somewhere else.
@@ -6651,6 +6664,25 @@ impl Autoplay {
             |d| m.transform_point3(d),
         );
         let here = p.character.position;
+        // One the map parked is no more hers than the next: with no way to
+        // it on foot, or a storey over or under her at its door, she leaves
+        // it at once, not after hopping over the wall.
+        let off_level = (door - here).with_y(0.0).length() < door_reach(spec)
+            && (door.y - here.y).abs() > UNDER_BY;
+        let no_way = (self.way.as_ref()).is_some_and(|w| !w.driving && no_way_to(&w.route, door));
+        if game.scene.vehicles[i].guid.is_none()
+            && !self.left_rides.contains(&i)
+            && (off_level || no_way)
+        {
+            eprintln!(
+                "autoplay {:.1} s: no way on foot to the parked {} at {door:.0}: left",
+                self.clock, spec.label
+            );
+            self.left_rides.push(i);
+            self.goal = None;
+            self.way = None;
+            return Intent::default();
+        }
         // On its side or its roof the game offers no way in: a blow turns
         // it back up first (ChiCon009 on the 12-15 nightly: 570 s at the
         // door of an ambulance lying on its side).
@@ -8426,6 +8458,31 @@ fn hop_after(afloat: bool, near: bool, racing: bool) -> f32 {
         after = after.min(RACE_HOP_AFTER);
     }
     after
+}
+
+/// Whether vehicle `i` is one to look for a ride among: the scripts' own (by
+/// its guid, crewed or not), or one the map or its spawners parked, which has
+/// a spot and no guid, standing empty. Not the island's traffic or a
+/// pursuit's car, which the port may drive with no crew listed
+/// ([`Game::engine_running`]). Bot behaviour, not the game's: the use key
+/// asks for no guid ([`crate::game::can_get_into`]).
+fn takeable(game: &Game, i: usize) -> bool {
+    game.scene.vehicles.get(i).is_some_and(|v| {
+        v.guid.is_some()
+            || (v.crew.is_empty()
+                && (v.spec.tracked || v.spec.is_car())
+                && !game.engine_running(i, v)
+                && v.spot.is_some_and(|(e, ..)| !game.pursuers.owns(e)))
+    })
+}
+
+/// Whether `route`, planned to a vehicle's door at `door`, ends more than
+/// [`DOOR_SHORT`] from it, or found no step nearer to it at all.
+fn no_way_to(route: &Route, door: Vec3) -> bool {
+    let off = |p: Vec3| (p - door).with_y(0.0).length();
+    !route.reaches
+        && off(route.goal) <= REPLAN_MOVED
+        && (route.points.last()).is_none_or(|&end| end == route.goal || off(end) > DOOR_SHORT)
 }
 
 fn vehicle_at(game: &Game, i: usize) -> Option<Mat4> {
@@ -11200,6 +11257,214 @@ mod tests {
         assert_eq!(game.scene.vehicles.len(), 1);
         auto.step(&mut game, &marks, &[], &[], 1.0 / 60.0);
         assert_eq!(auto.goal, Some(Goal::Board(0)));
+    }
+
+    /// One the map or one of its spawners parked: a spot and no guid.
+    fn a_parked_car(entity: u32, at: Vec3) -> crate::scene::ParkedVehicle {
+        crate::scene::ParkedVehicle {
+            guid: None,
+            ..an_empty_car(entity, at)
+        }
+    }
+
+    /// Her goal on foot with a parked car 27 m off and a mark `kind` at
+    /// `off`, `with` done to them first.
+    fn goal_by_a_parked_car(
+        kind: &str,
+        off: f32,
+        with: &dyn Fn(&mut Game, &mut Autoplay),
+    ) -> Option<Goal> {
+        let mut game = on_foot_among(Vec::new());
+        (game.scene.vehicles).push(a_parked_car(0x82, Vec3::X * 27.0));
+        let mut auto = Autoplay::default();
+        with(&mut game, &mut auto);
+        auto.step(&mut game, &[a_mark(kind, off)], &[], &[], 1.0 / 60.0);
+        auto.goal
+    }
+
+    /// OilCon001 and ten more on the 12-28 nightly, on made-up places: she
+    /// walked kilometres past empty cars the map had parked, as they have no
+    /// guid. Bot behaviour, not the game's.
+    #[test]
+    fn a_parked_car_is_taken_to_a_far_outpost() {
+        let goal = |off| goal_by_a_parked_car("outpost", off, &|_, _| ());
+        assert_eq!(goal(1600.0), Some(Goal::Board(0)));
+        assert!(matches!(goal(RIDE_FOR - 5.0), Some(Goal::Reach { .. })));
+    }
+
+    /// The same, for a place to get to.
+    #[test]
+    fn a_parked_car_is_taken_to_a_far_place() {
+        let goal = |off| goal_by_a_parked_car("objective", off, &|_, _| ());
+        assert_eq!(goal(1600.0), Some(Goal::Board(0)));
+        assert!(matches!(goal(RIDE_FOR - 5.0), Some(Goal::Reach { .. })));
+    }
+
+    /// The same, for a thing to blow up.
+    #[test]
+    fn a_parked_car_is_taken_to_a_far_thing_to_blow_up() {
+        let goal = |off| goal_by_a_parked_car("destroy", off, &|_, _| ());
+        assert_eq!(goal(1600.0), Some(Goal::Board(0)));
+        assert!(matches!(goal(RIDE_FOR - 5.0), Some(Goal::Blast { .. })));
+    }
+
+    /// Wrecked, crewed (its driver or a passenger alone), no car at all, one
+    /// she gave up, a pursuit's, or a spawner's on its path with no crew
+    /// listed: she walks. Set out for and then got into by another, it is
+    /// let go.
+    #[test]
+    fn a_parked_car_no_player_could_take_is_passed_by() {
+        type With<'a> = &'a dyn Fn(&mut Game, &mut Autoplay);
+        let crewed = |g: &mut Game, seat: &str| {
+            g.scene.vehicles[0].crew = vec![(seat.into(), "Someone".into())];
+        };
+        let cases: [(&str, With<'_>); 10] = [
+            ("wrecked", &|g, _| g.scene.vehicles[0].wrecked = true),
+            ("driven", &|g, _| crewed(g, "seat_driver")),
+            ("a passenger in it", &|g, _| crewed(g, "seat_passenger")),
+            ("driven off", &|g, a| {
+                crewed(g, "seat_driver");
+                a.goal = Some(Goal::Board(0));
+            }),
+            ("got into by a passenger", &|g, a| {
+                crewed(g, "seat_passenger");
+                a.goal = Some(Goal::Board(0));
+            }),
+            ("a boat", &|g, _| {
+                g.scene.vehicles[0].spec.kind = "boat".into()
+            }),
+            ("no wheels", &|g, _| {
+                g.scene.vehicles[0].spec.tracked = false;
+                g.scene.vehicles[0].spec.wheels.clear();
+            }),
+            ("given up", &|_, a| a.left_rides.push(0)),
+            ("a pursuit's", &|g, _| {
+                let arrival = m2_engine::road_ring::Arrival {
+                    at: Vec3::ZERO,
+                    facing: Vec3::Z,
+                    velocity: Vec3::ZERO,
+                };
+                let kind = crate::pursuers::Kind::Car;
+                let e = g.pursuers.send(kind, "Vza", "x".into(), arrival);
+                g.scene.vehicles[0].spot = Some((e, Vec3::X * 27.0, 0.0));
+            }),
+            ("on a spawner's path", &|g, _| {
+                on_a_spawners_path(g, 0x82);
+                assert!(g.traffic.patrols(&g.scene.vehicles[0]));
+            }),
+        ];
+        for kind in ["outpost", "objective", "destroy"] {
+            for (what, with) in cases {
+                let goal = goal_by_a_parked_car(kind, 1600.0, with);
+                assert!(
+                    matches!(goal, Some(Goal::Reach { .. } | Goal::Blast { .. })),
+                    "{what}, to a {kind}: {goal:?}"
+                );
+            }
+        }
+    }
+
+    /// Makes `entity` a traffic spawner whose vehicles drive a path.
+    fn on_a_spawners_path(game: &mut Game, entity: u32) {
+        let mut index = m2_engine::WorldIndex::default();
+        index.traffic.push(m2_engine::world::TrafficPoint {
+            entity,
+            name: "Made-up spawner".into(),
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            layer: None,
+            static_layer: false,
+            spawner: m2_engine::population::Spawner {
+                list: 0,
+                seconds_per_cycle: 5.0,
+                active_radius: 120.0,
+                kind: 0,
+                far: None,
+                path_count: 0,
+                path_spacing: 0.0,
+                looks: Default::default(),
+            },
+            vehicles: Vec::new(),
+            route: vec![Vec3::ZERO, Vec3::Z * 90.0],
+            haste: None,
+            owner_distance: 200.0,
+            placed: false,
+        });
+        // Read by the traffic, then away again: headless, a vehicle stands
+        // at its spot.
+        game.scene.world = Some(m2_engine::World::by_hand(index).unwrap());
+        game.scene.catalogue = Some(Default::default());
+        (game.traffic).spawn(&mut game.scene, Vec3::ZERO, |_| false, 1.0 / 60.0);
+        game.scene.world = None;
+    }
+
+    /// A parked car in a walled yard is left once no way on foot to it is
+    /// found, and she walks on; with a gate in the wall, or no wall, she
+    /// keeps to it. Bot behaviour, not the game's.
+    #[test]
+    fn a_parked_car_behind_a_wall_is_left() {
+        use m2_engine::CollisionShape;
+        const YARD: f32 = 15.0;
+        // `gate`: the metres open in the wall on the far side.
+        let goal = |walls: bool, gate: f32| {
+            let mut world = m2_engine::World::by_hand(Default::default()).unwrap();
+            world.physics = crate::npc::tests::ground();
+            let car = Vec3::Z * 60.0;
+            if walls {
+                let long = YARD - gate * 0.5;
+                for (key, half, at) in [
+                    (2, Vec3::new(YARD, 3.0, 0.5), Vec3::Z * -YARD),
+                    (3, Vec3::new(0.5, 3.0, YARD), Vec3::X * YARD),
+                    (4, Vec3::new(0.5, 3.0, YARD), Vec3::X * -YARD),
+                    (
+                        5,
+                        Vec3::new(long, 3.0, 0.5),
+                        Vec3::new(-gate * 0.5, 0.0, YARD),
+                    ),
+                ] {
+                    let shape = CollisionShape::cuboid(half);
+                    let key = StaticKey::Cell(key);
+                    (world.physics).add_static(key, &shape, car + at, Quat::IDENTITY);
+                }
+            }
+            let mut v = a_parked_car(0x82, car);
+            v.id = Some(world.physics.add_vehicle(&v.spec, car, 0.0));
+            world.physics.step(1.0 / 60.0);
+            let mut game = on_foot_among(Vec::new());
+            game.scene.vehicles.push(v);
+            game.scene.world = Some(world);
+            let mut auto = Autoplay::default();
+            let marks = [a_mark("objective", 190.0)];
+            auto.step(&mut game, &marks, &[], &[], 1.0 / 60.0);
+            assert_eq!(auto.goal, Some(Goal::Board(0)), "set out for it");
+            for _ in 0..3 {
+                auto.step(&mut game, &marks, &[], &[], 1.0 / 60.0);
+            }
+            auto.goal
+        };
+        let walled = goal(true, 0.0);
+        assert!(matches!(walled, Some(Goal::Reach { .. })), "{walled:?}");
+        assert_eq!(goal(true, 8.0), Some(Goal::Board(0)));
+        assert_eq!(goal(false, 0.0), Some(Goal::Board(0)));
+    }
+
+    /// Nor does she stand under one parked on a roof.
+    #[test]
+    fn a_parked_car_a_storey_over_her_is_left() {
+        let left = |up: f32| {
+            let mut game = on_foot_among(Vec::new());
+            // Her by its left side.
+            let at = game.focus().with_y(up) - Vec3::X * 2.3;
+            game.scene.vehicles.push(a_parked_car(0x82, at));
+            let mut auto = Autoplay::default();
+            let marks = [a_mark("outpost", 1600.0)];
+            for _ in 0..3 {
+                auto.step(&mut game, &marks, &[], &[], 1.0 / 60.0);
+            }
+            auto.left_rides == [0]
+        };
+        assert!(left(UNDER_BY + 5.0));
+        assert!(!left(0.0));
     }
 
     /// GurCon005 on the 12-28 nightly, on made-up places: 3 km on foot to a
