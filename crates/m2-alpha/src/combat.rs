@@ -1267,7 +1267,12 @@ impl WeaponModel {
         if loaded || self.round.is_empty() {
             self.model.draw(queue, at);
         } else {
-            self.model.draw_hiding(queue, at, &self.round);
+            // And without what its whole model hides.
+            let whole = self.model.hidden_as(false);
+            let hidden: Vec<bool> = (self.round.iter().enumerate())
+                .map(|(i, &r)| r || whole.get(i).copied().unwrap_or(false))
+                .collect();
+            self.model.draw_hiding(queue, at, &hidden);
         }
     }
 }
@@ -1299,6 +1304,8 @@ pub struct Arsenal {
     pub back: [Option<usize>; 2],
     pub spine: Option<usize>,
     pub neck: Option<usize>,
+    /// Each gun template's magazine's model ([`m2_engine::magazine::read`]).
+    pub magazines: std::collections::HashMap<u32, u32>,
 }
 
 impl Arsenal {
@@ -1488,13 +1495,14 @@ impl Arsenal {
     }
 
     /// The weapon model of hash `h`, if it is loaded.
-    fn of_model(&self, h: u32) -> Option<&WeaponModel> {
+    pub fn of_model(&self, h: u32) -> Option<&WeaponModel> {
         self.by_model.get(&h).or_else(|| {
             [
                 &self.rifle,
                 &self.carbine,
                 &self.bullpup,
                 &self.rpg,
+                &self.rocket,
                 &self.launcher,
             ]
             .into_iter()
@@ -4832,6 +4840,40 @@ impl Combat {
         self.changing.is_some()
     }
 
+    /// Her clips' events `posted` move the magazine of the gun in her
+    /// hands (`holding`: on foot, it is up), `dt` seconds on
+    /// ([`crate::magazine`]).
+    fn step_magazine(&mut self, f: &Field<'_>, posted: &[String], holding: bool, dt: f32) {
+        let (gun, r) = if self.weapon == Weapon::Rifle {
+            (&self.rifle, Some(self.rifle_rounds))
+        } else {
+            (&self.launcher, self.launcher_rounds)
+        };
+        let held = gun.template.filter(|_| holding && !self.designator);
+        let held = held.and_then(|template| {
+            Some(crate::magazine::Gun {
+                template,
+                magazine: *f.arsenal.magazines.get(&template)?,
+                full: r.is_some_and(|r| r.clip >= gun.clip.max(1) || (r.clip > 0 && r.stored == 0)),
+            })
+        });
+        let thrown = || {
+            let w = f.arsenal.of_gun(gun)?;
+            let (_, rig) = f.player.model.as_ref()?;
+            let at = f.arsenal.in_hand(
+                w,
+                f.player.model_matrix(),
+                &rig.posed().0,
+                (f.arsenal.hand, f.arsenal.attach),
+                rig.two_handed,
+            )?;
+            let velocity = f.player.character.velocity;
+            Some(crate::magazine::Falling::new(w.model.hash, at, velocity))
+        };
+        let reloading = f.player.reloading.is_some();
+        self.magazines.step(dt, held, reloading, posted, thrown);
+    }
+
     pub fn scope(&self) -> Option<m2_engine::binocular_camera::ZoomParams> {
         if self.scope_off {
             return None;
@@ -5874,6 +5916,7 @@ impl Combat {
             eprintln!("event: her reload is done ({posted:?})");
             self.clip_changed();
         }
+        self.step_magazine(f, &posted, on_foot && !f.player.holstered, dt);
         // `createexplosiveprop`: the explosive appears in her hand
         // ([`HeldItem`]); it stays there while she grabs, holds or throws,
         // and is gone once none of those is under way.
@@ -17353,6 +17396,89 @@ pub(crate) mod tests {
         }
         let hit = combat.struck.iter().find(|s| s.key == Some(key));
         hit.expect("the wall is struck").round
+    }
+
+    /// Her clip's events, read in the fight's own step, take the magazine
+    /// of the gun she holds out of it (it falls from where the gun is, at
+    /// her speed), put the new one in her left hand and then in the gun
+    /// (`Weapon_OnAnimEvent` 0x8227E8E0); a gun that links no magazine,
+    /// as a pistol, shows nothing of it.
+    #[test]
+    fn a_reloads_events_move_the_magazine_of_the_gun_she_holds() {
+        const GUN: u32 = 0x8000_0021;
+        const MODEL: u32 = 0xbb21;
+        for linked in [true, false] {
+            let mut rig = rig();
+            rig.skeleton = std::sync::Arc::new(Skeleton {
+                name_hashes: vec![RIGHT_HAND],
+                parents: vec![None],
+                rest: vec![m2_engine::anim::Local {
+                    translation: Vec3::Y,
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                }],
+                inverse_bind: vec![Mat4::IDENTITY],
+            });
+            let mut gun = crate::npc::tests::empty_model();
+            gun.hash = MODEL;
+            let mut arsenal = Arsenal::default();
+            arsenal.add_model(MODEL, gun, (Vec3::ZERO, None), None);
+            arsenal.hand = Some(0);
+            if linked {
+                arsenal.magazines.insert(GUN, 77);
+            }
+            let body = Some((crate::npc::tests::empty_model(), rig));
+            let mut player = Player::new(3.0, 5.0, 0.0, body);
+            player.landed = true;
+            player.reloading = Some((0, 0.1));
+            player.character.velocity = Vec3::X * 4.0;
+            let mut combat = Combat {
+                rifle: Rifle {
+                    template: Some(GUN),
+                    model_hash: Some(MODEL),
+                    ..Rifle::default()
+                },
+                ..Combat::default()
+            };
+            let mut physics = Physics::new();
+            let mut people = People::default();
+            let mut step = |event: &str| {
+                let (_, rig) = player.model.as_mut().unwrap();
+                rig.posted.push(event.to_owned());
+                let mut field = Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut [],
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                };
+                combat.step(&mut field, Trigger::default(), 1.0 / 60.0);
+                let m = &combat.magazines;
+                let shows = (m.is_out(Some(GUN)), m.in_hand(), m.falling().len());
+                (shows, m.falling().first().copied())
+            };
+            let (shows, fell) = step("weaponejectmag");
+            assert_eq!(shows, (linked, None, usize::from(linked)));
+            let from = Vec3::new(3.0, 1.0, 5.0);
+            if let Some(fell) = fell {
+                assert_eq!(fell.gun, MODEL);
+                let at = fell.at.w_axis.truncate();
+                assert!((at.with_y(1.0) - from).length() < 1e-3, "{at}");
+            }
+            let new = linked.then_some(77);
+            let (shows, fell) = step("weaponcreatemag");
+            assert_eq!(shows, (linked, new, usize::from(linked)));
+            if let Some(fell) = fell {
+                let went = fell.at.w_axis.x - from.x;
+                assert!((went - 4.0 / 60.0).abs() < 1e-3, "at her speed: {went}");
+            }
+            assert_eq!(
+                step("weapondestroymag").0,
+                (linked, None, usize::from(linked))
+            );
+            assert_eq!(step("weaponshowmag").0, (false, None, usize::from(linked)));
+        }
     }
 
     // 0x82296940: a shell's own damage falls by its `DamageDropoff` a metre

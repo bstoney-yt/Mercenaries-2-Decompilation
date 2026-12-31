@@ -503,6 +503,8 @@ pub struct Templates {
     pub animation_sets: HashMap<u32, (u32, u32)>,
     /// How air strikes' ordnance flies and what its blasts do.
     pub ordnance: crate::ordnance::Ordnance,
+    /// Each gun template's magazine's model ([`crate::magazine::read`]).
+    pub magazines: HashMap<u32, u32>,
     /// The effects each template shows, by id
     /// ([`crate::particles::template_effects`]).
     pub effects: HashMap<u32, Vec<u32>>,
@@ -1872,6 +1874,7 @@ impl Templates {
             social_use: crate::social_use::read(&db),
             animation_sets: crate::hijack::animation_sets(&db),
             ordnance: crate::ordnance::read(&db),
+            magazines: crate::magazine::read(&db),
             effects: crate::particles::template_effects(&db),
             effect_runs: crate::particles::template_runs(&db),
             lod_bands: crate::particles::lod_bands(&db),
