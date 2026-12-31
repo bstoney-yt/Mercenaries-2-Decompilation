@@ -16258,6 +16258,42 @@ pub(crate) mod tests {
         assert_eq!(pulls, left.map(|(shots, left)| (shots, Some(left))));
     }
 
+    // A tank gunner's linked pair, the first of which the driver's switch
+    // counts too: each still has its own clip, with places of their own or
+    // without. No vehicle of the 360's records has such a pair.
+    #[test]
+    fn a_tank_gunners_linked_guns_each_keep_their_own_clip() {
+        for places in [[Some(0), Some(1)], [None, None]] {
+            let mut tank = gunship(0.0);
+            let gunner = m2_assets::name_hash("seat_gunner");
+            let mut one = tank.spec.armed[0].clone();
+            (one.seat, one.weapon.clip) = (gunner, 3);
+            tank.spec = crate::npc::tests::tank(Default::default());
+            tank.spec.armed = places
+                .map(|node| m2_engine::weapons::Mounted {
+                    nodes: vec![node],
+                    ..one.clone()
+                })
+                .to_vec();
+            assert!(tank.spec.cannon());
+            let left = |v: &ParkedVehicle| {
+                let box_shows = v.seat_rounds(1, 0).map(|r| r.1);
+                (v.machine_gun().map(|r| r.1), box_shows)
+            };
+            assert_eq!(left(&tank), (Some(3), Some(6)), "{places:?}");
+            let guns: Vec<_> = (tank.coupled(gunner, 0).into_iter())
+                .map(|(m, twin)| (m.clone(), twin))
+                .collect();
+            let mut pull = || guns.iter().filter(|(m, k)| tank.take_round(m, *k)).count();
+            assert_eq!([(); 4].map(|()| pull()), [2, 2, 2, 0], "{places:?}");
+            assert_eq!(left(&tank), (Some(0), Some(0)), "{places:?}");
+            for (m, twin) in &guns {
+                tank.reload_mount(m, *twin);
+            }
+            assert_eq!(left(&tank), (Some(3), Some(6)), "{places:?}");
+        }
+    }
+
     // The AI's riders fire coupled weapons at the chain's rate, as she
     // does (0x82283A10 is everyone's): an army's crew at her, and her own
     // gunner at a foe, with two pods of two rockets a second each, fire one

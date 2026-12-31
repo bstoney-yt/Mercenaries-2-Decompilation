@@ -2661,6 +2661,21 @@ impl ParkedVehicle {
         }
     }
 
+    /// Whether mounted weapon `m`, number `twin` of those like it, is the
+    /// very gun [`Self::machine_gun`] counts: the same template at the same
+    /// nodes. One of its template elsewhere, or the next of a linked pair,
+    /// is a weapon object of its own on the 360, made with a clip of its own
+    /// (0x823F8D90).
+    fn is_machine_gun(&self, m: &m2_engine::weapons::Mounted, twin: usize) -> bool {
+        let round = m2_engine::weapons::Flight::Round;
+        let mut mounts = self.spec.armed.iter();
+        twin == 0
+            && self.machine_gun().is_some()
+            && mounts
+                .find(|o| o.weapon.flight() == round)
+                .is_some_and(|o| o.weapon.template == m.weapon.template && o.nodes == m.nodes)
+    }
+
     /// The rounds left in mounted weapon `m`, number `twin` of those like it
     /// ([`Self::coupled`]; 0 for one coupled to none like it): of the clips of every
     /// hardpoint it fires from ([`m2_engine::weapons::AiClip::size`]), as
@@ -2669,14 +2684,14 @@ impl ParkedVehicle {
     /// ([`m2_engine::weapons::counts_rounds`]). The gun the driver's switch
     /// fires beside a tank's cannon is one weapon with one clip whichever
     /// seat fires it (on the 360 it is one linked object), so it shares
-    /// [`Self::machine_gun`]'s count.
+    /// [`Self::machine_gun`]'s count ([`Self::is_machine_gun`]).
     pub fn rounds_of(&self, m: &m2_engine::weapons::Mounted, twin: usize) -> Option<u32> {
         let w = &m.weapon;
         if !m2_engine::weapons::counts_rounds(w) {
             return None;
         }
-        if let Some((mg, left)) = self.machine_gun()
-            && mg.template == w.template
+        if let Some((_, left)) = self.machine_gun()
+            && self.is_machine_gun(m, twin)
         {
             return Some(left);
         }
@@ -2701,7 +2716,7 @@ impl ParkedVehicle {
             Some(_) => {}
         }
         let template = m.weapon.template;
-        if (self.machine_gun()).is_some_and(|(mg, _)| mg.template == template) {
+        if self.is_machine_gun(m, twin) {
             self.mg_fired += 1;
         } else if let Some((.., n)) = (self.mount_fired.iter_mut())
             .find(|(t, nodes, k, _)| *t == template && *nodes == m.nodes && *k == twin)
@@ -2724,7 +2739,7 @@ impl ParkedVehicle {
     /// (0x8227F600). From samples: no vehicle's weapon has the -1.
     pub fn reload_mount(&mut self, m: &m2_engine::weapons::Mounted, twin: usize) {
         let template = m.weapon.template;
-        if (self.machine_gun()).is_some_and(|(mg, _)| mg.template == template) {
+        if self.is_machine_gun(m, twin) {
             self.mg_fired = 0;
         }
         (self.mount_fired)

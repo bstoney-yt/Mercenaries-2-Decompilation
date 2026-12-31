@@ -56,7 +56,14 @@ an alternating one (30 have both). No weapon of the 61 linked records is a homin
 
 Two linked guns of one template whose hardpoints a model lacks look the same;
 they are told apart by their order, so each still has its own clip
-(`ParkedVehicle::coupled`).
+(`ParkedVehicle::coupled`). On a vehicle with a cannon, the count of the machine gun beside
+it is that one gun's (`ParkedVehicle::is_machine_gun`), not every weapon's of its
+template, as each weapon is made with a clip of its own (0x823F8D90).
+
+Each linked gun plays its own shot, four at once on a Ka-29. In the 360 too
+each gun that fired posts its own message (0x82283A10, 0x82287110), and the sound
+system makes a sound event of each, from that weapon (0x8235EFA0, 0x82360FA8;
+**recovered code**). How many of them are then heard was not traced, nor compared.
 
 It holds for her, her gunners, crews and AI pilots. Enemy helicopters and boats
 with such weapons therefore hit harder than before too. A crew's weapon still
@@ -79,6 +86,14 @@ fires only with one of its crew at that seat (`manned` in `combat.rs`,
 - An AI crew's lock guides one missile a pull, so of a linked pair of homing
   launchers the second would fly unguided. No vehicle of the game's has such a
   pair (above).
+- The machine gun a driver's switch fires beside a cannon (`Combat::vehicle_fire`)
+  is one gun with one clip, even if a record links another to it. No vehicle of
+  the 360's records is affected (**recovered data**, read 2026-12-31): every
+  linked chain of the 41 templates is the driver's own. 30 are helicopters,
+  whose drivers fire their mounts, linked ones together. 11 are boats, whose
+  slowest linked weapon fires 200 or 450 shots a minute, so the port gives them
+  no cannon (its own limit is 120, `VehicleSpec::cannon`) and they fire their
+  mounts too. The PC's records were not read.
 - **Invented:** the port's own tilt-rotor has its missiles alternate and its
   guns linked, as the game's helicopters do.
 
@@ -99,6 +114,8 @@ of a vehicle's coupled guns was made or found.
 - `m2-alpha` `combat.rs`
   `linked_guns_without_hardpoints_each_keep_their_own_clip`: a clip each, dry
   and reloaded.
+- `m2-alpha` `combat.rs`
+  `a_tank_gunners_linked_guns_each_keep_their_own_clip`: the same beside a cannon.
 - `m2-alpha` `combat.rs`
   `ai_crews_and_her_gunners_fire_pods_in_turn_at_the_chains_rate`: an army's
   crew and her own gunner.
