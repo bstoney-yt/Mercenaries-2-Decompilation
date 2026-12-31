@@ -2524,12 +2524,14 @@ impl World {
     /// Queues terrain, scatter, sea and the placed models in range of
     /// `eye`. Call inside the backend's frame: scatter stores its instance
     /// transforms on it.
+    /// Placed models `casters` takes are queued out of `frustum` too.
     pub fn draw(
         &mut self,
         backend: &mut dyn RenderBackend,
         queue: &mut DrawQueue,
         eye: Vec3,
         frustum: &Frustum,
+        casters: &Casters,
     ) -> Result<(), BackendError> {
         let terrain = |t: &TerrainGpu, queue: &mut DrawQueue| {
             for &(first, count, material, translucent) in &t.ranges {
@@ -2658,10 +2660,11 @@ impl World {
                     if let Some(Slot::Ready(m)) = self.models.get(&o.model)
                         && d <= self.settings.reach(o, m.bounds)
                         && {
-                            // Out of view: not drawn.
+                            // Neither it nor its shadow in view: not drawn.
                             let (lo, hi) = m.bounds;
                             let centre = o.position + o.rotation * ((lo + hi) * 0.5);
-                            frustum.sees(centre, (hi - lo).length() * 0.5)
+                            let radius = (hi - lo).length() * 0.5;
+                            frustum.sees(centre, radius) || casters.reach(centre, radius)
                         }
                     {
                         let at = Mat4::from_rotation_translation(o.rotation, o.position);
@@ -4036,7 +4039,7 @@ pub fn sea_plane(
     Ok((vb, ib, material))
 }
 
-pub use m2_render::Frustum;
+pub use m2_render::{Casters, Frustum};
 
 /// The placed objects of models `models` (by `by_model`), in object
 /// order whatever order the models come in: a `HashMap`'s iteration
@@ -5307,7 +5310,8 @@ mod tests {
         let mut look = |world: &mut World, eye: Vec3, f: &Frustum| -> Vec<(Kind, String)> {
             backend.begin_frame(&Default::default()).unwrap();
             let mut queue = DrawQueue::default();
-            world.draw(&mut backend, &mut queue, eye, f).unwrap();
+            let none = Casters::none();
+            (world.draw(&mut backend, &mut queue, eye, f, &none)).unwrap();
             backend.end_frame().unwrap();
             (world.close_foliage(&materials, eye, f).into_iter())
                 .map(|c| (c.kind, c.line))
@@ -5433,7 +5437,8 @@ mod tests {
         backend.begin_frame(&Default::default()).unwrap();
         let mut queue = DrawQueue::default();
         let everything = Frustum::everything();
-        world.draw(backend, &mut queue, eye, &everything).unwrap();
+        let none = Casters::none();
+        (world.draw(backend, &mut queue, eye, &everything, &none)).unwrap();
         backend.end_frame().unwrap();
         (world.stood_in[0].clone(), world.stats.objects_drawn)
     }

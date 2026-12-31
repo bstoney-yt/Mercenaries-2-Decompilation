@@ -15,9 +15,9 @@ use m2_engine::model::MODEL_TEXTURE_WIDTH;
 use m2_engine::vehicle::{DRIVABLE, catalogue};
 use m2_engine::vehicle_damage::PartDamage;
 use m2_engine::{
-    Animator, AssetSource, BoundClip, Catalogue, CatalogueEntry, CpuModel, Frustum, Gait, GpuModel,
-    Install, Locomotion, MaterialCache, PersonModel, Pose, Skeleton, VehicleId, VehicleSpec, World,
-    WorldSettings,
+    Animator, AssetSource, BoundClip, Casters, Catalogue, CatalogueEntry, CpuModel, Frustum, Gait,
+    GpuModel, Install, Locomotion, MaterialCache, PersonModel, Pose, Skeleton, VehicleId,
+    VehicleSpec, World, WorldSettings,
 };
 use m2_math::glam::{Mat4, Quat, Vec3};
 use m2_render::{
@@ -236,6 +236,18 @@ const CUES_KEPT: usize = 16;
 /// The event queue's size (0x83209A20): more are dropped until it is
 /// read.
 const EVENTS_QUEUED: usize = 256;
+
+/// What out of view is drawn into the shadow maps: the rest is for
+/// [`crate::unseen_shadow_check`] to compare with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Casting {
+    /// As played.
+    Played,
+    /// Nothing: only what is seen casts.
+    Seen,
+    /// Everything within its reach.
+    Everything,
+}
 
 /// For `hero`: the name hashes of the clips in blocks everyone shares or
 /// in the hero's own group, and of those in the own group.
@@ -1985,6 +1997,8 @@ pub struct Scene {
     pub particles: Option<crate::particles::ParticleDraw>,
     /// The decals' draw ([`crate::decal_draw`]).
     pub decal_draw: Option<crate::decal_draw::DecalDraw>,
+    /// What out of view is drawn for its shadow.
+    pub casting: Casting,
     /// Draw no fire or smoke at all (`--no-fx`, to measure what they cover).
     pub hide_fx: bool,
     vehicle_loads: Option<Receiver<Loaded>>,
@@ -3265,6 +3279,7 @@ impl Scene {
             faces: HashMap::new(),
             places: Default::default(),
             repeated_frame: false,
+            casting: Casting::Played,
             hero_face: Default::default(),
             frame: 0,
             mission_crews: Default::default(),
@@ -5114,13 +5129,18 @@ impl Scene {
             // Who is in view steps every frame, the rest every third
             // ([`npc::OffScreen`]).
             self.people.view = Some(frustum);
-            world.draw(backend, queue, eye, &frustum)?;
+            let casters = match self.casting {
+                Casting::Played | Casting::Seen => Casters::none(),
+                Casting::Everything => Casters::all(),
+            };
+            let drawn = (&frustum, &casters);
+            world.draw(backend, queue, eye, &frustum, &casters)?;
             self.props.draw(
                 backend,
                 queue,
                 &world.physics,
                 eye,
-                &frustum,
+                drawn,
                 world.settings.object_distance,
             )?;
             // The emplaced guns' weapons on their mounts.
@@ -5128,7 +5148,7 @@ impl Scene {
                 &world.physics,
                 &world.index.template_db.arms,
                 eye,
-                &frustum,
+                drawn,
                 world.settings.object_distance,
             ) {
                 if let Some(w) = self.arsenal.by_model.get(&model) {

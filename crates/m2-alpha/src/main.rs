@@ -186,6 +186,7 @@ mod traffic;
 mod traffic_log;
 mod ui;
 mod unload;
+mod unseen_shadow_check;
 mod vehicle_lines;
 mod vehicle_round_check;
 mod walk_check;
@@ -675,6 +676,9 @@ struct Options {
     jump_check: bool,
     /// `--low-roof-check`: swum in under a quay ([`low_roof_check`]).
     low_roof_check: bool,
+    /// `--unseen-shadow-check`: what is out of view keeps casting into it
+    /// ([`unseen_shadow_check`]).
+    unseen_shadow_check: bool,
     /// `--drown-check` with `--mission --skip-to OilCon020`: who dies in
     /// deep water and who swims ([`drown_check`]).
     drown_check: bool,
@@ -1742,6 +1746,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--marker-test" => o.marker_test = true,
             "--jump-check" => o.jump_check = true,
             "--low-roof-check" => o.low_roof_check = true,
+            "--unseen-shadow-check" => {
+                o.unseen_shadow_check = true;
+                o.drive = true;
+            }
             "--drown-check" => o.drown_check = true,
             "--passers-by-check" => o.passers_by_check = true,
             "--walk-check" => o.walk_check = true,
@@ -10687,6 +10695,9 @@ fn drive_for_screenshot(
     if options.sink_check {
         sink_check(game, tick, options.sink_jennifer);
         return Ok(());
+    }
+    if options.unseen_shadow_check {
+        return unseen_shadow_check::run(backend, game, (fov, aspect), tick);
     }
     if options.walk_over_check {
         walk_over_check::run(game, tick);

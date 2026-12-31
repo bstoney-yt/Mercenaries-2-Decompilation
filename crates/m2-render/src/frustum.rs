@@ -1,4 +1,5 @@
-//! A view's sides, to leave out what lies outside them.
+//! A view's sides, to leave out what lies outside them, and what outside
+//! them is drawn into the shadow maps all the same ([`Casters`]).
 
 use m2_math::glam::{Mat4, Vec3, Vec4, Vec4Swizzles};
 
@@ -35,5 +36,32 @@ impl Frustum {
             return 0.0;
         }
         (ahead.xyz().dot(p) + ahead.w) / length
+    }
+}
+
+/// What out of view is drawn into the shadow maps.
+#[derive(Clone, Copy, Debug)]
+pub struct Casters(Taken);
+
+#[derive(Clone, Copy, Debug)]
+enum Taken {
+    None,
+    All,
+}
+
+impl Casters {
+    /// No casters: only what is seen is drawn.
+    pub fn none() -> Self {
+        Self(Taken::None)
+    }
+
+    /// Everything, wherever its shadow falls: to compare with.
+    pub fn all() -> Self {
+        Self(Taken::All)
+    }
+
+    /// Whether the sphere at `_centre` of `_radius` is drawn for its shadow.
+    pub fn reach(&self, _centre: Vec3, _radius: f32) -> bool {
+        matches!(self.0, Taken::All)
     }
 }
