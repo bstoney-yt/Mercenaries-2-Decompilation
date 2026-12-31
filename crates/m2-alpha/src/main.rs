@@ -186,6 +186,7 @@ mod traffic;
 mod traffic_log;
 mod ui;
 mod unload;
+mod up_seat_check;
 mod vehicle_lines;
 mod vehicle_round_check;
 mod walk_check;
@@ -848,6 +849,9 @@ struct Options {
     /// `--raised-vehicle-check`: AllCon003's tank authored over the ground
     /// comes into play ([`raised_vehicle_check`]).
     raised_vehicle_check: bool,
+    /// `--up-seat-check`: OilCon021's man sits on his chair until she comes
+    /// ([`up_seat_check`]).
+    up_seat_check: bool,
     /// `--cargo-settle-check`: the contract's loaded truck left parked
     /// ([`cargo_settle_check`]).
     cargo_settle_check: bool,
@@ -1423,6 +1427,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--raised-vehicle-check" => {
                 o.raised_vehicle_check = true;
+                o.mission = true;
+            }
+            "--up-seat-check" => {
+                o.up_seat_check = true;
                 o.mission = true;
             }
             "--cargo-settle-check" => {
@@ -7057,6 +7065,7 @@ fn mission_for_screenshot(
         (options.cargo_check || options.cargo_settle_check).then(CargoWait::default);
     let mut fence_sight = (options.fence_sight_check).then(fence_sight_check::Check::default);
     let mut raised = (options.raised_vehicle_check).then(raised_vehicle_check::Check::default);
+    let mut up_seat = (options.up_seat_check).then(up_seat_check::Check::default);
     let mut parked_sleep = options.parked_car_sleeps_check.then(ParkedSleep::default);
     let mut shop_check = options.shop_check.clone().map(shopcheck::ShopCheck::new);
     let mut cheat_check = options.cheat_check.then(cheats::Check::default);
@@ -7870,6 +7879,12 @@ fn mission_for_screenshot(
         // With --fence-sight-check, she is put by the oil base's fence.
         if let Some(c) = &mut fence_sight
             && c.tick(game, tick)
+        {
+            break;
+        }
+        // With --up-seat-check, she is put by OilCon021's man.
+        if let Some(c) = &mut up_seat
+            && c.tick(game, link.place_named(up_seat_check::MAN_NAME), tick)
         {
             break;
         }
