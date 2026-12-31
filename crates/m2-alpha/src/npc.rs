@@ -8639,9 +8639,12 @@ impl People {
     /// Venezuelans), or she provoked them a while ago ([`PURSUIT_SECONDS`]);
     /// but not while she passes for one of theirs, provoked or not.
     pub fn fights_for(&self, f: &str) -> bool {
-        if self.passes_for(f) {
-            return false;
-        }
+        !self.passes_for(f) && self.at_odds(f)
+    }
+
+    /// Whether soldiers of faction `f` fight her when she passes for none of
+    /// them: [`fights_for`](Self::fights_for) but for her disguise.
+    fn at_odds(&self, f: &str) -> bool {
         self.hostile_faction(f) || self.pursuit.contains_key(f)
     }
 
@@ -10298,7 +10301,9 @@ impl People {
     /// fights her instead (inferred: from the 360 code their goal is only
     /// `exit`, with her percept held, 0x822D8F10; out, they are a hostile
     /// mind like any other; a soldier pulled from the wheel too, though that
-    /// code is only for passengers and gunners). False when their kind isn't in.
+    /// code is only for passengers and gunners). While she passes for that
+    /// faction he only stands there, as its others do, and fights her after
+    /// (inferred). False when their kind isn't in.
     pub(crate) fn put_out(
         &mut self,
         template: &str,
@@ -10323,9 +10328,9 @@ impl People {
         n.outfit = outfit.unwrap_or_else(|| self.dress_as(kind, template));
         n.put_out = true;
         n.template = Some(template.to_owned());
-        if let Some(f) = faction_of(template).filter(|f| self.fights_for(f)) {
+        if let Some(f) = faction_of(template).filter(|f| self.at_odds(f)) {
             n.faction = Some(f);
-            n.soldier = true;
+            n.soldier = !self.passes_for(f);
             n.gun = self.kinds[kind].gun;
         }
         n.panic(from);
@@ -14879,6 +14884,28 @@ pub(crate) mod tests {
         people.set_disguise(None);
         at(&mut people, 0.0);
         assert!(people.npcs[0].soldier);
+    }
+
+    // Put out of his seat while she passes for his faction, at odds with her
+    // by the scripts or for what she did: he lets her be, and fights her once
+    // the disguise is gone. One of a faction at peace with her never does.
+    #[test]
+    fn one_put_out_during_her_disguise_fights_her_after_it() {
+        for (hostile, provoked) in [(false, true), (true, false), (false, false)] {
+            let mut people = People::default();
+            people.add_kind(kind("VZ Heavy", true));
+            people.set_hostile(hostile.then_some("Vza").into_iter().collect());
+            if provoked {
+                people.pursuit.insert("Vza", 10.0);
+            }
+            people.set_disguise(Some("Vza"));
+            assert!(people.put_out("VZ Heavy", Some(1), None, Vec3::X * 5.0, Vec3::ZERO));
+            assert!(!people.npcs[0].soldier);
+            people.pursue(1.0 / 60.0);
+            assert!(!people.npcs[0].soldier);
+            people.set_disguise(None);
+            assert_eq!(people.npcs[0].soldier, hostile || provoked);
+        }
     }
 
     // Asleep with no disguise about, he wakes fighting only if he did before or

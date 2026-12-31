@@ -26,7 +26,7 @@ through tables can be missing from those lists.
 
 | Behaviour | Original | Evidence | Port now |
 |---|---|---|---|
-| What a mind goes by | A disguised player: the relation to the player's **vehicle** (percept +0xA4, 0x822D57A8), full for a vehicle of its own faction (0x822F02C0). Its own feeling (+0xE4) is not read (0x822CED18), but for going to look, see "Not ported" | Recovered code | nobody of the disguise's faction fights the player |
+| What a mind goes by | A disguised player: the relation to the player's **vehicle** (percept +0xA4, 0x822D57A8), full for a vehicle of its own faction (0x822F02C0). 0x822CED18, which answers what a mind feels, gives that and not its own feeling (+0xE4). Some code reads +0xE4 itself, see "Not ported" | Recovered code | nobody of the disguise's faction fights the player |
 | One who has the player as target | Drops them when that relation does not let it attack (0x822E0D68), **but for a trespasser**, see below | Recovered code | drops them always |
 | One who saw nothing | The same rule for every mind | Recovered code | the same |
 | Infractions while disguised | Do not change the feeling (0x822D52E0); nor does a mate's call about a disguised player (0x822DE528) | Recovered code | not ported, see below |
@@ -92,6 +92,8 @@ rather than given to everybody in the zone.
 - `BoatAttack` ends as the car's and the tank's do.
 - A pursuit's gunship without a target runs `HeliIdle`, as when it has lost
   the player, and goes to where it last had them as target.
+- One put out of a vehicle's seat **during** the disguise, of a faction that
+  would fight the player without it, stands there and fights once it is gone.
 - One who went to sleep **during** the disguise and wakes after it fights as
   their faction does. The rest is as before: any other sleeper wakes fighting
   if they did on going to sleep, or are a mission's target by then. A grudge of
@@ -115,11 +117,14 @@ rather than given to everybody in the zone.
   relation to the vehicle: enemies of that faction may attack, and one the
   player provoked may not. The port stands down only the disguise's own
   faction; the rest go by the player.
-- **Going to look.** On its way to the goal 0x23 (by our notes, going to look
-  into something) 0x822E0D68 reads the mind's own feeling, held at -38 or lower
-  in a trespass, and does **not** ask about the disguise. So a disguised
-  player may still be looked into. It is no attack. Recovered code; not seen in
-  play. The port's soldiers let a disguised player be.
+- **The own feeling read past the disguise.** Several places read +0xE4
+  themselves, held at -38 or lower in a trespass, and do **not** ask about the
+  disguise there: 0x822E0D68 on its way to the goal 0x23 (by our notes, going
+  to look into something), 0x822DAFD0, 0x822DE380, 0x822DE528, 0x822DEFC0 and
+  0x822DB8C0 (which asks after). So a disguised player may still be looked
+  into. Recovered code; not seen in play. What follows in the others is not
+  traced to the end, and there may be more such places. The port's soldiers let
+  a disguised player be.
 - **The feeling held** while disguised, and its drift toward the relation to
   the vehicle. The port goes on calming toward the PMC's relation and still
   takes the scripts' infractions; it shows once the disguise is gone.
