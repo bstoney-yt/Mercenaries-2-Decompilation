@@ -2392,10 +2392,12 @@ struct Tracer {
 /// Something that happened to her worth a word from her.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Remark {
-    /// She killed someone: the words true of them, as her victim
-    /// ([`crate::npc::People::victim_words`]), when known.
+    /// She killed someone, or wrecked an enemy's vehicle: the words true
+    /// of them, as her victim ([`crate::npc::People::victim_words`]), when
+    /// known. The 360 posts one event, `Destroy`, for both (0x822882C0).
     Kill(Vec<u32>),
-    /// She wrecked a vehicle.
+    /// She wrecked a vehicle that is no known enemy's: nothing is said of
+    /// it ([`Combat::remark_wreck`]).
     Wreck,
     /// She was hit.
     Hurt,
@@ -3316,7 +3318,8 @@ pub struct Combat {
     pub crashes: Vec<(Vec3, f32)>,
     /// Vehicles wrecked this step, by scene number, for the AI's death
     /// stimuli ([`crate::npc::People::vehicle_destroyed`]).
-    pub wrecked_now: Vec<usize>,
+    /// With whether what wrecked it was hers ([`Combat::remark_wreck`]).
+    pub wrecked_now: Vec<(usize, bool)>,
     /// Every round that struck something this tick, for its sound
     /// ([`Hit`]).
     pub hit_events: Vec<Hit>,
@@ -9590,7 +9593,8 @@ impl Combat {
             return;
         }
         v.wrecked = true;
-        self.wrecked_now.push(i);
+        let hers = v.id.is_some_and(|id| self.hurt_by_her.contains(&id));
+        self.wrecked_now.push((i, hers));
         if let Some(id) = v.id {
             physics.wreck_vehicle(id);
             // Its death launch, on its rebuilt body, before this step's
@@ -9621,7 +9625,40 @@ impl Combat {
         // old one's speed first; the port keeps one body, so it keeps it.
         v.follow_health();
         self.wrecks.push((i, 0.0));
-        self.remarks.push(Remark::Wreck);
+    }
+
+    /// A `label` just wrecked ([`Combat::wrecked_now`]), as something for
+    /// her to remark on: only if what wrecked it was `hers`. `words` are
+    /// those true of it, `hostile` whether its side stands against her.
+    ///
+    /// From the 360 code: a killing hit posts `Destroy` for the victim, for
+    /// who dealt it and for one person within 20 m of them (0x822882C0,
+    /// the last not ported); the line said is then one of the speaker's own
+    /// table that fits the thing destroyed. From samples: of the heroes'
+    /// tables only Mattias's has a set for a vehicle, a hostile `APC`.
+    pub fn remark_wreck(&mut self, label: &str, hers: bool, mut words: Vec<u32>, hostile: bool) {
+        eprintln!(
+            "voice: the {label} is wrecked, {}: {}",
+            if hers {
+                "by the player"
+            } else {
+                "not by the player"
+            },
+            match (hers, hostile) {
+                (false, _) => "no line is due",
+                (true, false) => "no enemy's, no line is due",
+                (true, true) => "a line only if their table has one for it",
+            }
+        );
+        if !hers {
+            return;
+        }
+        self.remarks.push(if hostile {
+            words.push(m2_engine::chatter_lines::TargetWord::Enemy.hash());
+            Remark::Kill(words)
+        } else {
+            Remark::Wreck
+        });
     }
 
     /// Wrecks vehicle `i` in the next step, after its part blasts, as
@@ -15645,6 +15682,27 @@ pub(crate) mod tests {
         let roof = Vec3::new(0.0, 7.5, 12.0);
         let (_, up) = soldier_lob(feet, roof, Vec3::ZERO, gravity);
         assert!((land(from, up, roof.y) - roof).length() < 0.05);
+    }
+
+    // What wrecks a vehicle says whose wreck it is, and a wreck alone is
+    // nothing she remarks on (playtest of 2026-12-29, 44: a line at every
+    // car that blew up).
+    #[test]
+    fn a_wreck_is_hers_only_if_the_hit_was() {
+        for (blame, hers) in [(Blame::Hers, true), (Blame::NotHers, false)] {
+            let mut physics = ground();
+            let mut v = crate::hijack::tests::truck(0x50, &[]);
+            v.id = Some(physics.add_vehicle(&v.spec, Vec3::new(0.0, 0.1, 0.0), 0.0));
+            v.spec.tuning.health = Some(200.0);
+            let mut combat = Combat {
+                blame,
+                ..Combat::default()
+            };
+            combat.hurt_vehicle(&mut physics, &mut v, 0, 1e9);
+            assert!(v.wrecked);
+            assert_eq!(combat.wrecked_now, [(0, hers)]);
+            assert_eq!(combat.take_remarks(), []);
+        }
     }
 
     #[test]
