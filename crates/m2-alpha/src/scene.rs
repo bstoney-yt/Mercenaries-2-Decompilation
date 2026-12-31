@@ -6198,9 +6198,16 @@ pub(crate) mod tests {
     /// While she reloads, her gun is drawn without its loaded magazine (and
     /// still without what its model hides whole), the new one at her left
     /// hand's attach point, and of the gun's model the part that falls
-    /// where that has fallen to.
+    /// where that has fallen to. So for a gun loaded by its model's hash
+    /// and for the heroes' own, which are loaded by name.
     #[test]
     fn a_reloads_magazine_is_drawn_out_of_the_gun_in_her_hand_and_falling() {
+        for name in [None, Some("m4"), Some("ak47"), Some("bullpup")] {
+            a_reload_is_drawn(name);
+        }
+    }
+
+    fn a_reload_is_drawn(name: Option<&'static str>) {
         use m2_assets::model::{PartMachine, PartStates, StateActs};
         use m2_engine::anim::Local;
         use m2_math::glam::{Mat4, Quat, Vec3};
@@ -6250,13 +6257,15 @@ pub(crate) mod tests {
         let states = Some(std::sync::Arc::new((states, vec![1, 2, 3, 4])));
         let gun = model(4, gun_model, vec![false, false, true, true], states);
         let magazine = model(1, magazine_model, Vec::new(), None);
-        let none = (Vec3::ZERO, None);
-        scene.arsenal.add_model(gun_model, gun, none, None);
-        scene
-            .arsenal
-            .add_model(magazine_model, magazine, none, None);
         let round = vec![false, true, true, false];
-        scene.arsenal.set_round(None, Some(gun_model), round);
+        // As the scene adds each once it is loaded.
+        let arsenal = &mut scene.arsenal;
+        match name {
+            Some(n) => arsenal.add(n, gun, (Vec3::ZERO, None), None),
+            None => arsenal.add_model(gun_model, gun, (Vec3::ZERO, None), None),
+        }
+        arsenal.set_round(name, name.is_none().then_some(gun_model), round);
+        arsenal.add_model(magazine_model, magazine, (Vec3::ZERO, None), None);
         scene.arsenal.hand = Some(0);
         // Her two hands, half a metre apart.
         let node = |x: f32| Local {
@@ -6282,6 +6291,7 @@ pub(crate) mod tests {
         let mut fight = crate::combat::Combat::default();
         fight.rifle.template = Some(GUN);
         fight.rifle.model_hash = Some(gun_model);
+        fight.rifle.model = name.unwrap_or("m4");
         let view = m2_render::View {
             view: Mat4::look_at_rh(Vec3::new(0.0, 1.0, 10.0), Vec3::Y, Vec3::Y),
             projection: Mat4::perspective_rh(1.0, 1.0, 0.1, 1000.0),
@@ -6302,7 +6312,11 @@ pub(crate) mod tests {
                 backend.draws().filter(there).count()
             })
         };
-        assert_eq!(drawn(&fight), [2, 0, 0], "the gun and its magazine");
+        assert_eq!(
+            drawn(&fight),
+            [2, 0, 0],
+            "{name:?}: the gun, its magazine in"
+        );
         let held = crate::magazine::Gun {
             template: GUN,
             magazine: magazine_model,
@@ -6312,12 +6326,14 @@ pub(crate) mod tests {
         fight.magazines.step(0.0, Some(held), true, &events, || {
             Some(crate::magazine::Falling::new(gun_model, fell, Vec3::ZERO))
         });
-        assert_eq!(drawn(&fight), [1, 1, 1], "out, in her hand and falling");
+        let loaded = fight.shows_round(crate::combat::Weapon::Rifle);
+        assert!(!loaded);
+        assert_eq!(drawn(&fight), [1, 1, 1], "{name:?}: out, in hand, falling");
         let events = ["weapondestroymag", "weaponshowmag"].map(str::to_owned);
         fight
             .magazines
             .step(0.0, Some(held), true, &events, || None);
-        assert_eq!(drawn(&fight), [2, 0, 1], "the new one in the gun");
+        assert_eq!(drawn(&fight), [2, 0, 1], "{name:?}: the new one in the gun");
     }
 
     /// A vehicle of `Distance` 250 (wakes within 300 m) and default
