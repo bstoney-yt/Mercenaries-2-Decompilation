@@ -69,6 +69,9 @@ the depth buffer.
 - **Inferred:** someone sitting on a bench or another thing they use has none
   either. The original seats them the way it seats a rider (0x822D2DD8); that
   this makes the same link was not followed to its end.
+- **Inferred:** someone killed in their seat has none while their death plays
+  there: they are still in the seat, and going limp after it leaves none
+  either. That the original's link lasts through that death was not read.
 - **Ours:** someone knocked down whose body has not gone limp keeps the patch.
 - **Inferred:** all four slices take the first slice's bias. Entries two to
   four of both tables were not found in what can be read.
@@ -106,8 +109,25 @@ the depth buffer.
 - **Other owners of a patch.** Vehicles standing as plain props (scenery made
   by the layers) get none in ours.
 - The light itself is the subject of
-  `level-light-and-sky.md` (draft 1909) and changes how strong every shadow
+  [level-light-and-sky.md](level-light-and-sky.md) and changes how strong every shadow
   looks: a shadow takes away the sun's share alone, there and here.
+
+## Seen in our own pictures
+
+A made-up scene of plain boxes, drawn on a graphics card before and after
+these changes (2026-12-30, no game content; nothing here was held against the
+original):
+
+- In the sun and in a building's shade, a soft dark patch lies under the
+  vehicle and at the person's feet, and darkens the lowest part of what stands
+  in its box. In the shade nothing marked their feet before.
+- Shadow edges near the camera are sharper.
+- Shadows lie behind the pillars beyond 200 m, where there were none.
+- **A fault to watch:** a wall the sun only grazes (about 15 degrees) is up to
+  12 of 255 darker, unevenly, within about a metre of its edge towards the sun,
+  about 80 m off. Before there was none of it. Likely the filter reads past
+  the edge, where the recovered bias is small (Inferred). Whether the
+  original shows the same is not known.
 
 ## Verification
 
@@ -115,16 +135,17 @@ the depth buffer.
   `the_box_stands_about_the_foot_of_the_model`
   (`crates/m2-engine/src/blob_shadow.rs`).
 - `a_dark_patch_lies_under_who_stands_and_every_vehicle_but_no_rider`
-  (`crates/m2-alpha/src/scene.rs`): someone standing, in a gunner's seat, limp
-  and aboard. Someone using a thing:
+  (`crates/m2-alpha/src/scene.rs`): someone standing, in a gunner's seat, limp,
+  aboard and dying in their seat. Someone using a thing:
   `called_over_they_walk_sit_the_duration_and_get_up`
   (`crates/m2-alpha/src/npc.rs`).
 - `only_a_patch_that_darkens_the_picture_passes`
   (`crates/m2-alpha/src/dark_patch_check.rs`), for the check in the game,
   `--dark-patch-check`: it takes the picture of her feet and of a vehicle's
   foot with and without that one patch and wants it darker for it. It says
-  nothing of whether it is as dark as the original's. Not yet run against an
-  installed game.
+  nothing of whether it is as dark as the original's. It passed in the game on
+  the base of pull request 1916, as reported by the project; on today's main
+  it has not been run.
 - `boxes_out_of_view_or_past_the_fade_are_left_out`,
   `a_point_is_taken_into_its_box_and_its_depth_along_the_view` and
   `the_shader_is_valid` (`crates/m2-render/src/gpu/blob.rs`).
