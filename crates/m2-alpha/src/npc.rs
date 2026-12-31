@@ -8827,6 +8827,14 @@ impl People {
         a != b && m2_engine::ai_target::attacks(self.relation(a, b))
     }
 
+    /// Whether faction `f` and her PMC stand against each other: the
+    /// chatter's `Hostile`, a relation below 0 (0x822F0A70, sign tested at
+    /// 0x82254450), not low enough to attack ([`Self::at_war`]). Inferred:
+    /// either way round counts; the 360 asks hers to the target.
+    pub fn hostile_to_pmc(&self, f: &str) -> bool {
+        self.relation(PMC, f) < 0.0 || self.relation(f, PMC) < 0.0
+    }
+
     /// How faction `a` regards faction `b`, -100 to 100; 0 for a pair
     /// nobody set (0x822F0440 answers 0 for those).
     fn relation(&self, a: &str, b: &str) -> f32 {
