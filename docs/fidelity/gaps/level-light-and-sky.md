@@ -77,13 +77,8 @@ compression divides by the blurred image's luminance.
 
 ## Still different, not changed
 
-- **Shadow distances.** The original's four slices are 10 m x 1, 3, 9 and 27
-  long, so they end about 10, 40, 130 and 400 m off (0x82569970 and the function
-  before it, factor at 0x820C7A20), and the last fades out over 50 m
-  (0x820B7FB8). Ours end at 10, 30, 80 and 200 m and fade over 20 m. Recovered.
-  Left alone because twice the distance means more shadow drawing, and its cost
-  in the game could not be measured here. The near slice is the same, so this
-  does not explain why near shadows look better in the original.
+- **Shadow distances.** Since corrected: see
+  [sun-and-dark-patch-shadows.md](sun-and-dark-patch-shadows.md).
 - **Monochrome ramp weight.** The original takes it from the ramp's own alpha at
   each pixel; ours takes one value for the whole picture. The alpha is even in
   all 56 region records, so it only shows in scripted light (strikes, hijacks).
