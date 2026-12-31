@@ -2775,6 +2775,55 @@ impl Props {
         self.wall_wreck(physics, entity);
     }
 
+    /// Turns `entity` to `yaw` (radians about +y) where it stands, its
+    /// collision with it (the scripts turned it). From the 360 code:
+    /// `Object.SetTransformToObject` (0x8232F510) and `Object.SetYaw`
+    /// (0x8232F8B0) write the object's whole transform (0x823F8178),
+    /// whatever kind of object it is. Left as it is, the port's own
+    /// choice: one riding a load bed, or whose pieces lie about.
+    pub fn turn(&mut self, physics: &mut Physics, entity: u32, yaw: f32) {
+        let to = Quat::from_rotation_y(yaw);
+        let body = self.as_body.contains(&entity) && self.knocked.contains_key(&entity);
+        if self.cargo.contains_key(&entity)
+            || self.broken.contains_key(&entity)
+            || self.sent.contains_key(&entity)
+            || self.points.contains_key(&entity)
+            || self.sinking.contains_key(&entity)
+            || (self.knocked.contains_key(&entity) && !body)
+        {
+            return;
+        }
+        // A body of its own is made again as it now stands.
+        if body {
+            self.drop_bodies(physics, entity);
+        }
+        let Some(p) = self.shown.get_mut(&entity) else {
+            return;
+        };
+        p.rotation = to;
+        self.changed();
+        if body {
+            self.make_body(physics, entity);
+            return;
+        }
+        // Its collision, if it is up. One still to come takes its turn
+        // from the prop.
+        let Some(p) = self.shown.get(&entity) else {
+            return;
+        };
+        if !physics.has_static(StaticKey::Entity(entity)) {
+            return;
+        }
+        if self.walled(entity, p)
+            && let Some(Some(m)) = self.models.get(&p.model)
+            && let Some(shape) = &m.collision
+        {
+            let key = StaticKey::Entity(entity);
+            physics.add_static_as(key, shape, p.position, p.rotation, p.preset);
+        }
+        self.wall_wreck(physics, entity);
+    }
+
     /// Whether `point` is within `pad` metres of `entity`'s model's box;
     /// `None` unless it is shown and its model has loaded.
     pub fn touches(&self, entity: u32, point: Vec3, pad: f32) -> Option<bool> {
@@ -6335,6 +6384,46 @@ mod tests {
         assert!(physics.debris_place(b).is_some());
         assert!(!props.shown.contains_key(&6), "the pole went");
         assert!(props.shown.contains_key(&7), "the placed rifle is kept");
+    }
+
+    /// Playtest item 21: an outpost's intercom, spawned unturned and then
+    /// put on its set's hardpoint, kept the way it was made.
+    #[test]
+    fn a_prop_the_scripts_turn_is_turned_with_its_collision() {
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        let yaw = std::f32::consts::FRAC_PI_4;
+        // A box 1 m across reaches 0.71 m along x only once turned.
+        let corner = |physics: &mut Physics, x: f32| {
+            physics.step(1.0 / 60.0);
+            let over = Vec3::new(x + 0.6, 5.0, 0.0);
+            physics.cast_ray(over, Vec3::NEG_Y, 10.0).is_some()
+        };
+        let turned = |props: &Props, e: u32| {
+            let to = Quat::from_rotation_y(yaw);
+            props.shown[&e].rotation.angle_between(to) < 1e-3
+        };
+        // One that stands fixed.
+        props.show_loose_for_test(&mut physics, 5, Vec3::ZERO);
+        assert!(!corner(&mut physics, 0.0));
+        let drawn = props.placed;
+        props.turn(&mut physics, 5, yaw);
+        assert!(turned(&props, 5) && corner(&mut physics, 0.0));
+        assert_eq!(props.shown[&5].position, Vec3::ZERO);
+        assert_ne!(props.placed, drawn);
+        // One that is a body of its own stays one.
+        let at = Vec3::new(20.0, 0.0, 0.0);
+        props.show_body_for_test(&mut physics, 6, at);
+        assert!(!corner(&mut physics, 20.0));
+        props.turn(&mut physics, 6, yaw);
+        assert!(turned(&props, 6) && corner(&mut physics, 20.0));
+        assert!(props.as_body.contains(&6) && props.knocked.contains_key(&6));
+        assert!(!physics.has_static(StaticKey::Entity(6)));
+        // One without collision up gets none by it.
+        props.show_for_test(7, Vec3::X * 40.0);
+        props.turn(&mut physics, 7, yaw);
+        assert!(turned(&props, 7));
+        assert!(!physics.has_static(StaticKey::Entity(7)));
     }
 
     /// A prop knocked loose whose pieces all fell out of the world is

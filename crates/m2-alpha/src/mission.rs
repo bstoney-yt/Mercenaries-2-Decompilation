@@ -42,14 +42,14 @@ use m2_engine::world::member_stem;
 use m2_engine::{
     CatalogueEntry, Install, Physics, StaticKey, TemplateInfo, Templates, VehicleKind,
 };
-use m2_game::api::{Camera, Command, VISIBLE_RANGE};
+use m2_game::api::{CONTEXT_REACH, Camera, Command, VISIBLE_RANGE};
 use m2_game::events::World as _;
 use m2_game::follow_role::FollowStep;
 use m2_game::hud::ObjectiveMessage;
 use m2_game::layers::LayerOp;
 use m2_game::mission::{GameData, Mission, PLAYER};
 use m2_game::vehicle_state::VehicleCommand;
-use m2_math::glam::{Quat, Vec3, Vec3Swizzles};
+use m2_math::glam::{Mat4, Quat, Vec3, Vec3Swizzles};
 
 use crate::combat::{self, Weapon};
 use crate::config::Config;
@@ -4687,7 +4687,7 @@ impl MissionLink {
         let offered = match game.aboard {
             Some(g) => Some((g, RIDE_OUT.to_owned())),
             None => on_foot
-                .and_then(|at| nearest_context(&actions, at))
+                .and_then(|at| nearest_context(&actions, |g| object_box(game, g), at))
                 .map(|(g, id)| (g, mission.text(&id)))
                 .or_else(|| {
                     let at = on_foot?;
@@ -4701,6 +4701,13 @@ impl MissionLink {
                         .map(|(g, _)| (g, RIDE_IN.to_owned()))
                 }),
         };
+        // As the scripts wrote it, for their own HUD, which reads its
+        // colour words and text ids itself (from the 360 code, 0x82207538:
+        // the prompt's script is given the text the action was made with).
+        game.context_script = offered.as_ref().and_then(|(g, text)| {
+            let written = mission.context_text(*g)?;
+            (mission.text(&written) == *text).then_some(written)
+        });
         if offered != game.context {
             match &offered {
                 Some((g, text)) => eprintln!("context: {text:?} offered at {g:#x}"),
@@ -6010,6 +6017,9 @@ impl MissionLink {
                     .iter()
                     .find(|n| n.spawn == Some(g))
                     .map(|n| n.character.position);
+                // One about an object's box: she goes for its middle as
+                // for one with no reach given (the bot's own way).
+                let reach = if reach < 0.0 { CONTEXT_REACH } else { reach };
                 Some((g, person.or_else(|| at.map(Vec3::from))?, reach))
             })
             .collect()
@@ -7233,9 +7243,16 @@ const CONTEXT_RISE: f32 = 2.5;
 /// The context action (`(object, position, text id, reach)`, as
 /// [`m2_game::mission::Mission::context_actions`] lists them) nearest `at`
 /// within its reach, measured flat, and within [`CONTEXT_RISE`] of it up
-/// or down: its object and text id.
+/// or down: its object and text id. One whose reach is less than 0 is in
+/// reach within that much of its object's box (`boxes`: where it stands
+/// and its model's box), as
+/// [`ContextAction::reach`](m2_game::api::ContextAction::reach) has it.
+/// One whose box is not known is taken from its place, within
+/// [`CONTEXT_REACH`]: a stand-in (the 360 offers nothing until the model
+/// is there).
 fn nearest_context(
     actions: &[(u32, Option<[f32; 3]>, String, f32)],
+    boxes: impl Fn(u32) -> Option<(Mat4, (Vec3, Vec3))>,
     at: Vec3,
 ) -> Option<(u32, String)> {
     actions
@@ -7243,10 +7260,34 @@ fn nearest_context(
         .filter_map(|(g, pos, text, reach)| {
             let p = Vec3::from(pos.as_ref()?.to_owned());
             let flat = p.with_y(0.0).distance(at.with_y(0.0));
-            (flat <= *reach && (p.y - at.y).abs() <= CONTEXT_RISE).then_some((flat, g, text))
+            let about = |reach: f32| flat <= reach && (p.y - at.y).abs() <= CONTEXT_RISE;
+            let near = match (*reach < 0.0).then(|| boxes(*g)) {
+                None => about(*reach),
+                Some(Some((place, (lo, hi)))) => {
+                    let local = place.inverse().transform_point3(at);
+                    local.cmpge(lo + *reach).all() && local.cmple(hi - *reach).all()
+                }
+                Some(None) => about(CONTEXT_REACH),
+            };
+            near.then_some((flat, g, text))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, &g, text)| (g, text.clone()))
+}
+
+/// Where the scripts' object `g` stands and its model's box: a prop, a
+/// vehicle or one of the island's own objects; `None` for anything else,
+/// or while its model is not there.
+fn object_box(game: &Game, g: u32) -> Option<(Mat4, (Vec3, Vec3))> {
+    if let Some(shown) = game.scene.props.placed_bounds(g) {
+        return Some(shown);
+    }
+    let world = game.scene.world.as_ref()?;
+    if let Some(v) = game.scene.vehicles.iter().find(|v| v.guid == Some(g)) {
+        return Some((world.physics.vehicle_transform(v.id?)?, v.model.bounds));
+    }
+    let object = world.object_of_entity(g)?;
+    crate::breakables::placed_box(game, StaticKey::Object(object))
 }
 
 /// A scripts' helicopter with its own pilot that an action objective's
@@ -11815,6 +11856,11 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         }
         Command::Turn { guid, yaw } => {
             game.scene.people.turn_scripted(*guid, *yaw);
+            // A prop too (an outpost's intercom, put on its set's
+            // hardpoint).
+            if let Some(world) = &mut game.scene.world {
+                game.scene.props.turn(&mut world.physics, *guid, *yaw);
+            }
             return false;
         }
         // The briefings' camera shots: held until the scene ends.
@@ -17797,7 +17843,7 @@ mod tests {
             ),
         ];
         let at = |x: f32, y: f32| Vec3::new(x, y, 0.0);
-        let near = |p| nearest_context(&actions, p).map(|(g, _)| g);
+        let near = |p| nearest_context(&actions, |_| None, p).map(|(g, _)| g);
         // Beside the exit: it, though the talk reaches too.
         assert_eq!(near(at(0.5, 450.0)), Some(1));
         // Nearer the starter.
@@ -17806,9 +17852,97 @@ mod tests {
         assert_eq!(near(at(10.0, 450.0)), None);
         assert_eq!(near(at(1.0, 446.0 - CONTEXT_RISE - 0.5)), None);
         assert_eq!(
-            nearest_context(&actions, at(0.0, 450.0)),
+            nearest_context(&actions, |_| None, at(0.0, 450.0)),
             Some((1, "[ContextAction.Exit]".to_owned()))
         );
+    }
+
+    /// Playtest item 56: no prompt beside an oil tank. Its script gives a
+    /// reach of -3: within 3 m of its box, wherever its origin is.
+    #[test]
+    fn an_action_with_a_reach_below_zero_is_offered_about_its_objects_box() {
+        let tag = "[ContextAction.TagFuel]";
+        let tank = Vec3::new(100.0, 20.0, 50.0);
+        let actions = vec![(7, Some(tank.to_array()), tag.to_owned(), -3.0)];
+        // Hand-made: 5 m by 8.5 m, turned a quarter, so its long side
+        // lies along x.
+        let place = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            tank,
+        );
+        let bounds = (Vec3::new(-2.5, 0.0, -4.25), Vec3::new(2.5, 3.0, 4.25));
+        let by = |offset: Vec3| {
+            nearest_context(
+                &actions,
+                |g| (g == 7).then_some((place, bounds)),
+                tank + offset,
+            )
+        };
+        let offered = Some((7, tag.to_owned()));
+        // Beside it, up to 3 m off either side.
+        assert_eq!(by(Vec3::new(0.0, 0.0, 3.0)), offered);
+        assert_eq!(by(Vec3::new(7.2, 0.0, 0.0)), offered);
+        assert_eq!(by(Vec3::new(0.0, 0.0, 5.4)), offered);
+        assert_eq!(by(Vec3::new(7.3, 0.0, 0.0)), None);
+        assert_eq!(by(Vec3::new(0.0, 0.0, 5.6)), None);
+        // And over and under it.
+        assert_eq!(by(Vec3::new(0.0, 5.9, 0.0)), offered);
+        assert_eq!(by(Vec3::new(0.0, 6.1, 0.0)), None);
+        assert_eq!(by(Vec3::new(0.0, -3.1, 0.0)), None);
+        // Its box not known: from its place, as one with no reach given.
+        let bare = |x: f32| nearest_context(&actions, |_| None, tank + Vec3::X * x);
+        assert_eq!(bare(1.9), offered);
+        assert_eq!(bare(2.1), None);
+    }
+
+    /// The game's HUD is given the prompt as the scripts wrote it, with
+    /// its colour word; the bot is given a reach it can walk to.
+    #[test]
+    fn a_munitions_prompt_goes_to_the_hud_as_written() {
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        let State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        let tank = mission.spawn("Thing", [40.0, 3.0, 0.0]).unwrap();
+        let add = format!("Pg.AddContextAction({tank}, '[neut]Tag it', -3)");
+        mission.run(&add, "test").unwrap();
+        game.scene.player = Some(crate::player::Player::new(41.0, 0.0, 0.0, None));
+        (game.scene.player.as_mut().unwrap()).drop_at(Vec3::new(41.0, 3.0, 0.0));
+        game.on_foot = true;
+        link.tick(&mut game, 0.1);
+        assert_eq!(game.context, Some((tank, "Tag it".to_owned())));
+        let hud = game.hud_info(None);
+        assert_eq!(hud.context_action.as_deref(), Some("[neut]Tag it"));
+        let offers = link.offers(&game);
+        let reach = offers.iter().find(|o| o.0 == tank).map(|o| o.2);
+        assert_eq!(reach, Some(CONTEXT_REACH));
+    }
+
+    /// The scripts' turn reaches their props, not only their people.
+    #[test]
+    fn a_turn_by_the_scripts_reaches_a_prop() {
+        let mut game = test_game();
+        game.scene.world = Some(m2_engine::World::by_hand(Default::default()).unwrap());
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let guid = m2_game::api::FIRST_SPAWNED + 5;
+        game.scene.props.show_for_test(guid, Vec3::ONE);
+        let turn = Command::Turn { guid, yaw: 1.5 };
+        obey(&mut game, &m, &mut Fleet::default(), &turn);
+        let (p, _) = game.scene.props.get(guid).expect("shown");
+        assert!(p.rotation.angle_between(Quat::from_rotation_y(1.5)) < 1e-3);
+        assert_eq!(p.position, Vec3::ONE);
+    }
+
+    /// The box is that of the prop as it stands in play.
+    #[test]
+    fn a_props_box_is_found_for_its_action() {
+        let mut game = test_game();
+        let (at, bounds) = (Vec3::new(1.0, 2.0, 3.0), (Vec3::NEG_ONE, Vec3::splat(2.0)));
+        game.scene.props.show_box_for_test(7, at, 0, bounds);
+        let (place, found) = super::object_box(&game, 7).expect("shown");
+        assert_eq!((place.w_axis.truncate(), found), (at, bounds));
+        assert!(super::object_box(&game, 8).is_none());
     }
 
     use super::*;

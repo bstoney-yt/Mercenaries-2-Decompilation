@@ -7268,7 +7268,7 @@ fn text(
     type Part<'a> = (&'a str, Option<&'a str>, [f32; 4]);
     let mut lines: Vec<Vec<Part>> = vec![Vec::new()];
     for s in spans {
-        let c = s.colour.map_or(colour, |c| [c[0], c[1], c[2], colour[3]]);
+        let c = s.rgba(colour);
         if let Some(icon) = &s.icon {
             if let Some(line) = lines.last_mut() {
                 line.push(("", Some(icon), c));
