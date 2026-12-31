@@ -65,7 +65,7 @@ nobody can run it again from here. The tests below stand without it.
 | | The original | Level and source | Ours now |
 |---|---|---|---|
 | The way through a junction | Points laid from its lane's end to its lane's start on the next road. Straight on (cosine over 0.8): at a quarter, half and three quarters. Left by more than 30 degrees: past the junction's middle, in the one lane and then the other. Else: to three quarters of the way to the corner the lanes make, then 5 m past it. No points where the two roads' ends are under 1 m apart, or the lanes' ends under the square root of 5 m | Recovered code, read: 0x822E4D48, called from 0x822C0958 | The same (`road_driver.rs` `turn_path`). Its fourth case, turning back onto the same road, is left out: the port's cars make no such turn there |
-| How it drives them | Its path follower, over the turn and on along the next road | Recovered code, read: 0x822C0958, 0x822C1240; the follower is 0x822E2770 | The same follower through the junction. **The port's own:** it lets go of each point within 6 m or once past it, and on the road itself the car heads from point to point as before. **Invented:** see [coming out wide](#coming-out-of-a-turn-wide) |
+| How it drives them | Its path follower, over the turn and on along the next road | Recovered code, read: 0x822C0958, 0x822C1240; the follower is 0x822E2770 | The same follower through the junction. **The port's own:** within a turn it lets go of each point within 6 m or once past it. On the road itself it [follows its lane](traffic-along-the-road.md) since. **Invented:** see [coming out wide](#coming-out-of-a-turn-wide) |
 | Where a lane lies | Its strips' widths in metres from the road's line, one after the other; a median half to each side | Recovered code, read: 0x8223E508, 0x822E5308. Recovered data: `LaneData` | The same for lanes of traffic. The strip's own offset, 0 on all but one record, is not read. People's walkways still share out the road's width |
 | What stops the look ahead | An overlap with a box 0.6 by 1 by 3 m, for the layers in the mask 0x0220350C: people, vehicles and anything else whose bodies' masses sum to 0 (one with any fixed body gives 0) or over 100 kg | Recovered code, read: 0x822B8C68, 0x822E3558, 0x82182418 | Unchanged: it stops for anything but the ground. For the plants both agree: they have a fixed body |
 
@@ -152,7 +152,8 @@ On made-up roads. Each was run without its change, and failed:
 With tank-sized boxes in that junction test, 7 of 40 courses jam with the turns
 and none without. With a car's size none jam with them and 11 of 40 without.
 The disc's junctions are mostly wider than the test's. So **two large vehicles
-turning at a small junction may still block each other**.
+turning at a small junction may still block each other**. Fewer do
+[since](traffic-along-the-road.md#courses-that-jam).
 
 ## Play check
 

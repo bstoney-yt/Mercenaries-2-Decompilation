@@ -49,15 +49,18 @@
 //!   that near it, flat.
 //!
 //! Inferred: the path here is the straight lines between its points (the
-//! 360 follows Hermite curves through them, 0x822E6020) and its stretches
-//! have no half-width (a found way's or a path entity's +0x20 isn't
-//! traced), so the reach shortens as soon as the vehicle is off the line;
-//! a stretch is passed at the end of its line. The mind's +0x320 is taken
+//! 360 follows Hermite curves through them, 0x822E6020), and a stretch is
+//! passed at the end of its line. A found way's and a path entity's
+//! stretches have no half-width (their +0x20 isn't traced), so there the
+//! reach shortens as soon as the vehicle is off the line. A road's have half
+//! their lane's strip (recovered code: 0x822E5308 gives it, 0x822E49D0
+//! stores it at +0x20; [`Follower::update_in_lane`]). The mind's +0x320 is taken
 //! as at least 0.5 and its +0x1C bit 0x200000 as clear (their writers
 //! aren't found).
 //!
-//! Not ported: the follower's forward ray (its reader isn't found), its
-//! sideways offset (+0x90, 0 from both its set-ups) and the stop at a
+//! Not ported: the follower's forward ray (0x822BED80 reads it, and only
+//! asks for it while the top byte of the mind's +0x14 is 0; inferred: for
+//! those on foot), its sideways offset (+0x90, 0 from both its set-ups) and the stop at a
 //! marked node of the way (a stretch's +0x44, within `0.4 R0`, 0x822E24C0:
 //! what marks one isn't traced).
 
@@ -174,6 +177,11 @@ impl Follower {
         self.point.map(|(p, _)| p)
     }
 
+    /// The place of the way it was nearest to at the last think, if any.
+    pub fn nearest(&self) -> Option<Place> {
+        self.nearest
+    }
+
     /// One think at `at`: the point the driver steers at on `way`, with
     /// reach `reach` and window `window`, `dt` seconds on.
     pub fn update(
@@ -199,6 +207,34 @@ impl Follower {
         half_width: f32,
         dt: f32,
     ) -> Option<Vec3> {
+        self.think(way, |_| half_width, at, reach, window, dt)
+    }
+
+    /// As [`update_wide`](Self::update_wide), each stretch with its own
+    /// half-width: `halves`, by the point it starts from (0 past its end).
+    pub fn update_in_lane(
+        &mut self,
+        way: &Way,
+        halves: &[f32],
+        at: Vec3,
+        reach: f32,
+        window: f32,
+        dt: f32,
+    ) -> Option<Vec3> {
+        let half = |seg: usize| halves.get(seg).copied().unwrap_or(0.0);
+        self.think(way, half, at, reach, window, dt)
+    }
+
+    /// One think, `half` giving a stretch's half-width.
+    fn think(
+        &mut self,
+        way: &Way,
+        half: impl Fn(usize) -> f32,
+        at: Vec3,
+        reach: f32,
+        window: f32,
+        dt: f32,
+    ) -> Option<Vec3> {
         let p = &way.points;
         let found = p.len() >= 2;
         if found {
@@ -212,7 +248,7 @@ impl Follower {
             let on = place_at(p, nearest);
             self.off = flat(on).distance(flat(at));
             self.along = (p[nearest.seg + 1] - p[nearest.seg]).normalize_or_zero();
-            let off = self.off - half_width;
+            let off = self.off - half(nearest.seg);
             let mut short = reach;
             if off > 0.0 {
                 let k = (reach * 0.5) * (reach * 0.5);
@@ -391,6 +427,23 @@ mod tests {
         assert!((p.z - 14.25).abs() < 1e-4, "{p}");
         // The old window-long lookahead gave 3 m.
         assert!((window(4.0, 20.0, 1.0 / 30.0) - 3.0).abs() < 1e-6);
+    }
+
+    // Off the line by less than the stretch's half-width, not at all
+    // (0x822E2770 takes its +0x20 off the distance first).
+    #[test]
+    fn within_its_lane_it_looks_as_far_as_on_the_line() {
+        let at = Vec3::new(3.0, 0.0, 0.0);
+        let z = |half: f32| {
+            let mut f = Follower::default();
+            f.update_in_lane(&straight(100.0), &[half], at, 10.0, 3.0, 0.1)
+                .unwrap()
+                .z
+        };
+        assert!((z(4.0) - 10.0).abs() < 1e-4);
+        // 1 m past it: 10 x 25 / (1 + 25).
+        assert!((z(2.0) - 250.0 / 26.0).abs() < 1e-4);
+        assert!(z(0.0) < z(2.0));
     }
 
     #[test]
