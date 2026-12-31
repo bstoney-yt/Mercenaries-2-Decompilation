@@ -1275,6 +1275,17 @@ impl WeaponModel {
             self.model.draw_hiding(queue, at, &hidden);
         }
     }
+
+    /// Whether it is drawn without some of itself, its loaded round,
+    /// unless `loaded`: by what [`Self::draw`] queues.
+    pub fn draws_less(&self, loaded: bool) -> bool {
+        let queued = |loaded| {
+            let mut queue = m2_render::DrawQueue::new();
+            self.draw(&mut queue, Mat4::IDENTITY, loaded);
+            queue.len()
+        };
+        queued(loaded) < queued(true)
+    }
 }
 
 /// The weapon models, once loaded.
@@ -1368,8 +1379,6 @@ impl Arsenal {
         self.by_model.insert(hash, w);
     }
 
-    /// The model of gun `gun`: its own model, else the one of the alpha's
-    /// it stands in for.
     /// Sets the round's nodes ([`round_nodes`]) of the weapon added as
     /// `name` ([`Self::add`]) or of model `hash` ([`Self::add_model`]).
     pub fn set_round(&mut self, name: Option<&str>, hash: Option<u32>, round: Vec<bool>) {
@@ -1384,6 +1393,8 @@ impl Arsenal {
         }
     }
 
+    /// The model of gun `gun`: its own model, else the one of the alpha's
+    /// it stands in for.
     pub fn of_gun(&self, gun: &Rifle) -> Option<&WeaponModel> {
         gun.model_hash
             .and_then(|h| self.by_model.get(&h))
@@ -1492,6 +1503,16 @@ impl Arsenal {
         }
         .or(self.carbine.as_ref())
         .or(self.rifle.as_ref())
+    }
+
+    /// The gun model a magazine falling out is drawn from, and its nodes
+    /// left out of it: all but the part that falls. `None` when nothing
+    /// of it is drawn.
+    pub fn thrown(&self, f: &crate::magazine::Falling) -> Option<(&WeaponModel, Vec<bool>)> {
+        let w = self.of_model(f.gun)?;
+        let states = w.model.part_states.as_ref()?;
+        let rest = m2_engine::magazine::all_but_the_thrown(&states.0, &states.1)?;
+        Some((w, rest))
     }
 
     /// The weapon model of hash `h`, if it is loaded.
@@ -4819,6 +4840,19 @@ impl Combat {
         };
         let reloading = f.player.reloading.is_some();
         self.magazines.step(dt, held, reloading, posted, thrown);
+    }
+
+    /// Whether the gun in her rifle's or launcher's place (`slot`) is
+    /// drawn with its round: its magazine only while it is in
+    /// ([`crate::magazine`]). An RPG with no clip shows no rocket either;
+    /// `clip` is its clip's size, so one just fired still shows it
+    /// (docs/fidelity/gaps/reload-magazine.md).
+    pub fn shows_round(&self, slot: Weapon) -> bool {
+        let gun = match slot {
+            Weapon::Rifle => &self.rifle,
+            _ => &self.launcher,
+        };
+        (slot != Weapon::Rpg || gun.clip > 0) && !self.magazines.is_out(gun.template)
     }
 
     pub fn scope(&self) -> Option<m2_engine::binocular_camera::ZoomParams> {

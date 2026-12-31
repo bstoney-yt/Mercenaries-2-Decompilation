@@ -1,12 +1,14 @@
 //! `--magazine-check`: she changes her rifle's clip standing and on the
 //! move, and when its magazine leaves the gun, shows in her left hand,
 //! falls and is in the gun again is read against the events of the clip
-//! she plays. Prints a line a reload and `magazine-check: PASS` or `FAIL`.
+//! she plays. Each is read from what the scene draws of the gun's model
+//! ([`crate::combat::WeaponModel::draws_less`]), not from what the fight
+//! says of it. Prints a line a reload and `magazine-check: PASS` or `FAIL`.
 //! Its numbers measure; nothing in play uses them.
 
 use m2_math::glam::Vec2;
 
-use crate::combat::Trigger;
+use crate::combat::{Trigger, Weapon};
 use crate::game::Game;
 use crate::player::Intent;
 
@@ -84,9 +86,12 @@ pub fn run(
             if let Some((t, times)) = playing(game) {
                 (now, says) = (t, times);
             }
-            let m = &game.combat.magazines;
-            let out = m.is_out(game.combat.rifle.template);
-            let hand = m.in_hand().is_some();
+            // As the scene draws them.
+            let (c, arsenal) = (&game.combat, &game.scene.arsenal);
+            let m = &c.magazines;
+            let loaded = c.shows_round(Weapon::Rifle);
+            let out = (arsenal.of_gun(&c.rifle)).is_some_and(|w| w.draws_less(loaded));
+            let hand = m.in_hand().is_some_and(|h| arsenal.of_model(h).is_some());
             for (k, is) in [
                 out,
                 hand,
@@ -100,7 +105,7 @@ pub fn run(
                     seen[k].get_or_insert(now);
                 }
             }
-            if let Some(f) = m.falling().last() {
+            if let Some(f) = m.falling().last().filter(|f| arsenal.thrown(f).is_some()) {
                 let y = f.at.w_axis.y;
                 dropped = dropped.max(*top.get_or_insert(y) - y);
             }
