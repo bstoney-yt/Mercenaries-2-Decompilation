@@ -69,6 +69,11 @@ pub const NOSE_MASK: u32 = 0x6228_651e;
 /// What a gunner's sight lines see (0x822C95D8, 0x822E7258).
 pub const SIGHT_MASK: u32 = 0x223f_6fda;
 
+/// What a mind's sight rays to its subjects see (0x822E8DF8, which puts this
+/// in each request): not a chain-link fence (layer 6), a loose prop (18) or
+/// a low barrier (2, 5, 12, 15), so a soldier sees over or through those.
+pub const MIND_SIGHT_MASK: u32 = 0xa008_651a;
+
 /// The layers a body's class gives its shapes (0x821697D0): by the shape's
 /// flags, as [`layer_of`] reads them; -1 for none of its own.
 pub type Layers = [i32; 8];
@@ -306,6 +311,25 @@ mod tests {
         assert!(seen_by(PATH_MASK, tank));
         assert!(!seen_by(NOSE_MASK, chain));
         assert!(seen_by(SIGHT_MASK, chain));
+    }
+
+    // A soldier's sight (0x822E8DF8) goes through a chain fence and a loose
+    // prop; walls, fixed props, leaves, vehicles' hulls and the ground stop
+    // it. Of the layers shapes take, it differs from a path's in two: the
+    // solid shapes that stand in an AI's way and not in its sight (2), and
+    // the bridges' AI shapes (30).
+    #[test]
+    fn a_minds_sight_goes_through_a_chain_fence() {
+        let on = |flags| layer_of(&BUILDING, flags, 3);
+        assert!(!seen_by(MIND_SIGHT_MASK, on(0x07)), "a chain fence");
+        assert!(!seen_by(MIND_SIGHT_MASK, 18), "a loose prop");
+        for stops in [1, on(0x27), layer_of(&PROP, 0x27, 3), on(0x28), 8] {
+            assert!(seen_by(MIND_SIGHT_MASK, stops), "{stops}");
+        }
+        let differ: Vec<u32> = (0..31)
+            .filter(|&l| seen_by(MIND_SIGHT_MASK, l) != seen_by(PATH_MASK, l))
+            .collect();
+        assert_eq!(differ, [2, 30]);
     }
 
     // The bridges' AI shapes: only paths see them, nothing that moves meets

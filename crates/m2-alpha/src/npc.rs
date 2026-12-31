@@ -2321,6 +2321,15 @@ pub struct Npc {
     death_posted: bool,
     /// Killed since [`People::take_deaths`] last looked.
     died: bool,
+    /// Their template's name, where known: a spawner's pick's own, and of
+    /// those with no spawn of the layers' too (put out of a seat).
+    pub template: Option<String>,
+    /// The pose (nodes, in the world) their body goes limp from: that of
+    /// the seat they were killed in ([`People::fall_dead`]). `None`: as
+    /// they stand.
+    fall_from: Option<Vec<Mat4>>,
+    /// What a vehicle moved them at last update ([`People::shove`]), m/s.
+    shoved: Vec3,
     /// Turning done standing still lately, radians, fading by half every
     /// [`SPIN_FADE`] seconds (for checking: someone spinning on the spot).
     spun: f32,
@@ -2833,6 +2842,9 @@ impl Npc {
             shouted: false,
             closing_in_said: false,
             died: false,
+            template: None,
+            fall_from: None,
+            shoved: Vec3::ZERO,
             kind,
             soldier: spawn.is_some(),
             character: Character::new(at),
@@ -5079,13 +5091,10 @@ impl Npc {
         if distance > reach || distance < 1e-3 {
             return false;
         }
-        if !any_way {
-            let ahead = Vec2::new(self.facing.sin(), self.facing.cos());
-            let flat = Vec2::new(to.x, to.z).normalize_or_zero();
-            let half = (self.ai.vision_fov * 0.5).to_radians();
-            if ahead.dot(flat) < half.cos() {
-                return false;
-            }
+        // Closer than that he sees whatever is there, facing it or not
+        // (0x822E89B0).
+        if !any_way && distance >= m2_engine::ai_sense::NEAR_SIGHT && !self.faces(to) {
+            return false;
         }
         if let Some(body) = body {
             return physics
@@ -5096,9 +5105,77 @@ impl Npc {
         // (0x822E8DF8). Its mask, 0xA008651A (layers 1, 3, 4, 8, 10, 13,
         // 14, 19, 29, 31), has layer 19, which the alpha's leaves are on
         // ([`m2_engine::CollisionShape::leaves`]): foliage stops his sight,
-        // as the gunners' ([`Physics::sight_clear`]). It has no layer 21:
+        // as the gunners'. It has no layer 6 or 18: a chain-link fence or a
+        // loose prop does not ([`Physics::mind_sight_hit`]). Nor 21:
         // people never stop it (the alpha's people are no colliders).
-        physics.sight_clear(eye, target, None)
+        physics.mind_sight_hit(eye, target).is_none()
+    }
+
+    /// Whether what lies `to` from his eyes is within his view, his
+    /// `VisionFOV` about the way he faces.
+    fn faces(&self, to: Vec3) -> bool {
+        let ahead = Vec2::new(self.facing.sin(), self.facing.cos());
+        let flat = Vec2::new(to.x, to.z).normalize_or_zero();
+        ahead.dot(flat) >= (self.ai.vision_fov * 0.5).to_radians().cos()
+    }
+
+    /// What keeps him from looking about at all just now, in words for the
+    /// log: the states [`update`](Self::update) returns in before his look.
+    fn cannot_look(&self) -> Option<String> {
+        if let Some(d) = self.down {
+            return Some(format!("he is down ({d:?})"));
+        }
+        if self.swim.is_some() || self.climbing > 0.0 {
+            return Some("he swims or climbs out".into());
+        }
+        if self.stagger.is_some() {
+            return Some("he staggers from a hit".into());
+        }
+        match self.using {
+            Some((job, phase)) if !matches!(phase, UsePhase::Walk(_)) => {
+                Some(format!("he is seated using object {}", job.object))
+            }
+            _ => None,
+        }
+    }
+
+    /// Why he, a calm person of an army hostile to her, has not noticed her
+    /// at `threat` ([`crate::combat`]'s aim point), in words for the log
+    /// ([`UnnoticedLog`]). By what [`update`](Self::update) looks by.
+    fn why_unnoticed(&self, physics: &Physics, threat: Vec3) -> String {
+        if !self.soldier {
+            return "he does not fight her now (a disguise, or no fighter)".into();
+        }
+        if self.ai.flags.pacifist {
+            return "he is a pacifist".into();
+        }
+        if let Some(why) = self.cannot_look() {
+            return format!("{why} and does not look about");
+        }
+        let eye = self.character.position + Vec3::Y * EYE;
+        let to = threat + Vec3::Y * (SEEN_FROM - crate::combat::TARGET_HEIGHT) - eye;
+        let distance = to.length();
+        let hears = self.ai.hearing * self.her_audibility;
+        let heard = format!("he hears her within {hears:.1} m");
+        if distance > self.sight() {
+            return format!("out of his sight's reach, {:.0} m; {heard}", self.sight());
+        }
+        if distance >= m2_engine::ai_sense::NEAR_SIGHT && !self.faces(to) {
+            let ahead = Vec2::new(self.facing.sin(), self.facing.cos());
+            let off = ahead.angle_to(Vec2::new(to.x, to.z)).abs().to_degrees();
+            return format!(
+                "she is {off:.0} degrees off the way he faces, his view is {:.0} across; {heard}",
+                self.ai.vision_fov
+            );
+        }
+        match physics.mind_sight_hit(eye, eye + to) {
+            Some((t, by)) => {
+                let at = eye + to / distance * t;
+                let by = by.map_or("something not a static".into(), |k| format!("{k:?}"));
+                format!("his sight stops at {by}, {t:.1} m off at {at:.1}; {heard}")
+            }
+            None => "nothing hides her from him: he should notice at his next look".into(),
+        }
     }
 
     /// The 10 s mark a destination whose check failed leaves in his list
@@ -7630,6 +7707,8 @@ pub struct People {
     pub target_armour: u32,
     /// What soldiers near her have been at (for checking).
     pub idle: IdleTally,
+    /// Why calm people near her have not noticed her, for the log.
+    unnoticed: UnnoticedLog,
     /// What shouldn't happen to anyone (for checking).
     pub checks: Checks,
     /// Each person template's mixer profile, by name, lower case
@@ -7753,6 +7832,60 @@ impl IdleTally {
         } else if !n.alert && d < UNAWARE_RANGE && n.sees(physics, threat, true) {
             self.unaware += dt;
         }
+    }
+}
+
+/// Calm people of an army hostile to her, near her on foot: why each has
+/// not noticed her, for the log (a playtest: soldiers of a
+/// base let her stand among them, and the log did not say why). One line
+/// a person at most each [`UNNOTICED_EVERY`]. For checking only.
+#[derive(Debug, Default)]
+struct UnnoticedLog {
+    /// How long each has stood so, by his number, and whether it was said.
+    near: HashMap<u32, (f32, bool)>,
+}
+
+/// A person is logged once he has been calm within [`UNAWARE_RANGE`] of
+/// her for this long, seconds, and again no sooner than after
+/// [`UNNOTICED_EVERY`] more.
+const UNNOTICED_AFTER: f32 = 3.0;
+const UNNOTICED_EVERY: f32 = 15.0;
+
+impl UnnoticedLog {
+    /// `n` for `dt` seconds more, she at `threat`, his army `hostile` to
+    /// her or not: the line, when it is time for one.
+    fn step(
+        &mut self,
+        physics: &Physics,
+        n: &Npc,
+        hostile: bool,
+        threat: Vec3,
+        dt: f32,
+    ) -> Option<String> {
+        let d = n.character.position.distance(threat);
+        if !hostile || !n.alive || !n.landed || n.alert || d > UNAWARE_RANGE {
+            self.near.remove(&n.shooter);
+            return None;
+        }
+        let (t, said) = self.near.entry(n.shooter).or_default();
+        *t += dt;
+        if *t
+            < if *said {
+                UNNOTICED_EVERY
+            } else {
+                UNNOTICED_AFTER
+            }
+        {
+            return None;
+        }
+        (*t, *said) = (0.0, true);
+        Some(format!(
+            "unnoticed: {:08x} of {} at {:.1} is calm {d:.0} m from her: {}",
+            n.spawn.unwrap_or(0),
+            n.faction.unwrap_or("no army"),
+            n.character.position,
+            n.why_unnoticed(physics, threat)
+        ))
     }
 }
 
@@ -8550,6 +8683,7 @@ impl People {
         let mut n = Npc::new(kind, &self.kinds[kind].rig, at, 0.0, brain, Some(guid));
         n.outfit = self.dress_as(kind, template);
         n.soldier = true;
+        n.template = Some(template.to_owned());
         n.faction = faction_of(template);
         (n.gun, n.launcher) = self.weapons_of(kind, template);
         eprintln!("people: the scripts' {template} ({guid:#x}) comes into play at {at:.1}");
@@ -10266,6 +10400,7 @@ impl People {
         );
         n.outfit = outfit.unwrap_or_else(|| self.dress_as(kind, template));
         n.put_out = true;
+        n.template = Some(template.to_owned());
         if let Some(f) = faction_of(template).filter(|f| self.fights_for(f)) {
             n.faction = Some(f);
             n.soldier = true;
@@ -10276,26 +10411,31 @@ impl People {
         true
     }
 
-    /// A gunner of template `template` killed on an emplaced gun: his body
-    /// goes down where he sat, `at`, facing `facing`, in his looks. Ours in
-    /// how it falls (limp at once); that a dead rider leaves the seat is
-    /// the 360's (0x822A5D98). His death is told apart
-    /// ([`crate::scene::Scene::gunners_killed`]).
+    /// Someone of template `template` killed in a seat that leaves a body
+    /// ([`m2_engine::seats::DieAction::leaves_body`]): it goes limp where
+    /// they sat, `at`, facing `facing`, in their looks, from the pose
+    /// (nodes, in the world) they died in, at `velocity` (inferred: the
+    /// vehicle's). Their death is told apart (an emplaced gunner's:
+    /// [`crate::scene::Scene::gunners_killed`]).
+    /// So with one killed at the exit of a destroyed vehicle, who goes down
+    /// from their stand (no `pose`), in fresh looks where they had none.
     /// A foe counts as a soldier here ([`put_out`](Self::put_out)), but his is
-    /// no death of [`take_deaths`](Self::take_deaths): one killed in a seat
-    /// leaves no pickup ([`crate::drops`], from the game's `Soldier` script).
+    /// no death of [`take_deaths`](Self::take_deaths): what he leaves goes by
+    /// [`crate::scene::Scene::seat_deaths`], told whether he was in the seat.
     pub(crate) fn fall_dead(
         &mut self,
         template: &str,
         model: Option<u32>,
-        outfit: Vec<bool>,
-        at: Vec3,
-        facing: f32,
+        outfit: Option<Vec<bool>>,
+        (at, facing): (Vec3, f32),
+        (pose, velocity): (Vec<Mat4>, Vec3),
     ) -> bool {
-        let made = self.put_out(template, model, Some(outfit), at, at);
+        let made = self.put_out(template, model, outfit, at, at);
         if let Some(n) = self.npcs.last_mut().filter(|_| made) {
             n.facing = facing;
-            n.no_casualty(|n| n.hurt(n.hp + 1.0, Vec3::ZERO));
+            n.landed = true;
+            n.no_casualty(|n| n.hurt(n.hp + 1.0, velocity));
+            n.fall_from = Some(pose).filter(|p| p.len() == n.rig.skeleton.parents.len());
             n.killed_by_her = false;
             n.hurt_by_her = false;
             n.died = false;
@@ -11063,6 +11203,15 @@ impl People {
                     .count(npc, facing, physics.water_at(p.x, p.z), dt);
                 if let Some(t) = threat {
                     self.idle.count(physics, npc, t, dt);
+                    let hostile = npc.faction.is_some_and(|f| match &self.hostile {
+                        Some(set) => set.contains(f),
+                        None => f == "Vza",
+                    });
+                    if self.her_driving.is_some() {
+                        // Only on foot.
+                    } else if let Some(line) = self.unnoticed.step(physics, npc, hostile, t, dt) {
+                        eprintln!("{line}");
+                    }
                 }
             });
             if std::mem::take(&mut npc.spotted) && npc.alive && self.smarter.enabled {
@@ -11151,7 +11300,10 @@ impl People {
                 None => {
                     let (nodes, _) = npc.rig.posed();
                     let body = npc.model_matrix();
-                    let world: Vec<Mat4> = nodes.iter().map(|m| body * *m).collect();
+                    let world: Vec<Mat4> = npc
+                        .fall_from
+                        .take()
+                        .unwrap_or_else(|| nodes.iter().map(|m| body * *m).collect());
                     let id = physics.add_ragdoll_named(
                         &npc.rig.skeleton.name_hashes,
                         &npc.rig.skeleton.parents,
@@ -11285,7 +11437,8 @@ impl People {
                     };
                     let touch = m2_engine::run_over::Touch {
                         person_mass: PERSON_MASS,
-                        person_velocity: n.character.velocity,
+                        // One the hull already takes along moves with it.
+                        person_velocity: n.character.velocity + n.shoved,
                         body_mass: mass,
                         body_velocity: velocity,
                         normal,
@@ -11312,10 +11465,9 @@ impl People {
                         continue;
                     }
                     let push = velocity * 1.1 + Vec3::Y * (2.0 + speed * 0.15);
-                    // The proxy is pushed out of the hull's way: its speed
-                    // along the normal made at least the vehicle's
-                    // (inferred: the character proxy's interaction with a
-                    // body moving into it).
+                    // Thrown on at least at the vehicle's speed along the
+                    // normal (inferred: what their proxy had when the
+                    // ragdoll takes over from it).
                     let along = normal.dot(n.character.velocity);
                     let closing = normal.dot(velocity);
                     if closing > along {
@@ -11415,6 +11567,28 @@ impl People {
         self.deeds.extend(deeds);
         self.remark_struck(&struck);
         killed
+    }
+
+    /// Vehicles moving into people take them along, however slowly
+    /// ([`Physics::shove_by_vehicles`]); after
+    /// [`traffic`](Self::traffic), whose hits go by how they moved before.
+    /// Not the limp (no proxy: their body meets the hull itself), nor
+    /// those riding or held in a seat; those about to go limp still are.
+    pub fn shove(&mut self, physics: &Physics, dt: f32) {
+        for n in &mut self.npcs {
+            n.shoved = Vec3::ZERO;
+            let riding = n.seat.is_some()
+                || n.using
+                    .as_ref()
+                    .is_some_and(|(_, phase)| !matches!(phase, UsePhase::Walk(_)));
+            let up = n.alive && n.down.is_none();
+            let falling = n.fall_from.is_none() && (n.fling.is_some() || n.dying.is_some());
+            if n.landed && n.ragdoll.is_none() && !riding && (up || falling) {
+                n.shoved = physics
+                    .shove_by_vehicles(&mut n.character, dt)
+                    .unwrap_or_default();
+            }
+        }
     }
 
     /// Who shouts this tick: a soldier the first tick they are on alert,
@@ -12332,14 +12506,18 @@ impl People {
         self.killed = killed.into_iter().collect();
     }
 
-    /// Soldiers killed since the last call: where each fell and the
-    /// layer entity that placed them.
-    pub fn take_deaths(&mut self) -> Vec<(Vec3, Option<u32>)> {
+    /// Those killed on foot since the last call, whoever they are and
+    /// whatever side they were on: where each fell, the layer entity that
+    /// placed them, their template, and whether they fought her (all there
+    /// is to tell a soldier by where no template is known).
+    pub fn take_deaths(&mut self) -> Vec<(Vec3, Option<u32>, Option<String>, bool)> {
         self.npcs
             .iter_mut()
             .filter_map(|n| {
-                (std::mem::take(&mut n.died) && n.soldier)
-                    .then_some((n.character.position, n.spawn))
+                std::mem::take(&mut n.died).then(|| {
+                    let at = n.character.position;
+                    (at, n.spawn, n.template.clone(), n.soldier)
+                })
             })
             .collect()
     }
@@ -13394,6 +13572,7 @@ impl People {
             // list with soldiers in it is no soldier (before, all were of
             // the first entry's army).
             let pick = listed.and_then(|i| s.list.get(i)).map(|p| p.0.as_str());
+            npc.template = pick.or(s.template.as_deref()).map(str::to_owned);
             npc.faction = match pick {
                 Some(t) => faction_of(t),
                 None => [s.template.as_deref(), Some(s.name.as_str())]
@@ -14537,6 +14716,22 @@ pub(crate) mod tests {
         assert_eq!(sent.len(), 1);
         // Not a Venezuelan: doesn't fight, nor is he a story character.
         assert!(!sent[0].soldier && !sent[0].held);
+        // What he leaves on dying goes by whom the list made him.
+        let who = sent[0].template.clone().unwrap();
+        assert!(spawns[0].list.iter().any(|l| l.0 == who), "{who}");
+    }
+
+    // One the scripts made has no spawn of the layers' to tell what he
+    // leaves on dying: his own template does.
+    #[test]
+    fn a_soldier_the_scripts_made_dies_as_his_template() {
+        let mut people = People::default();
+        people.add_kind(kind("VZ Heavy", true));
+        assert!(people.bring_scripted(7, "VZ Heavy", Some(1), Vec3::ZERO));
+        people.npcs[0].hurt(1000.0, Vec3::ZERO);
+        let died = people.take_deaths();
+        let who = Some("VZ Heavy".to_owned());
+        assert_eq!(died, [(Vec3::ZERO, Some(7), who, true)]);
     }
 
     #[test]
@@ -19054,6 +19249,65 @@ pub(crate) mod tests {
         assert!(people.npcs[0].alive);
     }
 
+    // Play test: soldiers run over passed through the jeep. A tank coming
+    // at one under the 6 m/s that hurts pushes him along before it.
+    #[test]
+    fn a_slow_vehicle_pushes_people_and_does_not_pass_through_them() {
+        const DT: f32 = 1.0 / 60.0;
+        let mut physics = ground();
+        let spec = tank(Default::default());
+        let hull = spec.hull;
+        let id = physics.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let mut people = People::default();
+        let mut n = Npc::new(
+            0,
+            &rig(),
+            Vec3::new(0.3, 0.05, 4.5),
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(1),
+        );
+        n.landed = true;
+        people.npcs.push(n);
+        let velocity = Vec3::Z * 4.0;
+        for _ in 0..120 {
+            physics.set_vehicle_velocity(id, velocity);
+            physics.step(DT);
+            let n = &mut people.npcs[0].character;
+            physics.move_character(n, Vec3::ZERO, None, DT);
+            let at = physics.vehicle_transform(id).unwrap();
+            people.traffic(&[(at, velocity, hull, 1000.0)], None);
+            people.shove(&physics, DT);
+        }
+        let nose = physics.vehicle_transform(id).unwrap().w_axis.z + hull.1.z;
+        let n = &people.npcs[0];
+        assert!(
+            n.character.position.z > nose,
+            "{} of {nose}",
+            n.character.position
+        );
+        assert!(n.alive && n.down.is_none() && n.hp == n.most_hp);
+        assert!(n.shoved.z > 3.0, "taken along at {}", n.shoved);
+    }
+
+    // One a hull takes along moves with it: when it speeds up past the
+    // 6 m/s that hurts, he is not hit anew. One standing still is.
+    #[test]
+    fn one_taken_along_is_not_hit_by_the_car_that_takes_him() {
+        let bounds = (Vec3::new(-1.0, 0.0, -2.0), Vec3::new(1.0, 1.5, 2.0));
+        let velocity = Vec3::Z * 9.0;
+        for (shoved, hurt) in [(velocity, false), (Vec3::ZERO, true)] {
+            let post = Brain::Post { facing: 0.0 };
+            let mut n = Npc::new(0, &rig(), Vec3::new(0.3, 0.0, 2.1), 0.0, post, None);
+            n.landed = true;
+            n.shoved = shoved;
+            let mut people = People::default();
+            people.npcs.push(n);
+            people.traffic(&[(Mat4::IDENTITY, velocity, bounds, 2000.0)], None);
+            assert_eq!(!people.npcs[0].alive, hurt, "taken along at {shoved}");
+        }
+    }
+
     // With the damage table, a car hurts by the 360's proxy contact
     // ([`m2_engine::run_over`]) times their row's `Car` cell: nothing
     // under 6 m/s of closing; at 8 m/s two tonnes knock a `Human` (3x)
@@ -19336,7 +19590,13 @@ pub(crate) mod tests {
         let mut people = People::default();
         people.add_kind(kind("VZ Soldier", true));
         let at = Vec3::new(2.0, 1.0, 0.0);
-        assert!(people.fall_dead("VZ Soldier", Some(1), vec![true], at, 0.5));
+        assert!(people.fall_dead(
+            "VZ Soldier",
+            Some(1),
+            Some(vec![true]),
+            (at, 0.5),
+            Default::default()
+        ));
         let n = &people.npcs[0];
         assert!(!n.alive && !n.killed_by_her && n.spawn.is_none());
         assert_eq!(n.character.position, at);
@@ -19353,7 +19613,13 @@ pub(crate) mod tests {
         people.kinds[0].gun = Some(rifle());
         people.set_hostile(["Vza"].into_iter().collect());
         let at = Vec3::new(2.0, 1.0, 0.0);
-        assert!(people.fall_dead("VZ Soldier", Some(1), vec![true], at, 0.5));
+        assert!(people.fall_dead(
+            "VZ Soldier",
+            Some(1),
+            Some(vec![true]),
+            (at, 0.5),
+            Default::default()
+        ));
         assert_eq!(people.npcs.len(), 1);
         let n = &people.npcs[0];
         assert!(!n.alive && !n.flees() && !n.alert);
@@ -19388,6 +19654,127 @@ pub(crate) mod tests {
             n.sees(&physics, Vec3::new(0.0, 1.6, 27.0), false),
             "this side of it"
         );
+    }
+
+    // 0x822E8DF8's mask has no layer 6: a chain-link fence between a
+    // calm soldier and her does not hide her, and he turns on her. Before,
+    // he stood there and ignored her (a playtest:
+    // their oil base has it along two sides). A wall still hides her.
+    #[test]
+    fn a_calm_soldier_notices_her_through_a_chain_fence() {
+        let alert_past = |path: m2_engine::physics::PathSolid| {
+            let mut physics = ground();
+            let mut shape = CollisionShape::cuboid(Vec3::new(5.0, 2.0, 0.1));
+            shape.path = path;
+            let at = Vec3::new(0.0, 2.0, 8.0);
+            physics.add_static(StaticKey::Object(3), &shape, at, Quat::IDENTITY);
+            physics.step(1.0 / 60.0);
+            let post = Brain::Post { facing: 0.0 };
+            let mut n = Npc::new(0, &rig(), Vec3::ZERO, 0.0, post, Some(1));
+            n.character.position = Vec3::ZERO;
+            (n.landed, n.soldier, n.her_audibility) = (true, true, 0.0);
+            let her = Vec3::new(0.0, crate::combat::TARGET_HEIGHT, 15.0);
+            let mut rng = Rng::default();
+            for _ in 0..30 {
+                n.update(&physics, &mut rng, Some(her), 1.0 / 60.0);
+            }
+            n.alert
+        };
+        use m2_engine::physics::PathSolid;
+        assert!(alert_past(PathSolid::Nothing), "a chain fence");
+        assert!(!alert_past(PathSolid::All), "a wall");
+    }
+
+    // 0x822E89B0: a subject under 2 m off is seen whatever way he faces;
+    // from there on only within his view.
+    #[test]
+    fn a_soldier_sees_her_close_behind_him() {
+        let physics = ground();
+        let post = Brain::Post { facing: 0.0 };
+        let mut n = Npc::new(0, &rig(), Vec3::ZERO, 0.0, post, Some(1));
+        n.character.position = Vec3::ZERO;
+        let behind = |m: f32| Vec3::new(0.0, SEEN_FROM, -m);
+        assert!(n.sees(&physics, behind(1.9), false));
+        assert!(!n.sees(&physics, behind(2.1), false));
+        // Not through a wall.
+        let mut physics = ground();
+        wall(&mut physics, -1.0, 5.0);
+        assert!(!n.sees(&physics, behind(1.9), false));
+    }
+
+    // The log says why a calm soldier near her has not noticed her: after
+    // 3 s, then every 15 s, and not once he has.
+    #[test]
+    fn the_log_says_why_a_soldier_near_her_has_not_noticed() {
+        let mut physics = ground();
+        let post = Brain::Post { facing: 0.0 };
+        let mut n = Npc::new(0, &rig(), Vec3::ZERO, 0.0, post, Some(1));
+        n.character.position = Vec3::ZERO;
+        (n.landed, n.soldier) = (true, true);
+        let her = |z: f32| Vec3::new(0.0, crate::combat::TARGET_HEIGHT, z);
+        let mut log = UnnoticedLog::default();
+        let mut lines = Vec::new();
+        for i in 0..190 {
+            if let Some(l) = log.step(&physics, &n, true, her(-9.0), 0.1) {
+                lines.push((i, l));
+            }
+        }
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].0 - lines[0].0 >= 149, "{lines:?}");
+        assert!(lines[0].1.contains("180 degrees off"), "{lines:?}");
+        wall(&mut physics, 5.0, 5.0);
+        let why = n.why_unnoticed(&physics, her(9.0));
+        assert!(why.contains("his sight stops at"), "{why}");
+        assert!(n.why_unnoticed(&physics, her(95.0)).contains("reach"));
+        let mut quiet = |n: &Npc, hostile, z| {
+            (0..100).all(|_| log.step(&physics, n, hostile, her(z), 0.1).is_none())
+        };
+        assert!(quiet(&n, false, 9.0), "an army not hostile to her");
+        assert!(quiet(&n, true, 40.0), "too far to matter");
+        n.alert = true;
+        assert!(quiet(&n, true, 9.0), "he is on to her");
+    }
+
+    // One who is down, staggers, swims or sits using something does not look
+    // at all (`update` returns first), however plainly she stands before
+    // him: the log says that, not that he should notice.
+    #[test]
+    fn the_log_names_what_keeps_a_soldier_from_looking() {
+        let physics = ground();
+        let her = Vec3::new(0.0, crate::combat::TARGET_HEIGHT, 9.0);
+        let job = UseJob {
+            object: 3,
+            seat: 0,
+            entrance: Vec3::ZERO,
+            reach: 0.6,
+            seat_at: Vec3::ZERO,
+            seat_yaw: 0.0,
+            duration: 60.0,
+            enter: None,
+            idle: 0,
+            exit: None,
+        };
+        let why = |set: &dyn Fn(&mut Npc)| {
+            let post = Brain::Post { facing: 0.0 };
+            let mut n = Npc::new(0, &rig(), Vec3::ZERO, 0.0, post, Some(1));
+            n.character.position = Vec3::ZERO;
+            (n.landed, n.soldier) = (true, true);
+            set(&mut n);
+            n.why_unnoticed(&physics, her)
+        };
+        assert!(why(&|_| ()).contains("he should notice"));
+        // Only on his way to the seat, he still looks.
+        let walks = why(&|n| n.using = Some((job, UsePhase::Walk(0.0))));
+        assert!(walks.contains("he should notice"), "{walks}");
+        for (what, said) in [
+            (why(&|n| n.down = Some(Down::Subdued)), "down"),
+            (why(&|n| n.using = Some((job, UsePhase::Sit))), "seated"),
+            (why(&|n| n.stagger = Some(0)), "staggers"),
+            (why(&|n| n.climbing = 1.0), "climbs"),
+        ] {
+            assert!(what.contains(said), "{what}");
+            assert!(what.contains("does not look about"), "{what}");
+        }
     }
 
     // 0x822F3F70: a person is seen at their stance height (1.6 m), so a
