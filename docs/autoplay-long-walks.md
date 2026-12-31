@@ -26,11 +26,13 @@ where a vehicle is put, not each time it is moved.
 
 All in `crates/m2-alpha/src/autoplay.rs`.
 
-- `choose` asks `ride_for` when she is on foot and an outpost, a marked person
-  or the place such a person is to stand at is over 120 m off (`RIDE_FOR`, the
-  distance the other goals use). It gives the nearest empty vehicle within
-  150 m and within half the way to the goal (`RIDE_SHARE`). She walks to its
-  door and presses the use key, as before for other goals.
+- `choose` asks `ride_for` when she is on foot and a marked person or the
+  place such a person is to stand at is over 120 m off (`RIDE_FOR`, the
+  distance the other goals use), or an outpost over 1000 m
+  (`OUTPOST_ON_FOOT`; at first 120 m too, see below). It gives the nearest
+  empty vehicle within 150 m and within half the way to the goal
+  (`RIDE_SHARE`). She walks to its door and presses the use key, as before for
+  other goals.
 - She gets out within 15 m of an outpost's flag and within 40 m of a person, now
   measured across the ground: by the straight distance she would sit below a
   flag or a person high above for good. Where the person is not there yet she
@@ -51,6 +53,43 @@ The tests are `a_far_outpost_is_driven_to_in_an_empty_vehicle_by_her`,
 `only_a_person_to_shoot_is_waited_for_on_foot`,
 `a_vehicle_in_a_stalled_ones_slot_is_taken_to_a_far_outpost` and a case in
 `she_gets_out_of_her_vehicle_by_an_outposts_flag`.
+
+## Outposts up to 1000 m off are walked to again (2026-12-31)
+
+With 120 m for outposts too, she drove to ChiCon050's, 655 m off, and died on
+all three tries in both nights on `9086e9b0` (12-30: 510, 704 and 899 s;
+12-31: 161, 409 and 608 s). In the two nights on the code before it whose logs
+were read (12-28 and 12-29) she walked there and finished on the first try.
+**The cause is in the bot.** On all six tries she took the client's own empty
+truck, 45 m from the start:
+
+- On three (12-30's first, 12-31's first and third) she drove into Chinese
+  soldiers about 15 s after the contract began, and the Chinese fought her for
+  120 s. On 12-30's first try she later killed soldiers she had called in to
+  take the outpost.
+- On three (12-30's second and third, 12-31's first) she got out 15 m
+  from the flag, the truck stopped 5 to 6 m from it and blew up 3 to 4 m from
+  her: on two tries by the very grenade that hurt her, on 12-30's third a few
+  seconds after one, by what is not established. The grenade took 31 to 36 of
+  her 100 health and the truck 42 to 46 more.
+- On 12-31's second neither happened. The VZ Scorpion's machine gun took 124.
+
+The same Scorpion took 198 on 12-29, over a longer time, and she finished with
+6 health left. So the contract stays a close thing on foot too. Its hits per
+second near the flag were 0.28 on 12-29 and 0.17 to 0.32 on four of the bad
+tries, but 0.57 and 1.05 on 12-31's second and third. Whether that is chance
+or a change is not established.
+
+Driving saved little: on foot she was by the outpost 74 s after the contract
+began, both nights. Driving she got out there after 49, 74, 123 and 142 s; on
+the other two tries the truck was wrecked on the way.
+
+1000 m is invented. Every outpost the read logs name is at most 928 m
+(PirCon051) or at least 1397 m off (GurCon052) when she sets out, so
+PirCon052's (1.6 km) is still driven to.
+
+Not changed: at an outpost farther off she still gets out within 15 m of the
+flag, the vehicle by it, and still takes a client's vehicle.
 
 ## Not changed
 
