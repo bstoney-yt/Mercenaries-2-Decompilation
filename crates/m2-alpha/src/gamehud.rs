@@ -1907,12 +1907,20 @@ impl GameHud {
     /// How many pieces of her GPS route the minimap last drew (for
     /// `--gps-check`).
     pub fn route_drawn(&self) -> usize {
-        let colour = TRAIL.map(|v| f32::from(v) / 255.0);
+        self.route_pieces().len()
+    }
+
+    /// The pieces of her GPS route the minimap last drew, from her end:
+    /// all drawn with the path texture but the roads (for
+    /// `--gps-route-check`).
+    pub fn route_pieces(&self) -> Vec<Prim> {
+        let road = minimap::ROAD.map(|v| f32::from(v) / 255.0);
         let path = Some(name_hash(PATH_TEXTURE));
         self.prims
             .iter()
-            .filter(|p| p.texture == path && p.colour == colour)
-            .count()
+            .filter(|p| p.texture == path && p.colour != road)
+            .cloned()
+            .collect()
     }
 
     /// Whether the PDA's script has it open, which stops play
@@ -4508,6 +4516,10 @@ impl Thread {
             map: movie.as_mut().is_some_and(|(_, m)| m.rt.level(1).is_some()),
         };
         let calls = self.gps.step(&frame, log);
+        if self.gps.take_arrived() {
+            // 0x82387F30: as the scripts' `Player.ClearGPS`.
+            set_gps_dest(self.mission.lua(), &mut self.gps, None, log);
+        }
         let Some((_, m)) = movie else {
             return;
         };
@@ -5694,14 +5706,16 @@ impl Thread {
                         heading: *rotation,
                         range: range.unwrap_or(DEFAULT_RANGE),
                     };
-                    let trail = self.gps.trail([player[0], player[2]]);
-                    let route = Road::new(trail, true);
+                    let route = Route {
+                        ahead: self.gps.ahead(),
+                        flow: self.gps.flow(),
+                    };
                     let drawn = minimap(&view, state, &self.zones, &self.roads, &route, out, want);
                     if (drawn > 0) != (self.gps_drawn.replace(drawn) > 0) {
                         eprintln!(
                             "gps: the minimap draws {drawn} pieces of the route's {} points, \
                              {:.0} m to the rim, her at [{:.0}, {:.0}], heading {:.0}",
-                            route.points.len(),
+                            route.ahead.len(),
                             view.range,
                             player[0],
                             player[2],
@@ -6743,11 +6757,25 @@ fn map_uv([x, z]: [f32; 2]) -> [f32; 2] {
     [(ISLAND / 2.0 - x) / ISLAND, (ISLAND / 2.0 - z) / ISLAND]
 }
 
-/// The GPS route's colour on the minimap (RGBA), and it is as wide as a
-/// paved road. **Invented:** the 360 draws the trail there (0x82388DC0),
-/// but what colour and how wide is not traced. **Inferred:** over the
-/// radar's movie and under the icons, as 0x823879D0's calls go.
-const TRAIL: [u8; 4] = [255, 160, 0, 255];
+/// The GPS route's tint on the minimap: none, so it is [`PATH_TEXTURE`]'s
+/// own white dashes in their black rim (from the 360 code, 0x82388DC0).
+const ROUTE_TINT: [f32; 4] = [1.0; 4];
+/// The route's width in the 360's pixels (from the 360 code, 0x820CA19C).
+const ROUTE_WIDTH: f32 = 8.0;
+/// How much of the texture's length a pixel of route takes: 1/32, so the
+/// texture's 32 pixels, two dashes, lie on 32 of the screen's (from the 360
+/// code, 0x820F9398).
+const ROUTE_U: f32 = 1.0 / 32.0;
+/// A piece of the route this many pixels long or less is not drawn, and
+/// the next one starts where it would have (from the 360 code, 0x820C7A20).
+const ROUTE_SHORTEST: f32 = 3.0;
+/// The 360's pixels to one of the radar's units: its views are scaled by
+/// their height / 480 (0x8256D480, 0x820F8BA8), and are 720 lines high in
+/// HD (**inferred**, the display mode's height). The route's width and
+/// dashes are the only pixels here: the minimap's places and its icons are
+/// in units (0x82389090, 0x823879D0). **Inferred:** on a screen of another
+/// height the port scales the route with the radar.
+const ROUTE_PIXELS: f32 = 720.0 / 480.0;
 
 /// The minimap's quads: the radar's backdrop with north on its rim, the
 /// island's sea round her in the circle, the zones of the radar's movie,
@@ -6763,7 +6791,7 @@ fn minimap(
     state: &HudState,
     zones: &[Zone],
     roads: &[Road],
-    route: &Road,
+    route: &Route,
     out: &mut Vec<Prim>,
     want: &mut Vec<u32>,
 ) -> usize {
@@ -6822,7 +6850,7 @@ fn minimap(
     }
     road_strokes(view, roads, minimap::ROAD, out, want);
     let before = out.len();
-    road_strokes(view, std::slice::from_ref(route), TRAIL, out, want);
+    route_strokes(view, route, out, want);
     let trail = out.len() - before;
     // Sort 7 drawn first, 1 last (on top), as the game's renderer does.
     let mut blips: Vec<_> = state.blips.iter().collect();
@@ -7056,6 +7084,63 @@ fn road_strokes(
                 }
                 k += 1.0;
             }
+        }
+    }
+}
+
+/// Her GPS route as the minimap draws it.
+struct Route<'a> {
+    /// The points still ahead of her ([`Gps::ahead`]).
+    ahead: &'a [[f32; 2]],
+    /// How far its dashes have run ([`Gps::flow`]).
+    flow: f32,
+}
+
+/// Her GPS route, from the 360 code (`MinimapWidget_DrawTrail`
+/// 0x82388DC0): [`PATH_TEXTURE`] laid end to end from her place to the next
+/// point and on along the route, the last piece towards the first point
+/// outside the radar's circle and ending [`RIM_OUT`] past the rim in that
+/// point's direction from her; what comes after it is not drawn, also where
+/// it comes back in. The texture runs on from piece to piece and starts at
+/// 1 - `flow`, so the dashes move away from her.
+///
+/// The original divides the width by the screen's shape factor
+/// (+0x2BD0), 1 when the picture's shape is the screen's (0x8231A950). The
+/// port takes 1.
+fn route_strokes(view: &MapView, route: &Route, out: &mut Vec<Prim>, want: &mut Vec<u32>) {
+    let texture = name_hash(PATH_TEXTURE);
+    want.push(texture);
+    let pixel = view.radius() / RADAR_RADIUS / ROUTE_PIXELS;
+    let half = ROUTE_WIDTH * pixel / 2.0;
+    let mut from = view.centre();
+    let mut u = 1.0 - route.flow;
+    for &[x, z] in route.ahead {
+        let (_, inside) = view.screen(x, z);
+        let Some(to) = blip_place(view, Vec3::new(x, 0.0, z), true) else {
+            break;
+        };
+        let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+        let length = dx.hypot(dy);
+        if length > ROUTE_SHORTEST * pixel {
+            let (nx, ny) = (-dy / length * half, dx / length * half);
+            let u2 = u + length / pixel * ROUTE_U;
+            out.push(Prim {
+                texture: Some(texture),
+                corners: [
+                    [from[0] + nx, from[1] + ny],
+                    [to[0] + nx, to[1] + ny],
+                    [to[0] - nx, to[1] - ny],
+                    [from[0] - nx, from[1] - ny],
+                ],
+                uv: [[u, 0.0], [u2, 0.0], [u2, 1.0], [u, 1.0]],
+                colour: ROUTE_TINT,
+                multiply: false,
+                clamp: false,
+            });
+            (from, u) = (to, u2);
+        }
+        if !inside {
+            break;
         }
     }
 }
@@ -8333,7 +8418,10 @@ mod tests {
                 heading,
                 range: 150.0,
             };
-            let route = Road::new(gps.trail([0.0; 2]), true);
+            let route = Route {
+                ahead: gps.ahead(),
+                flow: 0.0,
+            };
             let (mut out, mut want) = (Vec::new(), Vec::new());
             let drawn = minimap(
                 &view,
@@ -8344,11 +8432,11 @@ mod tests {
                 &mut out,
                 &mut want,
             );
-            let colour = TRAIL.map(|v| f32::from(v) / 255.0);
+            let path = Some(name_hash(PATH_TEXTURE));
             // Each piece's middle line, whole pixels.
             let strokes: Vec<[i32; 4]> = out
                 .iter()
-                .filter(|p| p.colour == colour)
+                .filter(|p| p.texture == path)
                 .map(|p| {
                     let mid = |a: usize, b: usize, i: usize| {
                         ((p.corners[a][i] + p.corners[b][i]) / 2.0).round() as i32
@@ -8360,12 +8448,61 @@ mod tests {
             strokes
         };
         // A pixel a metre, she at 150, 150. North up, east (+x) is to the
-        // left; the road north is cut where it leaves the disc, 111.8 m up.
-        assert_eq!(draw(&gps, 0.0), [[150, 150, 50, 150], [50, 150, 50, 38]]);
+        // left; the road north goes for its next point, (100, 200), and ends
+        // past the rim, 156 from her in that point's direction.
+        assert_eq!(draw(&gps, 0.0), [[150, 150, 50, 150], [50, 150, 80, 10]]);
         // Looking down +x, the first road runs straight up the map.
-        assert_eq!(draw(&gps, 90.0), [[150, 150, 150, 50], [150, 50, 262, 50]]);
+        assert_eq!(draw(&gps, 90.0), [[150, 150, 150, 50], [150, 50, 290, 80]]);
         gps.set(None);
         assert!(draw(&gps, 0.0).is_empty());
+    }
+
+    /// The route's look (0x82388DC0): white, 8 of the 360's pixels wide, the
+    /// texture once every 32 of them and on from piece to piece, and moving
+    /// away from her.
+    #[test]
+    fn the_minimaps_route_is_white_dashes_moving_away_from_her() {
+        // As at 720 lines: 75 pixels to the rim, and 75 m, a pixel a metre.
+        let view = MapView {
+            rect: [0.0, 0.0, 150.0, 150.0],
+            player: [0.0; 3],
+            heading: 0.0,
+            range: 75.0,
+        };
+        let draw = |ahead: &[[f32; 2]], flow: f32| {
+            let (mut out, mut want) = (Vec::new(), Vec::new());
+            route_strokes(&view, &Route { ahead, flow }, &mut out, &mut want);
+            assert_eq!(want, [name_hash(PATH_TEXTURE)]);
+            out
+        };
+        // The second point is 2 m on: too short a piece, so the third's
+        // starts at the first.
+        let way = [[0.0, 32.0], [0.0, 34.0], [0.0, 48.0]];
+        let still = draw(&way, 0.0);
+        assert_eq!(still.len(), 2);
+        for p in &still {
+            assert_eq!((p.colour, p.clamp), ([1.0; 4], false));
+            let [a, _, _, d] = p.corners;
+            assert!(((a[0] - d[0]).hypot(a[1] - d[1]) - 8.0).abs() < 1e-3);
+            assert_eq!([p.uv[0][1], p.uv[3][1]], [0.0, 1.0], "rim to rim");
+        }
+        let along = |p: &Prim| [p.uv[0][0], p.uv[1][0]];
+        assert_eq!(along(&still[0]), [1.0, 2.0], "32 pixels, two dashes");
+        assert_eq!(along(&still[1]), [2.0, 2.5]);
+        // A quarter second on, what was at her feet is 8 pixels ahead.
+        assert_eq!(along(&draw(&way, 0.25)[0]), [0.75, 1.75]);
+        // Twice the radar, twice the route.
+        let big = MapView {
+            rect: [0.0, 0.0, 300.0, 300.0],
+            ..view
+        };
+        let mut out = Vec::new();
+        let route = Route {
+            ahead: &way,
+            flow: 0.0,
+        };
+        route_strokes(&big, &route, &mut out, &mut Vec::new());
+        assert_eq!(along(&out[0]), [1.0, 2.0]);
     }
 
     /// A HUD with no game data: an empty archive, and no scripts.
@@ -8811,8 +8948,8 @@ mod tests {
             };
             let (mut out, mut want) = (Vec::new(), Vec::new());
             hud.prims(&item, &HudState::default(), &mut out, &mut want);
-            let colour = TRAIL.map(|v| f32::from(v) / 255.0);
-            out.iter().filter(|p| p.colour == colour).count()
+            let path = Some(name_hash(PATH_TEXTURE));
+            out.iter().filter(|p| p.texture == path).count()
         };
         hud.frame(&set);
         assert!(draw(&hud) > 0, "no route on the minimap");
@@ -8838,6 +8975,16 @@ mod tests {
             .unwrap();
         hud.frame(&cleared);
         assert_eq!(hud.gps.dest(), None);
+
+        // And at the route's end (0x82387F30).
+        let near = HudState {
+            position: Some([300.0, 0.0, 275.0]),
+            gps_clears: 1,
+            ..set.clone()
+        };
+        hud.frame(&near);
+        assert_eq!(hud.gps.dest(), None, "arrived");
+        assert_eq!(draw(&hud), 0);
     }
 
     /// #1747: aboard a helicopter the gun box shows the weapon the switch
@@ -9663,7 +9810,10 @@ mod tests {
         // A colour nothing else here has.
         let zone = Zone::new(&region, [0.0; 3], 0.0, 0x40_00_00, 60.0, false);
         let road = Road::new(vec![[-40.0, 0.0], [40.0, 0.0]], true);
-        let route = Road::new(Vec::new(), true);
+        let route = Route {
+            ahead: &[],
+            flow: 0.0,
+        };
         let (mut out, mut want) = (Vec::new(), Vec::new());
         minimap(
             &view,

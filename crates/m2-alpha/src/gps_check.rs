@@ -14,7 +14,7 @@ use m2_engine::Install;
 use m2_engine::gps_route::{GpsRoute, JunctionIn, RoadGraph, RoadIn};
 use m2_math::glam::Vec3;
 
-use crate::gamehud::{GameHud, HudState};
+use crate::gamehud::{GameHud, HudState, Prim};
 use crate::hero::Hero;
 
 const DT: f32 = 1.0 / 30.0;
@@ -85,6 +85,10 @@ pub fn run(install: &Install) -> bool {
     let to = Vec3::new(DEST[0], 0.0, DEST[1]);
     route.update(&graph, HER.into(), to);
     let lines = route.trail.lines([HER[0], HER[2]]).len();
+    // And what is left of them a frame on: the road's first point is at her
+    // feet, so behind her.
+    route.trail.pass([HER[0], HER[2]]);
+    let left = route.trail.lines([HER[0], HER[2]]).len();
 
     // Until the map draws `want` lines, at most `SOON`.
     let wait = |hud: &mut GameHud, state: &HudState, want: usize| {
@@ -98,7 +102,7 @@ pub fn run(install: &Install) -> bool {
         }
         None
     };
-    let mut ok = lines > 0;
+    let mut ok = left > 0;
     let mut say = |what: &str, passed: bool, seen: String| {
         ok &= passed;
         let word = if passed { "PASS" } else { "FAIL" };
@@ -110,11 +114,11 @@ pub fn run(install: &Install) -> bool {
     play(&mut hud, &state, 1.0);
     state.gps_dest = None;
     state.support.pda = true;
-    let t = wait(&mut hud, &state, lines);
+    let t = wait(&mut hud, &state, left);
     say(
         "route on the opened map",
         t.is_some(),
-        format!("{lines} lines after {t:?} s"),
+        format!("{left} lines after {t:?} s"),
     );
 
     // Cleared and set again by the map's own commands.
@@ -150,11 +154,11 @@ pub fn run(install: &Install) -> bool {
     );
 
     state.support.pda = true;
-    let t = wait(&mut hud, &state, lines);
+    let t = wait(&mut hud, &state, left);
     say(
         "route on the map opened again",
         t.is_some(),
-        format!("{lines} lines after {t:?} s"),
+        format!("{left} lines after {t:?} s"),
     );
     let back = hud.pda_marks().beacon;
     say(
@@ -175,5 +179,85 @@ pub fn run(install: &Install) -> bool {
         format!("no lines after {t:?} s, {n} pieces on the minimap"),
     );
     eprintln!("gps-check: {}", if ok { "PASS" } else { "FAIL" });
+    ok
+}
+
+/// `--gps-route-check`: how the minimap draws the route on the same
+/// made-up road, in the game's own HUD scripts, the PDA shut: untinted
+/// white, dashed, its dashes on the move, and from her on, also once she
+/// has gone on along it.
+pub fn run_look(install: &Install) -> bool {
+    let ctx = egui::Context::default();
+    let mut hud = GameHud::start(install, Hero::Chris, 100.0);
+    let mut state = HudState {
+        size: [1280.0, 720.0],
+        dt: f64::from(DT),
+        hp: 100.0,
+        position: Some(HER),
+        road_graph: Some(Arc::new(road())),
+        ..HudState::default()
+    };
+    // The pieces drawn after `frames` more.
+    let mut after = |state: &HudState, frames: u32| {
+        for _ in 0..frames {
+            hud.update_and_wait(&ctx, state.clone(), Duration::from_secs(5));
+        }
+        (hud.ready(), hud.route_pieces())
+    };
+    for _ in 0..LOAD {
+        if after(&state, 1).0 {
+            break;
+        }
+    }
+    let mut ok = true;
+    let mut say = |what: &str, passed: bool, seen: String| {
+        ok &= passed;
+        let word = if passed { "PASS" } else { "FAIL" };
+        // Not "gps-route-check: ", which is the last line's alone.
+        eprintln!("gps-route: {what}: {word}: {seen}");
+    };
+    state.gps_dest = Some(DEST);
+    let first = after(&state, 30).1;
+    let later = after(&state, 6).1;
+    // Half way along the road, before the step's next go at 15 s.
+    state.position = Some([2450.0, 20.0, 900.0]);
+    let on = after(&state, 30).1;
+
+    let white = |p: &Prim| p.colour == [1.0; 4];
+    say(
+        "untinted",
+        !first.is_empty() && first.iter().all(white),
+        format!(
+            "{} pieces, {:?}",
+            first.len(),
+            first.first().map(|p| p.colour)
+        ),
+    );
+    // How much of the texture's length each piece runs over.
+    let runs: Vec<f32> = first.iter().map(|p| p.uv[1][0] - p.uv[0][0]).collect();
+    say(
+        "dashed",
+        runs.iter().any(|r| r.abs() > 0.1),
+        format!("over {runs:.2?} of the texture"),
+    );
+    let u = |pieces: &[Prim]| pieces.first().map(|p| p.uv[0][0]);
+    say(
+        "on the move",
+        matches!((u(&first), u(&later)), (Some(a), Some(b)) if (a - b).abs() > 0.1),
+        format!("the texture at {:?}, then {:?}", u(&first), u(&later)),
+    );
+    // She is the middle of the minimap, wherever she is.
+    let start = |pieces: &[Prim]| {
+        pieces
+            .first()
+            .map(|p| [0, 1].map(|i| (p.corners[0][i] + p.corners[3][i]) / 2.0))
+    };
+    say(
+        "from her on",
+        matches!((start(&first), start(&on)), (Some(a), Some(b))
+            if (a[0] - b[0]).hypot(a[1] - b[1]) < 1.0),
+        format!("from {:?}, then from {:?}", start(&first), start(&on)),
+    );
+    eprintln!("gps-route-check: {}", if ok { "PASS" } else { "FAIL" });
     ok
 }
