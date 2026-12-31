@@ -1105,6 +1105,46 @@ pub fn back_blast_check(install: &m2_engine::Install) -> anyhow::Result<bool> {
     Ok(ok)
 }
 
+/// `--papers-check`: the ambient effect of drifting papers
+/// (`global_particle_flotsum_papers`) kept about the camera from the
+/// install's records for 20 s over flat ground, without a world or a
+/// window. The game draws its particles as a model (0x821DD0D8), never as
+/// squares (0x826F57A8), so it must give some off and none may be a square
+/// to draw. Prints `papers-check: PASS ...` or `FAIL ...`; whether it
+/// passed.
+pub fn papers_check(install: &m2_engine::Install) -> anyhow::Result<bool> {
+    let mut source = install.open_world()?;
+    let (templates, _) = Templates::read(&mut source, &Default::default());
+    let mut draw = ParticleDraw::load(
+        &mut m2_render::NullBackend::new(),
+        &mut MaterialCache::default(),
+        &mut source,
+        &templates,
+    )?;
+    let papers = m2_engine::atmosphere::AmbientEffect {
+        kind: 1,
+        template: m2_assets::name_hash("global_particle_flotsum_papers"),
+        radius: 25.0,
+        height: 0.5,
+        variance: 0.25,
+    };
+    let started = draw.set_ambient(&[papers], &templates);
+    for _ in 0..20 * 60 {
+        draw.sim.update_terrain(&|_, _| Some((0.0, Vec3::Y)));
+        draw.sim.step(&draw.lib, 1.0 / 60.0);
+    }
+    let mut squares = Vec::new();
+    draw.sim.sprites(&draw.lib, &mut squares);
+    let pass = started > 0 && draw.live() > 0 && squares.is_empty();
+    eprintln!(
+        "papers-check: {} {started} effects started, {} papers in the air, {} drawn as squares (the game: none)",
+        if pass { "PASS" } else { "FAIL" },
+        draw.live(),
+        squares.len(),
+    );
+    Ok(pass)
+}
+
 /// Template `id` and everything its links set off, each with its place and
 /// turn in `id`'s frame (each link's is in its parent's), `id` first, each
 /// template once.
