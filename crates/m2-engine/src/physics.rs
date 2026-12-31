@@ -12365,6 +12365,53 @@ impl Physics {
             .is_none()
     }
 
+    /// What a mind's sight line from `from` to `to` meets first, if
+    /// anything: how far along, and what static it is when one. From the 360
+    /// code: 0x822E8DF8 asks for a ray by
+    /// [`MIND_SIGHT_MASK`](collision_layers::MIND_SIGHT_MASK), which goes
+    /// through a chain-link fence and a loose prop's shapes and stops at
+    /// walls, leaves and the ground.
+    ///
+    /// Statics are kept split by what a path search sees ([`PathSolid`]),
+    /// which differs from that mask in two layers shapes take: the solid
+    /// ones that stand in an AI's way and not in its sight (layer 2) and
+    /// the bridges' AI shapes (30) stop this line, and would not the 360's
+    /// (`docs/fidelity/gaps/soldiers-sight-lines.md`).
+    pub fn mind_sight_hit(&self, from: Vec3, to: Vec3) -> Option<(f32, Option<StaticKey>)> {
+        let d = to - from;
+        let len = d.length();
+        if len < 1e-4 {
+            return None;
+        }
+        let ray = r::Ray::new(vector(from), vector(d / len));
+        // As [`sweep_obstacle`](Self::sweep_obstacle): a model seen in part
+        // is met by that part, and the rest of the world cast again
+        // without it.
+        let mut past = Vec::new();
+        let mut best: Option<(r::ColliderHandle, f32)> = None;
+        while let Some((handle, toi)) = self.skipping_past(None, true, &past, |filter| {
+            self.world
+                .query_pipeline_with_filter(filter)
+                .cast_ray(&ray, len, true)
+        }) {
+            if best.is_some_and(|b| b.1 <= toi) {
+                break;
+            }
+            let Some(PathSolid::Part(part)) = self.path_solid.get(&handle) else {
+                best = Some((handle, toi));
+                break;
+            };
+            past.push(handle);
+            if let Some(at) = self.world.colliders.get(handle).map(|c| c.position())
+                && let Some(t) = part.cast_ray(at, &ray, len, true)
+                && best.is_none_or(|b| t < b.1)
+            {
+                best = Some((handle, t));
+            }
+        }
+        best.map(|(handle, t)| (t, self.keys.get(&handle).copied()))
+    }
+
     /// Whether the line from `from` to `to` meets nothing solid, passing
     /// through vehicle `skip`'s bodies (its chassis, turret and gun).
     pub fn line_clear(&self, from: Vec3, to: Vec3, skip: Option<VehicleId>) -> bool {
@@ -13010,6 +13057,112 @@ impl Physics {
             && character.velocity.length_squared() < REST_SPEED * REST_SPEED)
             .then(|| self.ground_below(character))
             .flatten();
+    }
+
+    /// Takes `character` along with each vehicle moving into it, for a
+    /// step of `dt`: the hull never goes through a person. What it was
+    /// moved at, m/s, or `None` with no vehicle on it.
+    /// [`move_character`](Self::move_character) alone stops a walk at a
+    /// hull, but does nothing when it is the hull that comes.
+    ///
+    /// From the 360 code: a person's proxy is on layer 21, which meets a
+    /// vehicle's layers 8, 9 and 11 ([`collision_layers::FILTER`]), and its
+    /// contact callback (0x82176830) keeps the hull among the surfaces its
+    /// move is solved against, at any speed; only the *hurt* has a least
+    /// speed ([`crate::run_over::PERSON_CLOSING`]). One inside is put out at
+    /// the proxy's recovery speed (0x82176F38,
+    /// [`crate::people_solid::RECOVERY`]). Inferred: that such a surface
+    /// takes them along at its own speed (the library's solver, not read),
+    /// and that a hull they stand on is left out. The port's choice: no
+    /// boat pushes anyone, whose crew and passengers stand among its own
+    /// shapes as it moves; the original's boats have layers a person meets
+    /// too ([`collision_layers::BOAT`]).
+    pub fn shove_by_vehicles(&self, character: &mut Character, dt: f32) -> Option<Vec3> {
+        if dt <= 0.0 {
+            return None;
+        }
+        let shape = r::Capsule::new_y(character.half_height(), character.radius);
+        let at = pose(character.centre(), Quat::IDENTITY);
+        let around = r::Shape::compute_aabb(&shape, &at);
+        let hulls = r::QueryFilter::default().groups(r::InteractionGroups::new(
+            r::Group::ALL,
+            VEHICLE,
+            r::InteractionTestMode::And,
+        ));
+        let mut push = Vec3::ZERO;
+        let mut met: Vec<r::RigidBodyHandle> = Vec::new();
+        for (_, c) in self
+            .world
+            .query_pipeline_with_filter(hulls)
+            .intersect_aabb_conservative(around)
+        {
+            let Some((h, body)) = c
+                .parent()
+                .and_then(|h| Some((h, self.world.bodies.get(h)?)))
+            else {
+                continue;
+            };
+            if self.of_a_boat(h) {
+                continue;
+            }
+            let Ok(Some(contact)) =
+                rapier3d::parry::query::contact(c.position(), c.shape(), &at, &shape, 0.0)
+            else {
+                continue;
+            };
+            let n = vec3(contact.normal1);
+            let level = n.with_y(0.0);
+            // On top of it, or right under it: no way out on the level
+            // (the 0.3 is invented).
+            if n.y >= character.slope_limit.cos() || level.length() < 0.3 {
+                continue;
+            }
+            let velocity = vec3(body.velocity_at_point(contact.point1));
+            let out = velocity.dot(n).max(0.0)
+                + (-contact.dist / dt).clamp(0.0, crate::people_solid::RECOVERY);
+            let speed = out / level.length();
+            let way = level.normalize();
+            let short = speed - push.dot(way);
+            if short > 0.0 {
+                push += way * short;
+            }
+            met.push(h);
+        }
+        if met.is_empty() {
+            return None;
+        }
+        // Against all else it is a walk: a wall behind them holds them.
+        let others =
+            |_: r::ColliderHandle, c: &r::Collider| c.parent().is_none_or(|h| !met.contains(&h));
+        let moved = self.controller.move_shape(
+            dt,
+            &self
+                .world
+                .query_pipeline_with_filter(walkers().predicate(&others)),
+            &shape,
+            &at,
+            vector(push * dt),
+            |_| {},
+        );
+        character.position += vec3(moved.translation);
+        character.rest = None;
+        Some(vec3(moved.translation) / dt)
+    }
+
+    /// Whether body `h` is a boat's: its hull, or its turret's or gun's.
+    fn of_a_boat(&self, h: r::RigidBodyHandle) -> bool {
+        self.vehicles
+            .iter()
+            .flatten()
+            .filter(|v| v.hull.is_some())
+            .any(|v| {
+                let turret = v.hinge.as_ref();
+                v.controller.chassis == h
+                    || turret.is_some_and(|t| t.body == h)
+                    || turret
+                        .and_then(|t| t.gun.as_ref())
+                        .is_some_and(|g| g.body == h)
+            })
     }
 
     /// The normals, towards `character`, of the faces steeper than its
@@ -21820,6 +21973,60 @@ mod tests {
         assert!(p.cast_ray_keyed(a, b - a, 10.0).is_none(), "but not a shot");
     }
 
+    // A mind's sight ray (0x822E8DF8, mask 0xA008651A) goes through a chain
+    // fence and a loose prop's solid shape (layers 6 and 18) and stops at a
+    // wall, at leaves (19), and at the part of a model that is in its mask,
+    // whichever stands first. A gunner's line is as it was: it meets the
+    // fence.
+    #[test]
+    fn a_minds_sight_passes_a_chain_fence_and_not_what_is_behind_it() {
+        let (a, b) = (Vec3::new(0.0, 1.0, -5.0), Vec3::new(0.0, 1.0, 5.0));
+        let wall = CollisionShape::cuboid(Vec3::new(5.0, 2.0, 0.25));
+        let mut fence = wall.clone();
+        fence.path = PathSolid::Nothing;
+        let mut p = Physics::new();
+        p.add_static(StaticKey::Object(1), &fence, Vec3::ZERO, Quat::IDENTITY);
+        p.step(0.01);
+        assert!(p.mind_sight_hit(a, b).is_none(), "through the fence");
+        assert!(!p.sight_clear(a, b, None), "a gunner's line meets it");
+
+        // A wall behind the fence.
+        let behind = StaticKey::Object(2);
+        p.add_static(behind, &wall, Vec3::Z * 3.0, Quat::IDENTITY);
+        p.step(0.01);
+        let (t, key) = p.mind_sight_hit(a, b).expect("the wall behind it");
+        assert_eq!(key, Some(behind));
+        assert!((t - 7.75).abs() < 0.01, "{t}");
+        p.remove_static(behind);
+
+        // A fence with a solid post at its far end: seen past beside the
+        // post, not through it.
+        let mut part = wall.clone();
+        part.path = PathSolid::Part(r::SharedShape::cuboid(1.0, 2.0, 0.25));
+        p.add_static(StaticKey::Object(1), &part, Vec3::ZERO, Quat::IDENTITY);
+        p.step(0.01);
+        assert!(p.mind_sight_hit(a, b).is_some(), "the post");
+        let aside = Vec3::X * 3.0;
+        assert!(p.mind_sight_hit(a + aside, b + aside).is_none());
+
+        // A loose prop, then leaves.
+        let mut p = Physics::new();
+        let model = two_box_model();
+        let key = StaticKey::Entity(1);
+        p.add_static_as(key, &model, Vec3::ZERO, Quat::IDENTITY, Preset::LooseProp);
+        p.step(DT);
+        assert!(p.mind_sight_hit(a, b).is_none(), "a loose prop");
+        p.add_static_as(key, &model, Vec3::ZERO, Quat::IDENTITY, Preset::Prop);
+        p.step(DT);
+        assert!(p.mind_sight_hit(a, b).is_some(), "a fixed one");
+        let mut p = Physics::new();
+        let mut bush = CollisionShape::cuboid(Vec3::splat(0.05));
+        bush.leaves = Some(r::SharedShape::cuboid(1.0, 1.0, 1.0));
+        p.add_static(key, &bush, Vec3::new(0.5, 1.0, 0.0), Quat::IDENTITY);
+        p.step(DT);
+        assert!(p.mind_sight_hit(a, b).is_some(), "leaves");
+    }
+
     // A broken fence's planks stay its entity's bodies on the 360: a path
     // sweep meeting one plank sizes it up by the box round both, in the
     // fence's frame; a lone piece by its own.
@@ -22183,6 +22390,129 @@ mod tests {
         assert!(none.abs() < 0.05, "no weight, no sinking: {none}");
         let weighed = run(100.0);
         assert!(weighed < -0.5, "100 kg on 200 kg sinks it: {weighed}");
+    }
+
+    /// Where someone standing 0.3 m off the middle of a car's way ends,
+    /// the car having come at them at `speed` for `seconds`: ahead of its
+    /// nose (positive) or not. `shoved`: with
+    /// [`Physics::shove_by_vehicles`].
+    fn driven_at(speed: f32, seconds: f32, shoved: bool) -> (f32, Character) {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        p.step(DT);
+        let mut who = Character::new(Vec3::new(0.3, 0.02, 3.5));
+        for _ in 0..(seconds / DT) as usize {
+            p.set_vehicle_velocity(id, Vec3::Z * speed);
+            p.step(DT);
+            p.move_character(&mut who, Vec3::ZERO, None, DT);
+            if shoved {
+                p.shove_by_vehicles(&mut who, DT);
+            }
+        }
+        let nose = p.vehicle_transform(id).unwrap().w_axis.z + 2.2;
+        (who.position.z - nose, who)
+    }
+
+    // A person's proxy meets a vehicle's hull at any speed (layer 21
+    // against 8 and 9): it takes them along, it doesn't go through them.
+    #[test]
+    fn a_car_takes_someone_along_and_never_goes_through_them() {
+        for speed in [1.0, 2.0, 5.0] {
+            let seconds = 6.0 / speed;
+            let (ahead, who) = driven_at(speed, seconds, true);
+            assert!(ahead > 0.0, "{speed} m/s: {ahead} ahead of its nose");
+            assert!(
+                who.position.y < 0.3,
+                "{speed} m/s: lifted to {}",
+                who.position.y
+            );
+            let (through, _) = driven_at(speed, seconds, false);
+            assert!(
+                through < -1.0,
+                "{speed} m/s: this test shows nothing: {through}"
+            );
+        }
+    }
+
+    // One already inside a car standing still is put out of it at the
+    // proxy's recovery speed, and one beside it or on its roof is left be.
+    #[test]
+    fn someone_inside_a_parked_car_is_put_out_of_it() {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        p.hold_vehicle(id, true);
+        for _ in 0..30 {
+            p.step(DT);
+        }
+        let mut who = Character::new(Vec3::new(0.7, 0.02, 0.0));
+        let first = p.shove_by_vehicles(&mut who, DT).expect("inside it");
+        assert!((first.length() - 1.0).abs() < 0.05, "{first}");
+        for _ in 0..120 {
+            p.shove_by_vehicles(&mut who, DT);
+        }
+        assert!(who.position.x > 1.0 + who.radius - 0.02, "{}", who.position);
+        for at in [Vec3::new(2.0, 0.02, 0.0), Vec3::new(0.0, 3.0, 0.0)] {
+            let mut who = Character::new(at);
+            assert_eq!(p.shove_by_vehicles(&mut who, DT), None);
+        }
+    }
+
+    // Those aboard a boat stand among its shapes as it moves: it pushes
+    // nobody, where a car of the same shape does.
+    #[test]
+    fn a_boat_pushes_nobody() {
+        for boat in [false, true] {
+            let mut p = Physics::new();
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
+            let mut spec = car();
+            if boat {
+                spec.kind = "boat".into();
+            }
+            assert_eq!(spec.is_boat(), boat);
+            let id = p.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+            p.step(DT);
+            p.set_vehicle_velocity(id, Vec3::X * 3.0);
+            let mut who = Character::new(Vec3::new(0.7, 0.02, 0.0));
+            assert_eq!(p.shove_by_vehicles(&mut who, DT).is_none(), boat);
+        }
+    }
+
+    // One killed in a seat goes limp inside the hull's shapes, and a limp
+    // body meets a vehicle's (layer 20 against 8, 9 and 11): it is pressed
+    // out of the hull and comes to rest on something, neither flung off nor
+    // left inside, the vehicle standing or driving on.
+    #[test]
+    fn a_body_gone_limp_in_a_seat_comes_out_of_the_hull() {
+        for speed in [0.0, 8.0] {
+            let mut p = Physics::new();
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
+            let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+            p.step(DT);
+            // Sat up through its roof, hips 0.5 m under it.
+            let sat: Vec<Mat4> = (0..6)
+                .map(|i| Mat4::from_translation(Vec3::new(0.3, 1.0 + 0.2 * i as f32, 0.0)))
+                .collect();
+            let parents: Vec<Option<usize>> = (0..6usize).map(|i| i.checked_sub(1)).collect();
+            let doll = p.add_ragdoll(&parents, &sat, Vec3::Z * speed);
+            let (mut fastest, mut highest) = (0.0f32, 0.0f32);
+            for _ in 0..600 {
+                p.set_vehicle_velocity(id, Vec3::Z * speed);
+                p.step(DT);
+                fastest = fastest.max(p.ragdoll_speed(doll).unwrap());
+                highest = highest.max(p.ragdoll_root(doll).unwrap().0.y);
+            }
+            let place = p.vehicle_transform(id).unwrap().inverse();
+            let (lo, hi) = car().hull;
+            for m in p.ragdoll_nodes(doll).unwrap() {
+                let l = place.transform_point3(m.w_axis.truncate());
+                let deep = (l - lo).min(hi - l).min_element();
+                assert!(deep < 0.05, "{speed} m/s: {l} is {deep} inside");
+            }
+            assert!(fastest < speed + 8.0, "{speed} m/s: flung at {fastest}");
+            assert!(highest < 3.5, "{speed} m/s: thrown to {highest}");
+        }
     }
 
     #[test]
