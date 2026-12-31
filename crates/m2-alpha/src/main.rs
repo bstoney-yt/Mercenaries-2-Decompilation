@@ -74,6 +74,7 @@ mod combat;
 mod combat_music_check;
 mod config;
 mod coop;
+mod coupled_guns_check;
 mod cover;
 mod crew_gun_check;
 mod death;
@@ -427,6 +428,9 @@ struct Options {
     /// `--gunner-wander-check`: how far apart a crewed gun truck's rounds
     /// at her go ([`gunner_wander_check`]).
     gunner_wander_check: bool,
+    /// `--coupled-guns-check`: how many rounds real vehicles' coupled guns
+    /// and pods fire at a shot and a second ([`coupled_guns_check`]).
+    coupled_guns_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -1297,6 +1301,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--vehicle-round-check" => o.vehicle_round_check = true,
             "--vehicle-sounds-check" => o.vehicle_sounds_check = true,
             "--gunner-wander-check" => o.gunner_wander_check = true,
+            "--coupled-guns-check" => o.coupled_guns_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
@@ -2706,6 +2711,13 @@ fn run(
             anyhow::bail!("--gunner-wander-check needs the game (--install)");
         };
         let pass = gunner_wander_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.coupled_guns_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--coupled-guns-check needs the game (--install)");
+        };
+        let pass = coupled_guns_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.fanfare_check {

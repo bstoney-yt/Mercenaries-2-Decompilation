@@ -1458,7 +1458,7 @@ fn seat_gun(v: &crate::scene::ParkedVehicle, seat: usize, switch: usize) -> Opti
     } else {
         let m = v.seat_mount(seat, switch)?;
         let full = || m2_engine::weapons::AiClip::size(m);
-        (&m.weapon, v.rounds_of(m).unwrap_or_else(full))
+        (&m.weapon, v.coupled_rounds(m).unwrap_or_else(full))
     };
     Some(SeatGun {
         template: w.template,
@@ -9058,6 +9058,14 @@ mod tests {
     #[test]
     fn the_gun_box_shows_the_vehicles_weapon_aboard_and_hers_after() {
         let heli = crate::combat::tests::gunship(0.0);
+        // Two guns coupled to fire together: their clips added up
+        // (0x8234D030).
+        let mut pair = crate::combat::tests::gunship(0.0);
+        pair.spec.armed[0].nodes = vec![Some(0)];
+        let mut other = pair.spec.armed[0].clone();
+        other.nodes = vec![Some(1)];
+        pair.spec.armed.push(other);
+        assert_eq!(seat_gun(&pair, 0, 0).map(|g| g.left), Some(600));
         let own = m2_engine::weapons::GunUi {
             icon: 0x30,
             reticle: 0x31,
@@ -9110,7 +9118,7 @@ mod tests {
         // Three rockets fired leave 13 of the 16 (0x8234D030).
         let mut used = crate::combat::tests::gunship(0.0);
         let launcher = used.spec.armed[1].clone();
-        assert!((0..3).all(|_| used.take_round(&launcher)));
+        assert!((0..3).all(|_| used.take_round(&launcher, 0)));
         assert_eq!(seat_gun(&used, 0, 1).map(|g| g.left), Some(13));
         assert_eq!(
             shown(state(mg.clone(), true), CANNON_GUID),
