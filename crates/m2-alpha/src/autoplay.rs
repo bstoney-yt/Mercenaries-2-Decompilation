@@ -452,6 +452,13 @@ const RIDE_NEAR: f32 = 40.0;
 /// One of the scripts' vehicles she hasn't driven is taken from this far,
 /// metres: they brought it for her.
 const RIDE_FRESH: f32 = 150.0;
+/// Once she has set out for a vehicle she keeps to it up to this far,
+/// metres: the way to it may lead away from it first. With the limit for
+/// setting out she turned back as she passed it and set out again, for
+/// 185 s (GurCon052 on the 12-31 nightly: 149 m straight, about 200 m by
+/// the way). [`BOARD_FOR`] still ends a walk that gets her nowhere.
+/// Invented.
+const RIDE_KEEP: f32 = 300.0;
 /// For an outpost or a person further than [`RIDE_FOR`], she sets out for
 /// an empty vehicle no farther than this share of the way there (invented:
 /// 150 m back for a place 160 m off saves nothing).
@@ -3888,7 +3895,7 @@ impl Autoplay {
         // The one she set out for while it is still close (round 6 turned
         // from vehicle to vehicle of the Chinese camp as she passed them).
         if let Some(Goal::Board(i)) = self.goal
-            && near(i, RIDE_FRESH)
+            && near(i, RIDE_KEEP)
         {
             return Some(i);
         }
@@ -4005,10 +4012,10 @@ impl Autoplay {
     /// On foot, the vehicle to take to an outpost or a person at `at`:
     /// farther than [`RIDE_FOR`], the nearest empty one she may ride within
     /// [`RIDE_FRESH`] of her and [`RIDE_SHARE`] of the way there; the one
-    /// she has set out for while it stays close. Only an empty one: these
-    /// goals took none before, and running after each car that passes on a
-    /// long way would keep her from it. Not from inside the scripts'
-    /// bounds to outside them.
+    /// she has set out for while it is within [`RIDE_KEEP`]. Only an empty
+    /// one: these goals took none before, and running after each car that
+    /// passes on a long way would keep her from it. Not from inside the
+    /// scripts' bounds to outside them.
     fn ride_for(&self, game: &Game, here: Vec3, at: Vec3, live: &[&Mark]) -> Option<usize> {
         let p = game.scene.player.as_ref()?;
         // Across the ground, as she drives: got out below someone on a
@@ -4022,7 +4029,7 @@ impl Autoplay {
             return None;
         }
         let vehicles = &game.scene.vehicles;
-        let fit = |i: usize| -> Option<f32> {
+        let fit = |i: usize, within_her: f32| -> Option<f32> {
             let v = vehicles.get(i)?;
             let stands = vehicle_at(game, i)?.w_axis.truncate();
             (v.guid.is_some()
@@ -4031,16 +4038,16 @@ impl Autoplay {
                 // Goods on it are for somewhere else.
                 && !game.scene.props.carrying(i)
                 && within(&self.keep, stands)
-                && self.may_ride(game, i, here, RIDE_FRESH, live))
+                && self.may_ride(game, i, here, within_her, live))
             .then(|| stands.distance(here))
         };
         if let Some(Goal::Board(i)) = self.goal
-            && fit(i).is_some()
+            && fit(i, RIDE_KEEP).is_some()
         {
             return Some(i);
         }
         (0..vehicles.len())
-            .filter_map(|i| Some((i, fit(i)?)))
+            .filter_map(|i| Some((i, fit(i, RIDE_FRESH)?)))
             .filter(|&(_, d)| d < far * RIDE_SHARE)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
@@ -11179,6 +11186,50 @@ mod tests {
         // At the wheel she goes on to it.
         let driving: With<'_> = &|g, _| g.scene.player.as_mut().unwrap().driving = Some(0);
         assert!(walks(&goal(1600.0, &[0.0, 27.0], driving)));
+    }
+
+    /// GurCon052 on the 12-31 nightly, on made-up places: a car 149 m off
+    /// whose way led away from it first. Past 150 m she gave it up and went
+    /// back, so it was close enough again, by turns for 185 s. She keeps to
+    /// it, and lets go of one beyond [`RIDE_KEEP`]. Bot behaviour, not the
+    /// game's.
+    fn keeps_to_a_car_whose_way_leads_away(kind: &str) {
+        let mut game = on_foot_among(Vec::new());
+        let car = Vec3::X * (RIDE_FRESH - 1.0);
+        game.scene.vehicles.push(an_empty_car(0x82, car));
+        let mut auto = Autoplay::default();
+        let marks = [a_mark(kind, 700.0)];
+        // A made-up way: 20 m off from the car, then to it. The walk itself
+        // is not run here: while she goes for the car she is put on along
+        // it, else back.
+        let (mut gone, mut turns, mut last) = (0.0_f32, 0, false);
+        for _ in 0..200 {
+            let x = if gone < 20.0 { -gone } else { gone - 40.0 };
+            stand_at(&mut game, Vec3::X * x);
+            auto.step(&mut game, &marks, &[], &[], 1.0 / 60.0);
+            let to_car = auto.goal == Some(Goal::Board(0));
+            turns += u32::from(to_car != last);
+            last = to_car;
+            gone = (gone + if to_car { 0.5 } else { -0.5 }).max(0.0);
+        }
+        assert_eq!((turns, last), (1, true), "{gone} m along");
+        // Much farther off, it is let go.
+        stand_at(&mut game, car - Vec3::X * (RIDE_KEEP + 5.0));
+        auto.step(&mut game, &marks, &[], &[], 1.0 / 60.0);
+        let goal = &auto.goal;
+        assert!(matches!(goal, Some(Goal::Reach { .. })), "{goal:?}");
+    }
+
+    /// For an outpost ([`Autoplay::ride_for`]).
+    #[test]
+    fn a_car_set_out_for_to_an_outpost_is_kept_to_as_its_way_leads_away() {
+        keeps_to_a_car_whose_way_leads_away("outpost");
+    }
+
+    /// For a place to get to ([`Autoplay::ride_near`]).
+    #[test]
+    fn a_car_set_out_for_to_a_place_is_kept_to_as_its_way_leads_away() {
+        keeps_to_a_car_whose_way_leads_away("objective");
     }
 
     /// A vehicle that got her nowhere is not taken again, but the next one
