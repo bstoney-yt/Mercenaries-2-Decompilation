@@ -804,6 +804,88 @@ mod tests {
         assert_eq!(run(&mut o, &mut play, 5.0), [(MAN, true)]);
     }
 
+    /// The whole way of OilCon021's man, by a script of our own that asks
+    /// for the same things in the same order: he sits; she comes within
+    /// 4 m and he is told off the chair, then to face the one the event
+    /// named, again every 4 s, with the role `Idle` after it. He turns to
+    /// her (and again, having stepped back towards his post between), and
+    /// no script fails.
+    #[test]
+    fn one_told_off_his_chair_as_she_comes_turns_to_her() {
+        use m2_game::api::Command;
+        let mut o = Orders::default();
+        let mut play = by_a_layers_chair();
+        let stand = |play: &(Game, Mission, Fleet), at: Vec3| {
+            let mut w = play.1.world().borrow_mut();
+            let her = w.objects.get_mut(&m2_game::mission::PLAYER).unwrap();
+            *her.position = at.to_array();
+        };
+        // Behind him as he first stands and as he sits.
+        let near = Vec3::new(0.5, 0.0, -2.5);
+        stand(&play, Vec3::Z * -20.0);
+        play.1
+            .lua()
+            .load(
+                r#"
+                local man = Pg.GetGuidByName("MailTalk")
+                local face
+                function face(task, who)
+                    Ai.Goal({ AIGuid = man, Target = who[1], Goal = "Face", Position = true,
+                        Priority = "hiPri" })
+                    Event.Create(Event.TimerRelative, { 4 }, face, { task, who })
+                    Ai.Role({ AIGuid = man, Role = "Idle", Priority = "hiPri" })
+                end
+                local function off(task, who)
+                    Ai.Goal({ AIGuid = man, Goal = "Exit", Priority = "hiPri", Force = true,
+                        Callback = face, CallbackData = { task, who } })
+                end
+                Ai.Goal({ AIGuid = man, Target = Pg.GetGuidByName("UPseat"), Goal = "Enter",
+                    Priority = "hiPri", Callback = function(task)
+                        Ai.Goal({ AIGuid = man, Goal = "Idle", Priority = "hiPri" })
+                        Event.Create(Event.ObjectProximity,
+                            { Player.GetAnyCharacter(), man, "<", 4, false, false },
+                            off, { task })
+                    end, CallbackData = { {} } })
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let mut told = Vec::new();
+        let mut log = Vec::new();
+        let mut go = |play: &mut (Game, Mission, Fleet), seconds: f32| {
+            for _ in 0..(seconds / DT).round() as u32 {
+                play.1.tick(f64::from(DT));
+                for c in play.1.take_commands() {
+                    match c {
+                        Command::Order { guid: MAN, order } => {
+                            told.push(order);
+                            o.give(MAN, order);
+                        }
+                        Command::Follow { guid, .. } => {
+                            play.0.scene.people.follow(guid, None, None);
+                        }
+                        _ => {}
+                    }
+                }
+                for (who, done) in run(&mut o, play, DT) {
+                    play.1.goal_ended(who, done);
+                }
+                log.extend(play.1.take_log());
+            }
+        };
+        go(&mut play, 5.0);
+        assert!(play.0.scene.people.npcs[0].seated_at_use());
+        stand(&play, near);
+        go(&mut play, 8.0);
+        assert!(!play.0.scene.people.npcs[0].seated_at_use());
+        let face = Order::Face(Aim::Place(near.to_array()));
+        assert_eq!(told[1..], [Order::Exit, face, face]);
+        let off = play.0.scene.people.off_heading(MAN, near).unwrap();
+        assert!(off < 0.1, "{off} radians off her");
+        let failed: Vec<_> = log.iter().filter(|l| l.contains("error")).collect();
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
     /// `Exit` to one still on their way to the chair: it fails, as they are
     /// in no seat, and they do not go on to sit down.
     #[test]

@@ -4,8 +4,10 @@ Playtest item 29: the UP soldier of The Devastator (OilCon021) stood by his
 chair. Changed 2026-12-31 from the contract's script, the 360 program's
 decompiled text and the port's code. A first version (PR 1963) was played with
 `--up-seat-check` and failed: his order ended at once (see "Why he still did not
-sit"). The version here has **not been played**, and nothing was compared with a
-running original.
+sit"). The next (PR 1977) was played with the same check: he sat and got up, but
+did not turn to the player. Why, and the fix, are in
+[proximity-passes-a-list.md](proximity-passes-a-list.md); with that fix it has
+**not been played**. Nothing was compared with a running original.
 
 ## Original
 
