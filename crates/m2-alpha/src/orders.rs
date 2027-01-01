@@ -68,7 +68,8 @@ pub const EXIT_FOR: f32 = 5.0;
 enum Status {
     Running,
     Done,
-    Failed,
+    /// Not done, and why, for the log.
+    Failed(&'static str),
     /// Nobody to carry it out any more: its callback is not called.
     Dropped,
 }
@@ -198,7 +199,7 @@ impl Orders {
             eprintln!("orders: {status:?}: {:x?} of {guid:#x}", r.order);
             match status {
                 Status::Done => ended.push((guid, true)),
-                Status::Failed => ended.push((guid, false)),
+                Status::Failed(_) => ended.push((guid, false)),
                 Status::Running | Status::Dropped => {}
             }
         }
@@ -214,7 +215,7 @@ impl Orders {
     ) -> Status {
         let riding = mission.world().borrow().vehicle_of(guid);
         match r.order {
-            Order::MoveWithinBoundary => Status::Failed,
+            Order::MoveWithinBoundary => Status::Failed("not carried out here"),
             Order::Enter { target, role } => {
                 self.enter(guid, (target, role), r, (game, mission, fleet))
             }
@@ -233,7 +234,7 @@ impl Orders {
                             game.paths.brake(v, guid);
                             Status::Dropped
                         }
-                        _ => Status::Failed,
+                        _ => Status::Failed("they drive nothing that brakes"),
                     }
                 }
                 None => match game.scene.people.speed(guid) {
@@ -244,10 +245,10 @@ impl Orders {
             Order::Face(_) | Order::Speak(_)
                 if riding.is_some() || game.scene.people.seated_by_order(guid) =>
             {
-                Status::Failed
+                Status::Failed("they are seated")
             }
             Order::Face(aim) => match turn_to(game, mission, guid, aim) {
-                Turn::Gone => Status::Failed,
+                Turn::Gone => Status::Failed("whom or what they were to face is gone"),
                 Turn::Faced => Status::Done,
                 Turn::Turning => Status::Running,
             },
@@ -257,7 +258,7 @@ impl Orders {
                     r.clock += dt;
                 }
                 match turn {
-                    Turn::Gone => Status::Failed,
+                    Turn::Gone => Status::Failed("whom or what they were to face is gone"),
                     _ if r.clock > SPEAK_FOR => Status::Done,
                     _ => Status::Running,
                 }
@@ -302,13 +303,13 @@ impl Orders {
                     return Status::Done;
                 }
                 let Some(v) = riding else {
-                    return Status::Failed;
+                    return Status::Failed("they are in no vehicle");
                 };
                 let Some(i) = vehicle_index(&game.scene.vehicles, v) else {
                     return Status::Running;
                 };
                 if !game.scene.vehicles[i].spec.is_helicopter() {
-                    return Status::Failed;
+                    return Status::Failed("their vehicle is no helicopter");
                 }
                 let label = &game.scene.vehicles[i].spec.label;
                 if game.gunships.order(v, guid, label, false) {
@@ -340,7 +341,7 @@ impl Orders {
             return sit_down(game, guid, thing, r);
         }
         if there != Some(true) {
-            return Status::Failed;
+            return Status::Failed("it is destroyed or not in the world");
         }
         if riding.is_some() {
             bring_out(game, mission, fleet, guid);
@@ -351,7 +352,7 @@ impl Orders {
         };
         let car = vehicle_index(&game.scene.vehicles, target);
         if car.is_some_and(|i| game.scene.vehicles[i].wrecked) {
-            return Status::Failed;
+            return Status::Failed("it is a wreck");
         }
         let taken = taken(game, mission, target);
         let claims = &self.claims;
@@ -382,7 +383,7 @@ impl Orders {
             to.map(|(to, stuck)| (to, stuck, game.scene.people.hurry(guid, faster)))
         };
         let Some((to, stuck, pace)) = picked else {
-            return Status::Failed;
+            return Status::Failed("no free seat for the role");
         };
         let score = seats::claim_score(at.distance_squared(to.at));
         if !ai_board::claim(&mut self.claims, target, to.seat, guid, score) {
@@ -396,7 +397,7 @@ impl Orders {
             return Status::Done;
         }
         if stuck {
-            return Status::Failed;
+            return Status::Failed("they cannot get there");
         }
         if r.boards == Boards::Picking {
             eprintln!(
@@ -537,12 +538,12 @@ fn off_what_is_gone(game: &mut Game) {
 fn get_up(game: &mut Game, guid: u32, r: &mut Running, dt: f32) -> Status {
     let people = &mut game.scene.people;
     let Some(who) = people.index_of(guid) else {
-        return Status::Failed;
+        return Status::Failed("they are not in play");
     };
     let n = &mut people.npcs[who];
     if r.boards != Boards::Bench && !n.seated_at_use() {
         n.leave_use();
-        return Status::Failed;
+        return Status::Failed("they are in no seat");
     }
     r.boards = Boards::Bench;
     if !n.leave_use() {
@@ -550,7 +551,7 @@ fn get_up(game: &mut Game, guid: u32, r: &mut Running, dt: f32) -> Status {
     }
     r.clock += dt;
     if r.clock > EXIT_FOR {
-        Status::Failed
+        Status::Failed("still in the seat after 5 s")
     } else {
         Status::Running
     }
@@ -559,7 +560,7 @@ fn get_up(game: &mut Game, guid: u32, r: &mut Running, dt: f32) -> Status {
 /// A step of sitting down at the thing `key`.
 fn sit_down(game: &mut Game, guid: u32, key: StaticKey, r: &mut Running) -> Status {
     if !stands(game, key) {
-        return Status::Failed;
+        return Status::Failed("it does not stand whole where its layer has it");
     }
     let people = &mut game.scene.people;
     let Some(who) = people.index_of(guid) else {
@@ -570,15 +571,15 @@ fn sit_down(game: &mut Game, guid: u32, key: StaticKey, r: &mut Running) -> Stat
         return match n.using() {
             Some(_) if n.seated_at_use() => Status::Done,
             Some(_) => Status::Running,
-            None => Status::Failed,
+            None => Status::Failed(n.gave_up().unwrap_or("they left it")),
         };
     }
     let Some(world) = &game.scene.world else {
         return Status::Running;
     };
     let source = game.scene.source.as_mut();
-    if !game.social.send(&world.index, source, people, key, who) {
-        return Status::Failed;
+    if let Err(no) = game.social.send(&world.index, source, people, key, who) {
+        return Status::Failed(no.why());
     }
     r.boards = Boards::Bench;
     Status::Running
@@ -637,7 +638,8 @@ mod tests {
     const SEAT_AT: Vec3 = Vec3::new(1.5, 0.4, 0.0);
 
     /// `MAN` stands 1.5 m from `CHAIR`, a chair with one seat a state layer
-    /// placed, whose own uses last 20 s; its clips take a second each.
+    /// placed, whose own uses last 20 s; its clips take a second each. His
+    /// body has other bones than the people's rig, as the OC Soldier's has.
     fn by_a_layers_chair() -> (Game, Mission, Fleet) {
         use crate::npc::{Brain, Npc, tests::ground};
         use m2_assets::animation_table::{ANY, AnimationTable};
@@ -732,7 +734,8 @@ mod tests {
         world.physics = ground();
         scene.world = Some(world);
         scene.props.show_for_test(CHAIR, placed.position);
-        let rig = crate::scene::tests::rig_of(4);
+        let tables = (actions.clone(), vehicles.clone());
+        let rig = crate::scene::tests::soldiers_rig(&mut scene, 4, tables);
         let post = Brain::Post { facing: 0.0 };
         let mut n = Npc::new(0, &rig, Vec3::ZERO, 0.0, post, Some(MAN));
         n.landed = true;
@@ -823,6 +826,56 @@ mod tests {
         };
         assert_eq!(ended, [(MAN, false)]);
         assert!((waited - EXIT_FOR).abs() < 0.1, "{waited} s");
+    }
+
+    /// An `Enter` that fails says why: OilCon021's man's did not, and his
+    /// rig lacked the clip.
+    #[test]
+    fn a_failed_enter_says_why() {
+        type Play = (Game, Mission, Fleet);
+        let why = |spoil: &dyn Fn(&mut Play), later: &dyn Fn(&mut Play)| {
+            let mut o = Orders::default();
+            let mut play = by_a_layers_chair();
+            spoil(&mut play);
+            let mut r = Running {
+                order: ON,
+                boards: Boards::default(),
+                clock: 0.0,
+            };
+            let mut step = |play: &mut Play| {
+                let (game, mission, fleet) = play;
+                o.carry_out(MAN, &mut r, (game, mission, fleet), DT)
+            };
+            let first = step(&mut play);
+            if first != Status::Running {
+                return first;
+            }
+            later(&mut play);
+            let physics = &mut play.0.scene.world.as_mut().unwrap().physics;
+            let people = &mut play.0.scene.people;
+            people.update(physics, &[], Vec3::ZERO, None, DT);
+            step(&mut play)
+        };
+        let nothing = |_: &mut Play| {};
+        assert_eq!(why(&nothing, &nothing), Status::Done);
+        let no_clip = |p: &mut Play| {
+            p.0.scene.people.npcs[0].rig = crate::scene::tests::rig_of(1);
+        };
+        let gone = |p: &mut Play| {
+            let physics = &mut p.0.scene.world.as_mut().unwrap().physics;
+            p.0.scene.props.hide(physics, [CHAIR]);
+        };
+        let held = |p: &mut Play| p.0.scene.people.npcs[0].held = true;
+        for (got, want) in [
+            (why(&no_clip, &nothing), "their rig lacks the clip"),
+            (why(&gone, &nothing), "it does not stand whole"),
+            (why(&nothing, &held), "the scripts hold them"),
+        ] {
+            let Status::Failed(got) = got else {
+                panic!("{got:?}, not failed: {want}");
+            };
+            assert!(got.starts_with(want), "{got}, not {want}");
+        }
     }
 
     /// The chair wrecked, or gone with its layer: he is on his feet, and
