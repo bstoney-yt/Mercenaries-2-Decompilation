@@ -3514,6 +3514,13 @@ impl Game {
             .as_ref()
             .and_then(|p| p.driving)
             .map(|i| crate::npc::VEHICLES + i as u32);
+        self.scene.people.her_body = self
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| self.scene.vehicles.get(i))
+            .and_then(|v| v.id);
         self.scene.people.her_arms =
             Some(driven.unwrap_or(crate::npc::Arms::Person(self.combat.carried_hints())));
         if let Some(world) = &mut self.scene.world
@@ -9182,26 +9189,13 @@ impl Game {
             _ => false,
         };
         self.disguise_shots = riding.zip(shots);
-        // Soldiers whose fresh, seen record of her is within the radius
-        // (0x822DF988), by their spawn's guid.
-        let radius = scale.unwrap_or_default().radius;
-        let watchers: Vec<(u32, f32)> = match (faction, riding) {
-            (Some(_), Some(_)) => (self.scene.people.npcs.iter())
-                .filter(|n| n.alive)
-                .filter_map(|n| {
-                    let rec = n.senses.get(crate::npc::HER)?;
-                    m2_engine::ai_sense::feeds_disguise(rec, &n.disguise_gate(), radius)
-                        .then_some((n.spawn?, rec.distance))
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+        let words = car.map(|v| vehicle_words(&v.spec.kind, v.spec.mass));
         // The vehicle she rides hit someone, anyone, for at least 1: the
         // 360 gives away the disguise of every player riding it
         // (0x824203F0 → 0x82445938 → 0x824457F8).
         let ran_over = riding.is_some_and(|i| self.vehicles_hit_someone.contains(&i));
         self.vehicles_hit_someone.clear();
-        let tick = crate::disguise::Tick {
+        let mut tick = crate::disguise::Tick {
             enabled,
             vehicle: riding,
             faction,
@@ -9210,8 +9204,13 @@ impl Game {
             ai_rider: !self.scene.people.aboard().is_empty(),
             hit: ran_over,
             fired,
-            watchers,
+            ..Default::default()
         };
+        self.disguise.watch(
+            &mut self.scene.people,
+            &mut tick,
+            &words.unwrap_or_default(),
+        );
         let out = self.disguise.update(tick, dt);
         self.scene.people.set_disguise(self.disguise.holds());
         out
@@ -9221,7 +9220,7 @@ impl Game {
 /// The chatter words true of a vehicle of catalogue kind `kind` and mass
 /// `mass` (`Chatter_TargetMatches` by its class, [`m2_engine::chatter_lines`]):
 /// `Vehicle` and its class's word; `Truck` for a car over 3,000 kg.
-fn vehicle_words(kind: &str, mass: f32) -> Vec<u32> {
+pub(crate) fn vehicle_words(kind: &str, mass: f32) -> Vec<u32> {
     use m2_engine::chatter_lines::TargetWord;
     let class = match kind {
         "tank" => Some(TargetWord::Tank),

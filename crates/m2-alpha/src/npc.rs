@@ -2150,6 +2150,12 @@ pub struct Npc {
     pub her_visibility: f32,
     /// From how far those with `Hearing` 1 can hear her, metres.
     pub her_audibility: f32,
+    /// The body of the vehicle she drives, which does not hide her from
+    /// them ([`LineTo::Her`]).
+    her_body: Option<m2_engine::VehicleId>,
+    /// He has remarked on her since his record of her was made (its +0xE8
+    /// bit 0x20000000, 0x822DAEE8).
+    her_remarked: bool,
     /// Saw her this tick for the first time in the fight (smarter: he
     /// calls it out).
     spotted: bool,
@@ -2523,6 +2529,20 @@ pub struct LinePost {
     pub radius: f32,
     pub priority: u8,
     pub tag: LineTag,
+}
+
+/// What a sight line goes to ([`Npc::sees_within`]). It runs all the way
+/// to it, and the 360 takes a line that first meets its own subject for
+/// clear (0x822FAEC8).
+#[derive(Clone, Copy)]
+enum LineTo {
+    /// A person, through no vehicle.
+    Person,
+    /// A vehicle, through its own body.
+    Vehicle(m2_engine::VehicleId),
+    /// Her, through the body of the vehicle she drives: the 360 has a
+    /// record of that vehicle and one of her, the port one for both.
+    Her,
 }
 
 /// A person's number from where they came in and which way they faced:
@@ -2954,6 +2974,8 @@ impl Npc {
             weapon_wait: 0.0,
             her_visibility: ON_FOOT_VISIBILITY,
             her_audibility: 0.0,
+            her_body: None,
+            her_remarked: false,
             spotted: false,
             cover: None,
             hit: false,
@@ -4963,12 +4985,13 @@ impl Npc {
     }
 
     /// What keeps him from feeding her disguise meter
-    /// ([`m2_engine::ai_sense::DisguiseGate`]): a civilian (here, one of
-    /// no army: a stand-in for the 360's `Civ` label), or aboard his
-    /// task's vehicle (not modelled: never).
+    /// ([`m2_engine::ai_sense::DisguiseGate`]): a civilian, by the `Civ`
+    /// label as in the 360 (0x822D7D50) where it is known
+    /// ([`is_civilian`](Self::is_civilian)), or at a wheel (not modelled:
+    /// never).
     pub fn disguise_gate(&self) -> m2_engine::ai_sense::DisguiseGate {
         m2_engine::ai_sense::DisguiseGate {
-            civilian: self.faction.is_none(),
+            civilian: self.is_civilian(),
             task_object: false,
             aboard: false,
         }
@@ -5033,7 +5056,7 @@ impl Npc {
         self.aware_look = LOOK_EVERY;
         let reach = self.ai.vision * self.her_visibility * self.her_reach();
         let head = at + Vec3::Y * (SEEN_FROM - crate::combat::TARGET_HEIGHT);
-        if self.sees_within(physics, head, reach, false, None) {
+        if self.sees_within(physics, head, reach, false, LineTo::Her) {
             self.unsensed = 0.0;
         }
     }
@@ -5090,17 +5113,35 @@ impl Npc {
         any_way: bool,
         body: Option<m2_engine::VehicleId>,
     ) -> bool {
-        self.sees_within(physics, target, self.sight(), any_way, body)
+        let to = body.map_or(LineTo::Person, LineTo::Vehicle);
+        self.sees_within(physics, target, self.sight(), any_way, to)
     }
 
-    /// [`sees_past`](Self::sees_past), as far as `reach` metres.
+    /// [`sees`](Self::sees) her at `target`, on foot or at the wheel
+    /// ([`LineTo::Her`]).
+    fn sees_her(&self, physics: &Physics, target: Vec3, any_way: bool) -> bool {
+        self.sees_within(physics, target, self.sight(), any_way, LineTo::Her)
+    }
+
+    /// Whether he sees whom he is on to at `target`: her, or while he goes
+    /// for another ([`Npc::foe_at`]) that one.
+    fn sees_foe(&self, physics: &Physics, target: Vec3, any_way: bool) -> bool {
+        if self.foe_at.is_none() {
+            self.sees_her(physics, target, any_way)
+        } else {
+            self.sees_past(physics, target, any_way, self.foe_body)
+        }
+    }
+
+    /// Whether he sees `line`'s subject at `target`, as far as `reach`
+    /// metres.
     fn sees_within(
         &self,
         physics: &Physics,
         target: Vec3,
         reach: f32,
         any_way: bool,
-        body: Option<m2_engine::VehicleId>,
+        line: LineTo,
     ) -> bool {
         let eye = self.character.position + Vec3::Y * EYE;
         let to = target - eye;
@@ -5113,11 +5154,15 @@ impl Npc {
         if !any_way && distance >= m2_engine::ai_sense::NEAR_SIGHT && !self.faces(to) {
             return false;
         }
-        if let Some(body) = body {
-            return physics
-                .cast_ray_vehicle(eye, to / distance, distance, Some(body))
-                .is_none();
-        }
+        let hers = match line {
+            LineTo::Vehicle(body) => {
+                return physics
+                    .cast_ray_vehicle(eye, to / distance, distance, Some(body))
+                    .is_none();
+            }
+            LineTo::Person => None,
+            LineTo::Her => self.her_body,
+        };
         // All the way to her: the 360's request runs to the subject
         // (0x822E8DF8). Its mask, 0xA008651A (layers 1, 3, 4, 8, 10, 13,
         // 14, 19, 29, 31), has layer 19, which the alpha's leaves are on
@@ -5125,7 +5170,7 @@ impl Npc {
         // as the gunners'. It has no layer 6 or 18: a chain-link fence or a
         // loose prop does not ([`Physics::mind_sight_hit`]). Nor 21:
         // people never stop it (the alpha's people are no colliders).
-        physics.mind_sight_hit(eye, target).is_none()
+        physics.mind_sight_hit_past(eye, target, hers).is_none()
     }
 
     /// Whether what lies `to` from his eyes is within his view, his
@@ -5357,7 +5402,7 @@ impl Npc {
             if self.foe_at.is_none() {
                 self.aware_look = LOOK_EVERY * 1.5;
             }
-            if self.sees_past(physics, threat, true, self.foe_body) {
+            if self.sees_foe(physics, threat, true) {
                 self.spotted |= self.unseen > LOOK_EVERY * 1.5 || self.last_seen.is_none();
                 self.last_seen = Some(threat);
                 self.unseen = 0.0;
@@ -6580,7 +6625,7 @@ impl Npc {
                     Some(_) => t,
                 };
                 if let Some(t) = threat
-                    && (self.sees_past(physics, seen_at(t), false, self.foe_body) || self.hears(t))
+                    && (self.sees_foe(physics, seen_at(t), false) || self.hears(t))
                 {
                     self.alert = true;
                     self.spotted = true;
@@ -7676,6 +7721,8 @@ pub struct People {
     /// The vehicle she drives (its record number), while she drives one:
     /// soldiers on to her chase it ([`m2_engine::ai_goals::chase`]).
     pub her_driving: Option<u32>,
+    /// That vehicle's body, which does not hide her ([`LineTo::Her`]).
+    pub her_body: Option<m2_engine::VehicleId>,
     /// The vehicles moving near the people this frame: where, how fast,
     /// half their width ([`Self::vehicles_near`]).
     pub moving_vehicles: Vec<(Vec3, Vec3, f32)>,
@@ -7769,8 +7816,6 @@ pub struct People {
     /// Her row of it: her vehicle's `ModifierKey` while she drives one,
     /// else `Hero`'s.
     pub her_row: Option<u32>,
-    /// Where she was at the last update, for her speed.
-    her_last: Option<Vec3>,
     /// The minds that had records last update, by number, and those that
     /// went or were reset at it ([`take_dropped_minds`](Self::take_dropped_minds)).
     sensing: HashSet<u32>,
@@ -7850,12 +7895,12 @@ impl IdleTally {
                 self.shooting += dt;
             } else if speed > 0.3 {
                 self.moving += dt;
-            } else if n.sees(physics, threat, true) {
+            } else if n.sees_her(physics, threat, true) {
                 self.still_seen += dt;
             } else {
                 self.still_unseen += dt;
             }
-        } else if !n.alert && d < UNAWARE_RANGE && n.sees(physics, threat, true) {
+        } else if !n.alert && d < UNAWARE_RANGE && n.sees_her(physics, threat, true) {
             self.unaware += dt;
         }
     }
@@ -9761,6 +9806,7 @@ impl People {
         use m2_engine::ai_target::LOOKS_PER_FRAME;
         let n = &mut self.npcs[i];
         n.senses.tick(dt);
+        n.her_remarked &= n.senses.knows(HER);
         let due = n.lanes.tick(dt);
         let known: Vec<u32> = n.senses.sighted().collect();
         let block = n.sense_block();
@@ -9787,7 +9833,8 @@ impl People {
             } else {
                 at
             };
-            if *looks > LOOKS_PER_FRAME || !n.sees(physics, seen_at, false) {
+            let sees = if who == HER { Npc::sees_her } else { Npc::sees };
+            if *looks > LOOKS_PER_FRAME || !sees(n, physics, seen_at, false) {
                 continue;
             }
             let audibility = if who == HER { n.her_audibility } else { 0.0 };
@@ -9854,13 +9901,10 @@ impl People {
             }))
             .collect();
         let her_arms = self.her_arms.unwrap_or(HER_ON_FOOT);
-        // Her lane, by how far she moved since the last update.
-        let her_speed = match (threat, self.her_last) {
-            (Some(t), Some(l)) if dt > 0.0 => t.distance(l) / dt,
-            _ => 0.0,
-        };
-        self.her_last = threat;
-        let her_lane = lane_of(her_speed);
+        // A player, and a vehicle with one aboard, is looked at on every
+        // think, however slow: 0x822F4178 sets its flag 0x4000000000,
+        // which 0x822F1198 puts in lane 0.
+        let her_lane = lane(0.0, f32::INFINITY, false, true);
         let horn = self.horn;
         self.post_deaths();
         let events = self.stimuli.events.clone();
@@ -9878,10 +9922,12 @@ impl People {
         // Everyone's, soldier or not: the clock of one whose side stands
         // down runs on until it fights her again.
         for n in self.npcs.iter_mut().filter(|n| n.alive) {
+            n.her_body = self.her_body;
             n.sense_her(threat, dt);
             n.look_for_her(physics, threat, dt);
         }
         let her_driving = self.her_driving;
+        let disguised = self.disguised_as.is_some();
         self.budget.start(self.npcs.len());
         // Sight checks so far this frame, across all of them.
         let mut looks = 0usize;
@@ -9959,6 +10005,7 @@ impl People {
             let vision = n.ai.vision;
             let held_now = n.slot.who;
             n.senses.tick(dt);
+            n.her_remarked &= n.senses.knows(HER);
             let known: Vec<u32> = n.senses.sighted().collect();
             let block = n.sense_block();
             let mut keep: Vec<u32> = Vec::new();
@@ -10068,22 +10115,19 @@ impl People {
                 }
             }
             n.foe_reach = None;
-            if n.soldier
-                && let Some(t) = threat
-            {
+            // Her: whoever they are to her, at peace, fooled by her disguise
+            // or on to her already, each looks at her and keeps a record
+            // (0x822DB5A8, 0x822DB8C0); her disguise wears down by it
+            // ([`People::watchers`]). Only one who fights her goes for her.
+            if let Some(t) = threat {
                 let d = t.distance(at);
                 let in_slot = n.slot.who == Some(HER);
                 let far = n.her_sight();
                 let fresh = due[her_lane];
                 let told = n.senses.told(HER);
                 let looked = if fresh {
-                    !in_slot
-                        && !n.alert
-                        && {
-                            looks += 1;
-                            looks <= LOOKS_PER_FRAME
-                        }
-                        && n.sees(physics, t, false)
+                    looks += 1;
+                    looks <= LOOKS_PER_FRAME && n.sees_her(physics, t, false)
                 } else {
                     known.contains(&HER)
                 };
@@ -10101,14 +10145,21 @@ impl People {
                         };
                         if let Some(r) = m2_engine::ai_sense::sense(&block, &subject, in_slot, true)
                         {
-                            if !n.senses.knows(HER) {
+                            // His first remark on her (0x822DAEE8): while
+                            // she is disguised he passes her over without
+                            // counting it as made (0x822F1898), so it comes
+                            // once the disguise is gone, however long he has
+                            // watched her. The port's have it only to her
+                            // foes.
+                            if n.soldier && !disguised && !n.her_remarked {
+                                n.her_remarked = true;
                                 spotted.push((i, HER, r.distance));
                             }
                             n.senses.merge(HER, r);
                         }
                     }
                 }
-                if d <= far && (in_slot || n.alert || sighted) {
+                if n.soldier && d <= far && (in_slot || n.alert || sighted) {
                     let seen = m2_engine::ai_target::visible(d, far) * hot;
                     let worth = her_arms.worth(d);
                     n.slot.offer(
@@ -10266,12 +10317,54 @@ impl People {
         self.sensing = now;
     }
 
+    /// Those who watch her in a vehicle whose disguise reaches `radius`
+    /// metres: a fresh, seen record of her within it, and no civilian's
+    /// ([`m2_engine::ai_sense::feeds_disguise`], 0x822DF988).
+    pub fn watchers(&self, radius: f32) -> Vec<crate::disguise::Watching> {
+        (self.npcs.iter().enumerate())
+            .filter(|(_, n)| n.alive)
+            .filter_map(|(person, n)| {
+                let rec = n.senses.get(HER)?;
+                m2_engine::ai_sense::feeds_disguise(rec, &n.disguise_gate(), radius).then_some(
+                    crate::disguise::Watching {
+                        person,
+                        who: n.spawn.unwrap_or(n.shooter),
+                        named: n.spawn.is_some(),
+                        distance: rec.distance,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Each of `watchers` remarks on her (0x822DF988), she the target,
+    /// heard within 50 m: disguised (0x4E1A2D0D, through 0x822D2988), with
+    /// her vehicle the third object (`vehicle`, the words true of it); her
+    /// disguise just worn off (0x2E16ACCD, through 0x822D2920), with none.
+    /// Not ported: the gesture 0x245A306A the first one makes (0x822D29F8).
+    pub fn remark_watched(
+        &mut self,
+        watchers: &[crate::disguise::Watching],
+        seen: m2_engine::ai_sense::SeenOutcome,
+        vehicle: &[u32],
+    ) {
+        use m2_engine::ai_sense::{
+            EVENT_STRENGTH, SEEN_THROUGH_DISGUISE, SEEN_UNDISGUISED, SeenOutcome,
+        };
+        let (event, third) = match seen {
+            SeenOutcome::SeenThroughDisguise => (SEEN_THROUGH_DISGUISE, vehicle),
+            SeenOutcome::SeenUndisguised => (SEEN_UNDISGUISED, &[][..]),
+        };
+        for w in watchers {
+            let mut facts = self.chatter_facts(w.person, Some(HER));
+            facts.third = third.to_vec();
+            self.post(w.person, event, &facts, Some(HER), EVENT_STRENGTH, 0);
+        }
+    }
+
     /// Person `i`'s record of her ([`m2_engine::ai_sense::SenseRecord`]),
     /// for her disguise meter, with what may keep him from feeding it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the vehicle disguise once both are in")
-    )]
+    #[cfg(test)]
     pub fn her_record(
         &self,
         i: usize,
@@ -17515,6 +17608,244 @@ pub(crate) mod tests {
         people.npcs[0].alive = false;
         people.war(&physics, Some(her), 0.25);
         assert_eq!(people.take_dropped_minds(), vec![people.npcs[0].shooter]);
+    }
+
+    /// One armed man of `side` (a civilian: none) at the origin, facing +z,
+    /// at war with nobody of hers, while others are at war.
+    fn lone(side: Option<&'static str>) -> People {
+        let mut people = People::default();
+        // Not on the wall clock: on a loaded machine his turn could wait.
+        people.budget.budget = f32::INFINITY;
+        let post = Brain::Post { facing: 0.0 };
+        let mut n = Npc::new(0, &rig(), Vec3::Y, 0.0, post, Some(1));
+        n.faction = side;
+        n.gun = side.map(|_| rifle());
+        n.soldier = false;
+        n.landed = true;
+        n.character.position = Vec3::ZERO;
+        people.npcs.push(n);
+        people.set_relations([(("Vza", "All"), -80.0)].into_iter().collect());
+        people
+    }
+
+    /// Those who watch her, the radius 30 m, after she sat still at `her`
+    /// for `seconds`.
+    fn watchers_of(
+        people: &mut People,
+        physics: &Physics,
+        her: Vec3,
+        seconds: f32,
+    ) -> Vec<crate::disguise::Watching> {
+        for _ in 0..(seconds / 0.05).round() as usize {
+            people.war(physics, Some(her), 0.05);
+        }
+        people.watchers(30.0)
+    }
+
+    // 0x822DF988, 0x82445EC8: a soldier who does not fight her, fooled by
+    // her disguise or of an army at peace with her, watches her all the
+    // same, and has her for no target. Not past 30 m, not behind him.
+    #[test]
+    fn a_soldier_who_does_not_fight_her_watches_her_and_lets_her_be() {
+        let physics = ground();
+        for side in ["Vza", "Oil"] {
+            let mut people = lone(Some(side));
+            people.set_hostile(["Vza"].into_iter().collect());
+            people.set_disguise(Some("Vza"));
+            assert!(!people.npcs[0].soldier);
+            let her = Vec3::new(0.0, 1.5, 20.0);
+            let seen = watchers_of(&mut people, &physics, her, 2.0);
+            assert_eq!(seen.len(), 1, "{side}");
+            assert!((seen[0].distance - 20.0).abs() < 0.1, "{seen:?}");
+            let n = &people.npcs[0];
+            assert!(n.slot.who.is_none() && !n.alert, "{side} lets her be");
+            assert!(n.foe_at.is_none());
+            assert_eq!(people.sighting_calls, 0, "{side} calls nobody");
+            for her in [Vec3::new(0.0, 1.5, 31.0), Vec3::new(0.0, 1.5, -20.0)] {
+                let mut people = lone(Some(side));
+                let seen = watchers_of(&mut people, &physics, her, 2.0);
+                assert!(seen.is_empty(), "{side} at {her}: {seen:?}");
+            }
+        }
+    }
+
+    // 0x822DF988 asks nothing about what he is doing: one on alert, she in
+    // his slot, goes on watching her.
+    #[test]
+    fn a_soldier_on_to_her_goes_on_watching_her() {
+        let physics = ground();
+        let mut people = lone(Some("Vza"));
+        people.npcs[0].soldier = true;
+        people.npcs[0].alert = true;
+        let her = Vec3::new(0.0, 1.5, 20.0);
+        for _ in 0..5 {
+            let seen = watchers_of(&mut people, &physics, her, 2.0);
+            assert_eq!(people.npcs[0].slot.who, Some(HER));
+            assert_eq!(seen.len(), 1);
+        }
+    }
+
+    // 0x822F4178 and 0x822F1198: a player is looked at on every think,
+    // however slow, so one who sits still stays watched (by her speed he
+    // would look again after 8 s, and his record counts for 0.5 s).
+    #[test]
+    fn one_who_sits_still_stays_watched() {
+        let physics = ground();
+        // The second has no gun: another path ([`People::look_about`]).
+        for gun in [Some(rifle()), None] {
+            let mut people = lone(Some("Vza"));
+            people.npcs[0].gun = gun;
+            let her = Vec3::new(0.0, 1.5, 20.0);
+            for _ in 0..200 {
+                let seen = watchers_of(&mut people, &physics, her, 0.05);
+                assert_eq!(seen.len(), 1, "gun {}", gun.is_some());
+            }
+        }
+    }
+
+    // 0x822DF988 passes over a `Civ` mind.
+    #[test]
+    fn a_civilian_who_sees_her_does_not_watch_her() {
+        let physics = ground();
+        let mut people = lone(None);
+        let her = Vec3::new(0.0, 1.5, 15.0);
+        let seen = watchers_of(&mut people, &physics, her, 1.0);
+        assert!(
+            people.npcs[0]
+                .senses
+                .get(HER)
+                .is_some_and(|r| r.sight > 0.0)
+        );
+        assert!(seen.is_empty(), "{seen:?}");
+    }
+
+    // 0x822FAEC8: a sight line that first meets its own subject is clear.
+    // Sat inside a hull, she is seen through it, by an armed man, by one
+    // without a gun and by one on to her; another's vehicle in between
+    // still hides her.
+    #[test]
+    fn her_own_vehicle_does_not_hide_her() {
+        let mut physics = ground();
+        let spec = tank(m2_engine::tuning::VehicleTuning::default());
+        let hers = physics.add_vehicle(&spec, Vec3::new(0.0, 0.1, 20.0), 0.0);
+        physics.step(1.0 / 60.0);
+        let her = physics
+            .vehicle_transform(hers)
+            .unwrap()
+            .transform_point3(Vec3::Y);
+        for (gun, fights) in [(true, false), (false, false), (true, true)] {
+            let mut people = lone(Some("Vza"));
+            people.npcs[0].gun = gun.then(rifle);
+            people.npcs[0].soldier = fights;
+            assert!(watchers_of(&mut people, &physics, her, 1.0).is_empty());
+            people.her_body = Some(hers);
+            let seen = watchers_of(&mut people, &physics, her, 1.0);
+            assert_eq!(seen.len(), 1, "gun {gun}, fights {fights}");
+            assert!(people.npcs[0].sees_foe(&physics, her, true));
+        }
+        physics.add_vehicle(&spec, Vec3::new(0.0, 0.1, 10.0), 0.0);
+        physics.step(1.0 / 60.0);
+        let mut people = lone(Some("Vza"));
+        people.her_body = Some(hers);
+        assert!(watchers_of(&mut people, &physics, her, 1.0).is_empty());
+    }
+
+    // 0x822DF988, 0x822D2988, 0x822D2920: each who watches her remarks on
+    // it with her as the target: disguised, her vehicle the third object,
+    // at priority 1; her disguise just worn off, none, at 2; both heard
+    // within 50 m. A civilian has nothing to say.
+    #[test]
+    fn those_who_watch_her_ask_who_she_is() {
+        use m2_assets::chatter::{ChatterSet, NO_KEY};
+        use m2_engine::ai_sense::SeenOutcome::{SeenThroughDisguise, SeenUndisguised};
+        use m2_engine::chatter_lines::TargetWord;
+        let physics = ground();
+        let mut people = chatty_squad(&[0.0, 5.0, 10.0]);
+        people.budget.budget = f32::INFINITY;
+        let (merc, car) = (TargetWord::Merc.hash(), TargetWord::Car.hash());
+        let table = people.chatter.get_mut("Vza").unwrap();
+        let line = table.sets[0].lines[0];
+        let set = |event, third, id| ChatterSet {
+            keys: [event, merc, NO_KEY, third, NO_KEY, NO_KEY],
+            lines: vec![m2_assets::chatter::ChatterLine { id, ..line }],
+        };
+        let new = [
+            set(0x4e1a_2d0d, car, 0x888),
+            set(0x4e1a_2d0d, NO_KEY, 0x999),
+            set(0x2e16_accd, car, 0xaaa),
+            set(0x2e16_accd, NO_KEY, 0xbbb),
+        ];
+        table.sets.extend(new);
+        for n in &mut people.npcs {
+            n.soldier = false;
+        }
+        people.npcs[2].faction = None;
+        let her = Vec3::new(5.0, 1.5, 20.0);
+        let seen = watchers_of(&mut people, &physics, her, 1.0);
+        assert_eq!(seen.iter().map(|w| w.person).collect::<Vec<_>>(), [0, 1]);
+        people.take_posts();
+        let vehicle = crate::game::vehicle_words("car", 1500.0);
+        // As the mission runs it, from the gauge full and with no more than
+        // her sitting there: asked until it has worn off, then the other
+        // line for 5 s, then none.
+        use crate::disguise::{Disguise, Tick};
+        let tick = || Tick {
+            enabled: true,
+            vehicle: Some(0),
+            faction: Some("Vza"),
+            scale: Some(Default::default()),
+            ..Tick::default()
+        };
+        let mut d = Disguise::default();
+        for _ in 0..110 {
+            d.update(tick(), 0.1);
+        }
+        let mut heard: Vec<(u32, u32)> = Vec::new();
+        for _ in 0..500 {
+            people.set_disguise(d.holds());
+            people.war(&physics, Some(her), 0.1);
+            people.take_posts();
+            let mut t = tick();
+            d.watch(&mut people, &mut t, &vehicle);
+            d.update(t, 0.1);
+            for p in people.take_posts().iter().filter(|p| p.tag.speaker == 0) {
+                match heard.last_mut().filter(|h| h.0 == p.tag.event) {
+                    Some(h) => h.1 += 1,
+                    None => heard.push((p.tag.event, 1)),
+                }
+            }
+        }
+        let [(ask, asked), (worn, told)] = heard[..] else {
+            panic!("{heard:x?}");
+        };
+        assert_eq!((ask, worn), (0x4e1a_2d0d, 0x2e16_accd));
+        // 40 s and 5 s, at ten a second.
+        assert!(asked.abs_diff(400) <= 2, "{asked}");
+        assert!(told.abs_diff(50) <= 2, "{told}");
+        people.remark_watched(&seen, SeenThroughDisguise, &vehicle);
+        let posts = people.take_posts();
+        assert!(posts.iter().all(|p| (p.priority, p.radius) == (1, 50.0)));
+        assert!(posts.iter().all(|p| p.tag.who == Some(HER)));
+        let lines = |posts: &[LinePost]| -> Vec<(usize, u32, Vec<u32>)> {
+            (posts.iter())
+                .map(|p| {
+                    let ids = p.sets.iter().map(|s| s.lines[0].id).collect();
+                    (p.tag.speaker, p.tag.event, ids)
+                })
+                .collect()
+        };
+        let asks = vec![0x888, 0x999];
+        assert_eq!(
+            lines(&posts),
+            [(0, 0x4e1a_2d0d, asks.clone()), (1, 0x4e1a_2d0d, asks)]
+        );
+        people.remark_watched(&seen, SeenUndisguised, &vehicle);
+        let posts = people.take_posts();
+        assert!(posts.iter().all(|p| (p.priority, p.radius) == (2, 50.0)));
+        assert_eq!(
+            lines(&posts),
+            [(0, 0x2e16_accd, vec![0xbbb]), (1, 0x2e16_accd, vec![0xbbb])]
+        );
     }
 
     // 0x822D8890 / 0x822DE528: a soldier with her in sight calls her out;

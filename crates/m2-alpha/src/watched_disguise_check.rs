@@ -374,3 +374,50 @@ fn parked(spec: VehicleSpec, body: m2_engine::VehicleId) -> ParkedVehicle {
         gone: false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use m2_assets::chatter::{ChatterLine, ChatterSet, ChatterTable, NO_KEY};
+    use m2_engine::chatter_lines::TargetWord;
+
+    /// The whole of the check, through the game's own step, with a tank
+    /// whose hull is all round her and a table of made-up lines.
+    #[test]
+    fn the_watched_disguise_check_passes() {
+        let merc = TargetWord::Merc.hash();
+        let hostile = m2_assets::name_hash("Hostile");
+        let set = |event, third, stance, id| ChatterSet {
+            keys: [event, merc, NO_KEY, third, stance, NO_KEY],
+            lines: vec![ChatterLine {
+                id,
+                weight: 1.0,
+                missions: [0; 3],
+                flags: 0x19,
+                second: 100.0,
+            }],
+        };
+        let mut templates = Templates::default();
+        let label = |f| crate::npc::faction_label(f).to_owned();
+        templates.relations = vec![(label("Vza"), label("All"), -80.0)];
+        for who in ["vz soldier", "allied soldier"] {
+            templates.chatter_of.insert(who.into(), 1);
+        }
+        let sets = vec![
+            set(
+                SEEN_THROUGH_DISGUISE,
+                TargetWord::Tank.hash(),
+                NO_KEY,
+                0x111,
+            ),
+            set(SEEN_UNDISGUISED, NO_KEY, NO_KEY, 0x222),
+            set(SPOT, NO_KEY, hostile, 0x333),
+            set(REMARK_939E, NO_KEY, hostile, 0x444),
+        ];
+        templates
+            .chatter_tables
+            .insert(1, ChatterTable { version: 3, sets });
+        let spec = crate::npc::tests::tank(Default::default());
+        assert!(play(spec, templates).unwrap());
+    }
+}

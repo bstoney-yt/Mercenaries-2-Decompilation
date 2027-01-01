@@ -177,7 +177,7 @@ The handler table is at 0x82B77DE8. Entry n answers to mask bit `1 << n`.
 | 1 (0x2) | `PerceptHandler_Threat` 0x822E0988 | The attack score (already ported in `ai_target.rs`) |
 | 2 (0x4) | `PerceptHandler_Events` 0x822DE528 | Signals from other AI (see below) |
 | 3 (0x8) | `PerceptHandler_Sounds` 0x822DF388 | Heard events (see below) |
-| 4 (0x10) | `PerceptHandler_Vehicles` 0x822DF988 | A vehicle takes its driver's attitude. On foot: step aside. In a vehicle: horn |
+| 4 (0x10) | `PerceptHandler_Vehicles` 0x822DF988 | A vehicle takes its driver's attitude. On foot: step aside. In a vehicle: horn. A vehicle a player drives: wears down its disguise and remarks on it ([note](gaps/disguise-watchers-and-lines.md)) |
 | 5 (0x20) | `PerceptHandler_DodgeVehicle` 0x822E02A0 | Dive from a vehicle on a collision course |
 | 6 (0x40) | `PerceptHandler_Kind10` 0x822E07A0 | Interest in a fast object by its speed |
 | 7 (0x80) | `PerceptHandler_Targets` 0x822E0D68 | Target bookkeeping, scanning, getting in a vehicle to chase |

@@ -294,8 +294,14 @@ impl HealthStage {
 /// 0x821A9BF8 fills it): those the port posts; 0 for the rest.
 pub fn priority(event: u32) -> u8 {
     match event {
-        DAMAGE | DESTROY | 0x8564_8f87 => 2,
-        0x7962_caf5 | 0x939e_5ed5 | 0xbf0c_1f5d | 0xdc70_60f2 | 0x5bb1_2a5a | 0x2e0d_7e3f
+        DAMAGE | DESTROY | 0x8564_8f87 | crate::ai_sense::SEEN_UNDISGUISED => 2,
+        crate::ai_sense::SEEN_THROUGH_DISGUISE
+        | 0x7962_caf5
+        | 0x939e_5ed5
+        | 0xbf0c_1f5d
+        | 0xdc70_60f2
+        | 0x5bb1_2a5a
+        | 0x2e0d_7e3f
         | HIJACK => 1,
         _ => 0,
     }
