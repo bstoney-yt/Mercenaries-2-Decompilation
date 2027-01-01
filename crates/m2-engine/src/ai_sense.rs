@@ -190,6 +190,13 @@ pub struct SenseTable {
 /// held at 1, 0x822DDF50).
 pub const TOLD_SEEN: f32 = 0.9;
 
+/// How long after it last saw or heard its subject a percept is still
+/// strong, seconds: its strength (+0xAC) is 1 while sensed and fades by
+/// dt / 15 (0x822DDF50), and once strong it stays so down to 0.01
+/// (0x822D5370). Only a strong percept makes a mind hostile (0x822CED18),
+/// and counts it for the music (0x822DD7C8).
+pub const STRONG_TIME: f32 = 15.0 * (1.0 - 0.01);
+
 impl SenseTable {
     /// Its record of `who`.
     pub fn get(&self, who: u32) -> Option<&SenseRecord> {

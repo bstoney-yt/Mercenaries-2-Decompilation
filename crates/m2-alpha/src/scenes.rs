@@ -132,6 +132,7 @@ fn own_launch(o: &Options) -> Option<&'static str> {
                 || o.survival_check
                 || o.ragdoll_check
                 || o.sea_check
+                || o.combat_music_check
                 || o.knockdown_check
                 || o.beam_check
                 || o.round_check
@@ -141,6 +142,7 @@ fn own_launch(o: &Options) -> Option<&'static str> {
                 || o.mounted_gun_check
                 || o.vehicle_round_check
                 || o.gunner_wander_check
+                || o.coupled_guns_check
                 || o.binocular_check
                 || o.back_blast_check
                 || o.camera_check.is_some()

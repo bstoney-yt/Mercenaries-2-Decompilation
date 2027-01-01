@@ -65,7 +65,7 @@ use crate::support::{self, FALLBACK_AFTER, Kind};
 mod pda_pause;
 pub mod radio_song_check;
 mod script_buttons;
-pub use script_buttons::play_tick;
+pub use script_buttons::{play_tick, selection};
 
 /// The scripts run ten times a second.
 const STEP: f32 = 0.1;
@@ -323,6 +323,9 @@ pub struct Trespass {
 /// - A radio starts only over a state of the score it may take over
 ///   from ([`Mission::radio_may_play`]), and ends when the scripts ask the
 ///   score for another.
+/// - The score goes to the radios' own state (`source`) as one begins, and
+///   from there to the combat music as from any calm state; the radio ends
+///   once the score has left that state.
 /// - The score's state is kept as a radio begins, and asked for again on
 ///   leaving its reach. Inferred: not when the scripts ended the radio,
 ///   theirs being the newer state.
@@ -332,8 +335,7 @@ pub struct Trespass {
 ///   wait the playlist gives (0 on every one the scripts make).
 ///
 /// Not as the 360's (docs/fidelity/GAPS.md): the song plays on the score's
-/// decks, where the 360 plays it as a sound of the radio's while the score
-/// changes to the radios' own state.
+/// decks, where the 360 plays it as a sound of the radio's.
 #[derive(Debug, Default)]
 struct Radio {
     /// The score's cue as the scripts last set it.
@@ -356,6 +358,11 @@ struct Radio {
     heard: Option<m2_engine::music_source::MusicSource>,
     /// The scripts' asks of the score last frame.
     asks: u32,
+    /// The score went to the radios' own state as the radio began.
+    in_source: bool,
+    /// The score's piece ran out (a one-off, a mission's success): it is
+    /// not to come back after the pause menu.
+    over: bool,
 }
 
 /// How long being in or out of a radio's reach must stand before it
@@ -387,23 +394,94 @@ impl Radio {
             .filter(|s| s.at.distance(her) < s.reach)
             .copied()
             .collect();
+        self.follow(&in_reach, her, mission, dt)
+    }
+
+    /// The score goes to `cue`: whether that is heard now, no radio
+    /// playing over it.
+    fn score_plays(&mut self, cue: &Option<String>) -> bool {
+        self.score.clone_from(cue);
+        self.over = false;
+        self.playing.is_none()
+    }
+
+    /// The music ran out: a radio playing goes on to its next song, and
+    /// the score's piece is over.
+    fn ran_out(&mut self) {
+        self.ended = true;
+        self.over |= self.playing.is_none();
+    }
+
+    /// The pause menu's scripts changed the music to `cue` (its
+    /// `mu_shell_01`, then nothing on leaving), which `play` does, given a
+    /// cue and a radio's place and reach. The menu's state interrupts, and
+    /// leaving it brings back what it took over from, though the scripts
+    /// ask for `silence` (0x82363CE0): the radio's song, else the score's
+    /// piece, unless that had run out. Not as the 360: it starts again,
+    /// where that goes on from its place.
+    fn pause_music(
+        &mut self,
+        mission: Option<&mut Mission>,
+        cue: Option<String>,
+        mut play: impl FnMut(Option<&str>, Option<(Vec3, f32)>),
+    ) {
+        play(cue.as_deref(), None);
+        if cue.is_some() {
+            return;
+        }
+        if let Some((_, song, at, reach)) = &self.playing {
+            play(Some(song), Some((*at, *reach)));
+        } else if let Some(piece) = mission
+            .filter(|_| !self.over)
+            .and_then(|m| m.music_playing())
+        {
+            play(Some(&piece), None);
+        }
+    }
+
+    /// What the music changes to, when it does, with the radios `in_reach`
+    /// of `her`.
+    fn follow(
+        &mut self,
+        in_reach: &[m2_engine::music_source::MusicSource],
+        her: Vec3,
+        mission: &Mission,
+        dt: f32,
+    ) -> Option<Option<String>> {
         let asks = mission.music_asks();
-        let asked = asks != std::mem::replace(&mut self.asks, asks);
+        // Another state than the radio's: the scripts asked for it, or the
+        // score went there by itself, to the combat music (0x82362E30).
+        let asked = asks != std::mem::replace(&mut self.asks, asks)
+            || (self.in_source && !mission.in_source_music());
         let near = self
-            .settle(&in_reach, her, dt)
+            .settle(in_reach, her, dt)
             .filter(|_| match &self.playing {
                 Some(_) => !asked,
                 None => mission.radio_may_play(),
             });
         let was_playing = self.playing.is_some();
         let change = self.tune(near, |hash| mission.playlist(hash));
-        self.keep(
+        let change = self.keep(
             was_playing,
             asked,
             change,
             || mission.music_state(),
             |kept| mission.restore_music(kept),
-        )
+        );
+        match (was_playing, self.playing.is_some()) {
+            (false, true) => {
+                self.in_source = mission.enter_source_music();
+                if self.in_source {
+                    self.score = None;
+                }
+            }
+            (_, false) => self.in_source = false,
+            _ => {}
+        }
+        if change.is_some() {
+            self.over = false;
+        }
+        change
     }
 
     /// Keeps the score's `state` as a radio begins, and on leaving it has
@@ -498,6 +576,64 @@ impl Radio {
                 Some(self.score.clone())
             }
             _ => None,
+        }
+    }
+}
+
+/// How the score stands, for the log: why combat music does or does not
+/// follow from those aware of her.
+fn score_stands(mission: &Mission, radio: bool) -> String {
+    let (moves, locked) = mission.music_moves();
+    format!(
+        "the score of {} is in {}{}{}{}",
+        mission.music_faction(),
+        mission.music_state(),
+        if moves { "" } else { ", dynamic music off" },
+        if locked { ", action level locked" } else { "" },
+        if radio { ", a radio over it" } else { "" },
+    )
+}
+
+/// The score and the radios of a mission without a world, as
+/// [`MissionLink::update`] steps them in play: for `--combat-music-check`
+/// and the tests.
+#[derive(Default)]
+pub(crate) struct ScoreRun {
+    radio: Radio,
+    /// What is heard: the last cue the music changed to.
+    pub heard: Option<String>,
+}
+
+impl ScoreRun {
+    /// A step of `dt` seconds, with the radios `near` her in reach and
+    /// `aware` hostile and aware of her, by group.
+    pub fn step(
+        &mut self,
+        m: &mut Mission,
+        near: &[m2_engine::music_source::MusicSource],
+        aware: [u32; 4],
+        dt: f32,
+    ) {
+        if let Some(cue) = self.radio.follow(near, Vec3::ZERO, m, dt) {
+            self.heard = cue;
+        }
+        m.set_hostile_aware(aware);
+        m.tick(f64::from(dt));
+        for c in m.take_commands() {
+            if let Command::Music(cue) = c
+                && self.radio.score_plays(&cue)
+            {
+                self.heard = cue;
+            }
+        }
+    }
+
+    /// The pause menu opened and closed again.
+    pub fn pause(&mut self, m: &mut Mission) {
+        for cue in [Some("mu_shell_01".to_owned()), None] {
+            self.radio.pause_music(Some(&mut *m), cue, |cue, _| {
+                self.heard = cue.map(str::to_owned);
+            });
         }
     }
 }
@@ -2586,15 +2722,18 @@ impl MissionLink {
         self.write([line]);
     }
 
-    /// The pause menu's scripts changed the score (its `mu_shell_01`, then
-    /// silence on leaving): the mission's scripts start their state's
-    /// piece again at their next transition. A radio playing over this
-    /// keeps the state it began over, and asks for that again on leaving.
-    pub fn music_heard(&mut self, cue: Option<String>) {
-        self.radio.score.clone_from(&cue);
-        if let State::Running(m) = &mut self.state {
-            m.music_heard(cue);
-        }
+    /// The pause menu's scripts changed the music to `cue`
+    /// ([`Radio::pause_music`]).
+    pub fn pause_music(
+        &mut self,
+        cue: Option<String>,
+        play: impl FnMut(Option<&str>, Option<(Vec3, f32)>),
+    ) {
+        let mission = match &mut self.state {
+            State::Running(m) => Some(&mut **m),
+            _ => None,
+        };
+        self.radio.pause_music(mission, cue, play);
     }
 
     /// Whether a dialog box the scripts put up ([`DIALOG_BOXES`]) is still
@@ -5404,19 +5543,13 @@ impl MissionLink {
             crate::spans::time("scripts: look", || look(game, mission, &mut self.sighted));
             // The score's action level, from those hostile and aware of
             // her, grouped as the 360 does by the seat they are in: the
-            // soldiers on foot turned on her and each vehicle gunner
+            // soldiers on foot who are hostile and still have a strong
+            // percept of her, and each vehicle gunner
             // settled on her are the fourth group; the driver of a
             // vehicle with such a gunner counts by its kind (inferred:
             // the game does not say what a driver is aware of).
-            let on_foot = game
-                .scene
-                .people
-                .npcs
-                .iter()
-                .filter(|n| n.alive && n.alert)
-                .count();
             let mut aware = [0; 4];
-            aware[m2_game::music_machine::group(0)] = on_foot as u32;
+            aware[m2_game::music_machine::group(0)] = game.scene.people.aware_of_her();
             if let Some(world) = game.scene.world.as_ref() {
                 let mut crews = game.combat.crews_on_her();
                 aware[m2_game::music_machine::group(m2_engine::vehicle_class::TURRET)] +=
@@ -5435,7 +5568,8 @@ impl MissionLink {
                 if aware != self.music_aware {
                     eprintln!(
                         "music: hostile and aware of her, by group (helicopter pilots, tank \
-                         and boat drivers, car drivers, the rest): {aware:?}"
+                         and boat drivers, car drivers, the rest): {aware:?}; {}",
+                        score_stands(mission, self.radio.playing.is_some())
                     );
                     self.music_aware = aware;
                 }
@@ -5674,8 +5808,7 @@ impl MissionLink {
                     }
                     // The score, unless a radio near her plays over it.
                     Command::Music(cue) => {
-                        self.radio.score = cue.clone();
-                        if self.radio.playing.is_none() {
+                        if self.radio.score_plays(cue) {
                             self.music = Some(cue.clone());
                             self.music_at = None;
                         }
@@ -6180,7 +6313,7 @@ impl MissionLink {
 
     /// The music ran out: a radio playing goes on to its next song.
     pub fn music_ended(&mut self) {
-        self.radio.ended = true;
+        self.radio.ran_out();
     }
 
     /// Where the music last switched to plays from, and how far it
@@ -15732,6 +15865,153 @@ mod tests {
             step(None, false, "none", "mu_none").1,
             Some("silence".into())
         );
+    }
+
+    /// A mission whose score is declared as the scripts do, as far as the
+    /// radios go: calm in `explore`, `action` above it, `source` for the
+    /// radios, and a radio's playlist of one song.
+    fn with_a_radio() -> (
+        m2_game::mission::Mission,
+        m2_engine::music_source::MusicSource,
+    ) {
+        let data = m2_game::mission::GameData::default();
+        let mut m = m2_game::mission::Mission::new(data, "Mattias", [0.0; 3]).unwrap();
+        m.run(
+            r#"
+            Sound.AddFactionMusic("field")
+            Sound.AddMusicState("explore", 0, 0, 0, 5, 0)
+            Sound.AddMusicState("action", 0, 3, 0, 15, 0)
+            Sound.AddMusicState("source", 0, 0, 0, 5, 4)
+            Sound.SetActionThresholdsMusic("explore", 2, 0)
+            Sound.AddMusicTransition("explore", "action", 1, 0, 0)
+            Sound.AddMusicTransition("source", "action", 1, 0, 0)
+            Sound.AddMusicTransition("action", "explore", 1, 0, 0)
+            Sound.BindMusicCue("mu_explore", "explore")
+            Sound.BindMusicCue("mu_action", "action")
+            Sound.SetSourceMusic("source")
+            Sound.AddSourceMusicEntryState("explore")
+            Sound.AddMusicSourcePlaylist("songs", 0)
+            Sound.AddCueToMusicSourcePlaylist("songs", "mu_song")
+            Sound.TransitionMusic("explore")
+            "#,
+            "field music",
+        )
+        .unwrap();
+        let radio = m2_engine::music_source::MusicSource {
+            entity: 1,
+            layer: 0,
+            at: Vec3::ZERO,
+            playlist: m2_assets::name_hash("songs"),
+            reach: 25.0,
+        };
+        (m, radio)
+    }
+
+    /// Runs the score for `seconds` with `aware` on foot aware of her: what
+    /// the music changed to.
+    fn play_on(
+        run: &mut super::ScoreRun,
+        m: &mut m2_game::mission::Mission,
+        near: &[m2_engine::music_source::MusicSource],
+        aware: u32,
+        seconds: f32,
+    ) -> Vec<Option<String>> {
+        let dt = 0.1;
+        let mut heard = Vec::new();
+        for _ in 0..(seconds / dt).round() as usize {
+            let was = run.heard.clone();
+            run.step(m, near, [0, 0, 0, aware], dt);
+            if run.heard != was {
+                heard.push(run.heard.clone());
+            }
+        }
+        heard
+    }
+
+    // 0x82362E30: the score is in the radios' own state while one plays,
+    // and as it leaves that for the combat music the radio ends.
+    #[test]
+    fn combat_music_starts_over_a_radio() {
+        let (mut m, hq) = with_a_radio();
+        let mut run = super::ScoreRun::default();
+        let cue = |c: &str| Some(c.to_owned());
+        let near = [hq];
+        assert_eq!(
+            play_on(&mut run, &mut m, &near, 0, 20.0),
+            [cue("mu_explore"), cue("mu_song")]
+        );
+        assert_eq!(m.music_state(), "source");
+        // The pause menu gives the radio its song back.
+        run.pause(&mut m);
+        assert_eq!(run.heard, cue("mu_song"));
+        // One is enough there: the state has no thresholds of its own.
+        assert_eq!(
+            play_on(&mut run, &mut m, &near, 1, 10.0),
+            [cue("mu_action")]
+        );
+        assert_eq!(m.music_state(), "action");
+        // The fight over, exploring, and the radio may play again.
+        assert_eq!(
+            play_on(&mut run, &mut m, &near, 0, 20.0),
+            [cue("mu_explore"), cue("mu_song")]
+        );
+        // Out of its reach the state it began over comes back.
+        let left = play_on(&mut run, &mut m, &[], 0, 5.0);
+        assert_eq!(left.last(), Some(&cue("mu_explore")), "{left:?}");
+        assert_eq!(m.music_state(), "explore");
+    }
+
+    // 0x82363CE0: `pause` interrupts, and leaving it brings back what it
+    // took over from, whatever the scripts ask for; by the link's own
+    // call, which play makes. A piece that had run out does not come back.
+    #[test]
+    fn after_the_pause_menu_what_it_interrupted_plays_again() {
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        let pause = |link: &mut super::MissionLink| {
+            let mut heard = Vec::new();
+            for cue in [Some("mu_shell_01".to_owned()), None] {
+                link.pause_music(cue, |cue, _| heard.push(cue.map(str::to_owned)));
+            }
+            heard
+        };
+        let menu = [Some("mu_shell_01".to_owned()), None];
+        assert_eq!(pause(&mut link), menu, "nothing played before");
+        let (mut m, _) = with_a_radio();
+        m.set_hostile_aware([0, 0, 0, 3]);
+        for _ in 0..100 {
+            m.tick(0.1);
+        }
+        assert_eq!(m.music_state(), "action");
+        link.state = super::State::Running(Box::new(m));
+        let [tune, none] = menu;
+        let action = Some("mu_action".to_owned());
+        assert_eq!(pause(&mut link), [tune.clone(), none.clone(), action]);
+        link.music_ended();
+        assert_eq!(pause(&mut link), [tune, none], "it had run out");
+    }
+
+    // The score is told of those `People::aware_of_her` counts: not of one
+    // alert to another army's man, whom the count of all alert took in.
+    #[test]
+    fn the_score_hears_of_those_aware_of_her() {
+        use m2_game::music_machine::group;
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        let mut n = crate::npc::tests::alert_soldier();
+        n.foe_at = Some(Vec3::Z);
+        game.scene.people.npcs.push(n);
+        let told = |link: &super::MissionLink| {
+            let super::State::Running(m) = &link.state else {
+                panic!("the scripts run");
+            };
+            m.world().borrow().music.aware[group(0)]
+        };
+        link.tick(&mut game, 0.1);
+        assert_eq!(told(&link), 0, "on to another");
+        game.scene.people.npcs[0].senses_her_for_test();
+        link.tick(&mut game, 0.1);
+        assert_eq!(told(&link), 1);
     }
 
     #[test]

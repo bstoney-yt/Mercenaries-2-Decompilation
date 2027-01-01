@@ -135,7 +135,7 @@ decks; what uses it is Open.
 What asks for an immediate change is Inferred: the sound frame passes a
 flag with the cue (`Sound_CommitToPal` 0x8236BE50, fields +0x148 to
 +0x14C), and the state machine's transitions carry a sync value
-(`Sound.AddMusicTransition`'s fourth argument); that the two are the
+(`Sound.AddMusicTransition`'s fifth argument); that the two are the
 same is not traced.
 
 The marker and transition tables come from the `MusicMarkers` and

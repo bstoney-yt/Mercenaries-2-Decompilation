@@ -1952,8 +1952,14 @@ pub struct ModelParts {
     boxes: Vec<Option<(Vec3, Vec3)>>,
     /// Its collision's shapes (model space): the part each stands on
     /// (`None` for one on no part), their vertices and triangles
-    /// ([`CollisionShape::shape_meshes`]).
+    /// ([`CollisionShape::shape_meshes`]). The part is that of the shape's
+    /// own node, what a hit on it goes by.
     pub meshes: Vec<PartMesh>,
+    /// Per shape of [`meshes`](Self::meshes), the part its physics body
+    /// stands on, what a vehicle running into it goes by
+    /// ([`body_at`](Self::body_at)). Empty where each shape is its own
+    /// body's.
+    bodies: Vec<Option<usize>>,
 }
 
 impl ModelParts {
@@ -1992,6 +1998,7 @@ impl ModelParts {
             shows,
             boxes,
             meshes: Vec::new(),
+            bodies: Vec::new(),
         })
     }
 
@@ -2082,21 +2089,53 @@ impl ModelParts {
         self.boxes.get(k).copied().flatten()
     }
 
+    /// Stands it on its collision's `shapes`
+    /// ([`CollisionShape::shape_meshes`]), each by its own node's part and
+    /// its body's.
+    fn stand_on(&mut self, shapes: Vec<crate::physics::ShapeMesh>) {
+        (self.meshes, self.bodies) = shapes
+            .into_iter()
+            .map(|([own, body], v, t, way)| {
+                let mesh = (self.part_holding(own), v, t, way);
+                (mesh, self.part_holding(body))
+            })
+            .unzip();
+    }
+
+    /// The part shape `i` of [`meshes`](Self::meshes) goes by as a body.
+    fn body_part(&self, i: usize) -> Option<usize> {
+        self.bodies.get(i).copied().unwrap_or(self.meshes[i].0)
+    }
+
     /// Whose collision shape is at `point` (model space), of those still
     /// standing (not `down`): the nearest one's part, `None` for a shape on
     /// no part. `None` if it has no shapes of its own (one cut from its
     /// drawn triangles).
     ///
-    /// The 360's parts are each a body of their own (0x82183CC0 goes
-    /// through them), so a contact is with one part; the port's stand in
-    /// one shape, and the contact's place tells them apart.
+    /// The part is that of the shape's own node, as the 360 has a round's
+    /// hit ([`shape_nodes`](m2_assets::physics::Physics::shape_nodes));
+    /// what a vehicle runs into is [`body_at`](Self::body_at). The port's
+    /// stand in one shape, and the place tells them apart.
     pub fn part_at(&self, point: Vec3, down: impl Fn(usize) -> bool) -> Option<Option<usize>> {
+        self.shape_at(point, down).map(|i| self.meshes[i].0)
+    }
+
+    /// As [`part_at`](Self::part_at), the part the shape's physics body
+    /// stands on: a contact is with a body, which breaks by its own record
+    /// (from the 360 code, 0x82183CC0 and 0x821622E0).
+    pub fn body_at(&self, point: Vec3, down: impl Fn(usize) -> bool) -> Option<Option<usize>> {
+        self.shape_at(point, down).map(|i| self.body_part(i))
+    }
+
+    /// Which of [`meshes`](Self::meshes) still standing is nearest `point`.
+    fn shape_at(&self, point: Vec3, down: impl Fn(usize) -> bool) -> Option<usize> {
         use rapier3d::parry::query::PointQuery;
         let at = rapier3d::prelude::Vector::new(point.x, point.y, point.z);
         self.meshes
             .iter()
-            .filter(|(part, ..)| !part.is_some_and(|k| self.gone(k, &down)))
-            .filter_map(|(part, v, t, _)| {
+            .enumerate()
+            .filter(|(_, (part, ..))| !part.is_some_and(|k| self.gone(k, &down)))
+            .filter_map(|(i, (_, v, t, _))| {
                 let d = t
                     .iter()
                     .map(|t| {
@@ -2107,10 +2146,10 @@ impl ModelParts {
                         rapier3d::prelude::Triangle::new(a, b, c).distance_to_local_point(at, false)
                     })
                     .min_by(f32::total_cmp)?;
-                Some((d, *part))
+                Some((d, i))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, part)| part)
+            .map(|(_, i)| i)
     }
 
     /// Parts made by hand, for other crates' tests: part `k` stands on the
@@ -2140,6 +2179,7 @@ impl ModelParts {
             shows: (1..=count).map(|n| vec![n]).collect(),
             boxes: boxes.iter().map(|&b| Some(b)).collect(),
             meshes,
+            bodies: Vec::new(),
         }
     }
 
@@ -2150,20 +2190,31 @@ impl ModelParts {
         self
     }
 
-    /// The box part `k`'s own collision shapes fill (model space), if it
-    /// has any.
-    pub fn shape_box(&self, k: usize) -> Option<(Vec3, Vec3)> {
-        self.shapes_box(Some(k))
+    /// Parts made by hand whose shapes' bodies stand on `bodies`, shape by
+    /// shape, for tests.
+    #[doc(hidden)]
+    pub fn carried_by(mut self, bodies: Vec<Option<usize>>) -> Self {
+        self.bodies = bodies;
+        self
+    }
+
+    /// The box the collision shapes of part `k`'s physics bodies fill
+    /// (model space), if it has any.
+    pub fn body_box(&self, k: usize) -> Option<(Vec3, Vec3)> {
+        self.box_of(|i| self.body_part(i) == Some(k))
     }
 
     /// The box the collision shapes on `part` fill (`None`: those on no
-    /// part), as [`shape_box`](Self::shape_box).
+    /// part), model space.
     pub fn shapes_box(&self, part: Option<usize>) -> Option<(Vec3, Vec3)> {
-        let mut points = self
-            .meshes
-            .iter()
-            .filter(|(on, ..)| *on == part)
-            .flat_map(|(_, v, ..)| v.iter().copied());
+        self.box_of(|i| self.meshes[i].0 == part)
+    }
+
+    /// The box those of [`meshes`](Self::meshes) that are `mine` fill.
+    fn box_of(&self, mine: impl Fn(usize) -> bool) -> Option<(Vec3, Vec3)> {
+        let mut points = (self.meshes.iter().enumerate())
+            .filter(|&(i, _)| mine(i))
+            .flat_map(|(_, (_, v, ..))| v.iter().copied());
         let first = points.next()?;
         Some(points.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))))
     }
@@ -2294,6 +2345,12 @@ impl ModelParts {
     /// Its collision with the parts `wrecked` marks taken away: `None` if
     /// nothing is left, or if its collision has no shapes of its own (one
     /// cut from its drawn triangles stays whole until all of it breaks).
+    ///
+    /// From the 360 code: once a state has changed what shows, the physics
+    /// is set up again and each shape of a body is held, by its own part
+    /// record's node, against the nodes shown; a hidden one goes on layer
+    /// 0x18, which meets only layer 0 (0x8216C090). So a small part's
+    /// shape goes with it though its body stays the tower's.
     pub fn collision(&self, wrecked: &[bool]) -> Option<CollisionShape> {
         let mut vertices = Vec::new();
         let mut triangles = Vec::new();
@@ -2543,10 +2600,7 @@ impl CpuModel {
         // with (a hedge's section).
         if let Some(parts) = cpu.parts.take() {
             let mut parts = std::sync::Arc::unwrap_or_clone(parts);
-            parts.meshes = CollisionShape::shape_meshes(&model, phy2)
-                .into_iter()
-                .map(|(node, v, t, way)| (parts.part_holding(node), v, t, way))
-                .collect();
+            parts.stand_on(CollisionShape::shape_meshes(&model, phy2));
             cpu.parts = Some(std::sync::Arc::new(parts));
         }
         Ok(cpu)
@@ -2730,6 +2784,9 @@ pub struct GpuModel {
     pub lamps: Lamps,
     /// The nodes those lamps hang on ([`CpuModel::lamp_nodes`]).
     lamp_nodes: [Vec<u16>; 3],
+    /// Those of them that are broken: dark, lit or not
+    /// ([`crate::vehicle_lamps::broken`]).
+    pub broken_lamps: Vec<u16>,
     /// The material each of its records got from the [`MaterialCache`],
     /// one hold each, given back by [`release`](Self::release).
     material_ids: Vec<MaterialId>,
@@ -2921,6 +2978,7 @@ impl GpuModel {
         if let Some(p) = self.parts.as_ref().filter(|p| seen.first(p)) {
             bytes += p.states.heap_bytes() as u64 + vec(&p.nodes) + vec(&p.shows);
             bytes += p.shows.iter().map(vec).sum::<u64>() + vec(&p.boxes) + vec(&p.meshes);
+            bytes += vec(&p.bodies);
             let mesh = |m: &PartMesh| vec(&m.1) + vec(&m.2);
             bytes += p.meshes.iter().map(mesh).sum::<u64>();
         }
@@ -3061,6 +3119,7 @@ impl GpuModel {
             looks: cpu.looks.clone(),
             lamps: Lamps::default(),
             lamp_nodes: cpu.lamp_nodes.clone(),
+            broken_lamps: Vec::new(),
             unloaded: false,
             texture_level: None,
             left_out: crate::sign_log::left_out(cpu, materials),
@@ -3400,7 +3459,7 @@ impl GpuModel {
 
     /// The look to draw in with the lit lamps' nodes shown
     /// ([`Self::lamps`]): the given one, else the parts' or the intact
-    /// one, with those nodes unhidden. `None` when no lamp is lit (or the
+    /// one, with those nodes unhidden but the broken ones'. `None` when no lamp is lit (or the
     /// model is wrecked), leaving the look as it was.
     fn lamp_look(&self, look: Option<&[bool]>) -> Option<Vec<bool>> {
         let on = self.lamps.on();
@@ -3413,14 +3472,19 @@ impl GpuModel {
         let mut mask = base.to_vec();
         for (lit, nodes) in on.iter().zip(&self.lamp_nodes) {
             if *lit {
-                for &n in nodes {
-                    if let Some(h) = mask.get_mut(usize::from(n)) {
+                for n in nodes.iter().filter(|n| !self.broken_lamps.contains(n)) {
+                    if let Some(h) = mask.get_mut(usize::from(*n)) {
                         *h = false;
                     }
                 }
             }
         }
         Some(mask)
+    }
+
+    /// The nodes its lamps hang on, of every kind.
+    pub fn lamps_on(&self) -> impl Iterator<Item = u16> + '_ {
+        self.lamp_nodes.iter().flatten().copied()
     }
 
     /// Per node, whether it is hidden as the model stands now: its parts'
@@ -3771,6 +3835,25 @@ mod tests {
         assert_eq!(backend.live_buffers().vertex, pieces);
     }
 
+    /// Braking lights the brake lamps that are whole: a broken one stays
+    /// hidden beside them.
+    #[test]
+    fn a_broken_lamp_stays_dark_while_braking() {
+        let mut backend = NullBackend::new();
+        let mut cache = MaterialCache::new();
+        let mut cpu = crate::osprey::model();
+        cpu.hidden = [vec![false, true, true, true], vec![false; 4]];
+        cpu.lamp_nodes = [vec![1, 2], vec![3], Vec::new()];
+        let mut m = GpuModel::upload(&mut backend, &mut cache, &cpu).unwrap();
+        assert_eq!(m.lamps_on().collect::<Vec<_>>(), [1, 2, 3]);
+        m.lamps.brake = true;
+        assert_eq!(m.lamp_look(None), Some(vec![false, false, false, true]));
+        m.broken_lamps = vec![1];
+        assert_eq!(m.lamp_look(None), Some(vec![false, true, false, true]));
+        m.broken_lamps = vec![1, 2];
+        assert_eq!(m.lamp_look(None), Some(vec![false, true, true, true]));
+    }
+
     /// A model read again at another level swaps in place: same buffer
     /// count, its state kept, the old buffers freed, its materials held
     /// once; refused while unloaded or for another model.
@@ -3968,6 +4051,7 @@ mod tests {
             shows: vec![vec![]],
             boxes: vec![None],
             meshes: Vec::new(),
+            bodies: Vec::new(),
         };
         assert_eq!(
             parts.on_message(0, DESTROY_MSG),
@@ -4028,6 +4112,59 @@ mod tests {
         assert_eq!(parts.part_at(left, |k| k == 0), None);
     }
 
+    /// An Allied or Chinese guard tower's two small parts: each has a
+    /// shape on a node of its own, but their one body is on a node of the
+    /// tower's above them both. A round goes by the shape's node, so it
+    /// strikes the small part; a vehicle goes by the body, the tower's.
+    /// And a small part gone takes its shape with it.
+    #[test]
+    fn a_shape_is_its_own_nodes_part_and_its_bodys_for_a_crash() {
+        const TOWER: usize = 0;
+        const SMALL: usize = 1;
+        const OTHER: usize = 2;
+        // Nodes: 1 the tower's part, 2 and 3 the small parts', 4 what the
+        // tower shows, 5 the body's under it, 6 and 7 what they show.
+        let mut parts = ModelParts::by_hand(&[0x10, 0x11, 0x12], &[], Vec::new());
+        for parent in [1, 4, 2, 3] {
+            parts.nodes.push(m2_assets::model::Node {
+                parent: Some(parent),
+                ..Default::default()
+            });
+        }
+        parts.nodes[2].parent = Some(5);
+        parts.nodes[3].parent = Some(5);
+        parts.shows = vec![vec![4, 5], vec![6], vec![7]];
+        let plate = |nodes, x: f32, top: f32| {
+            let v = vec![
+                Vec3::new(x, 0.0, 0.0),
+                Vec3::new(x + 1.0, 0.0, 0.0),
+                Vec3::new(x, top, 0.0),
+            ];
+            (nodes, v, vec![[0, 1, 2]], true)
+        };
+        parts.stand_on(vec![
+            plate([4, 4], 0.0, 20.0),
+            plate([6, 5], 10.0, 2.0),
+            plate([7, 5], 14.0, 2.0),
+        ]);
+        let up = |_| false;
+        for (x, part) in [(0.2, TOWER), (10.2, SMALL), (14.2, OTHER)] {
+            let at = Vec3::new(x, 0.2, 0.0);
+            assert_eq!(parts.part_at(at, up), Some(Some(part)), "{x}");
+            assert_eq!(parts.body_at(at, up), Some(Some(TOWER)), "{x}");
+        }
+        // What a blast's reach and a vehicle's box are held against.
+        let span = |b: Option<(Vec3, Vec3)>| b.map(|(lo, hi)| (lo.x, hi.x));
+        assert_eq!(span(parts.shapes_box(Some(SMALL))), Some((10.0, 11.0)));
+        assert_eq!(span(parts.shapes_box(Some(TOWER))), Some((0.0, 1.0)));
+        assert_eq!(span(parts.body_box(TOWER)), Some((0.0, 15.0)));
+        assert_eq!(parts.body_box(SMALL), None);
+        // With one down its shape is gone, the tower and the other stand.
+        let left = parts.collision(&[false, false, true]).expect("the rest");
+        assert_eq!(left.bounds().1.x, 11.0);
+        assert!(parts.collision(&[true, false, false]).is_none());
+    }
+
     // Two slices of a building, each its own part: the states they are
     // in say what shows (0x821C7648 rebuilds the shown nodes from them),
     // and a slice whose own nodes are all hidden is down.
@@ -4061,6 +4198,7 @@ mod tests {
             shows: vec![vec![1], vec![2]],
             boxes: vec![None, None],
             meshes: Vec::new(),
+            bodies: Vec::new(),
         };
         // Never sent anywhere: both intact.
         let intact = parts.hidden_in_states(|_| None);

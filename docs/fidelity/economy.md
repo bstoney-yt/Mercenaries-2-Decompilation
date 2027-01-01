@@ -132,8 +132,20 @@ that belongs to another faction than the perceiver. When
 `FactionZone_PlayerInFactionZone` (0x822FB160) finds that player in a
 zone of the perceiver's faction, the percept's bit 0x400000 at +0xE8 is
 set; otherwise it is cleared. `PerceptHandler_Targets` asks the same
-question. Open: which code reads the bit (likely the `Trespassing`
-infraction, kind 4 in [reporters.md](reporters.md)).
+question. While it is set, 0x822CED18 gives the mind's feeling as -38 or lower,
+unless the player is disguised: then it gives the relation to the vehicle.
+0x822E0D68 keeps a trespasser as target
+([gaps/provoked-faction-and-disguise.md](gaps/provoked-faction-and-disguise.md)).
+Other readers take the mind's own feeling (+0xE4) themselves and hold it at
+-38, or compare it as if it were, without asking about the disguise there:
+0x822E0D68 again (on the way to the goal 0x23), 0x822DAFD0,
+`PerceptHandler_VehicleEntry` (0x822DE380), `PerceptHandler_Events`
+(0x822DE528), `AiPercept_RecordInfraction` (0x822DEFC0, twice) and 0x822DB8C0
+(which asks about the disguise after, for a feeling the bit did not lower).
+All recovered code. There may be more: these are the ones a search of the
+recovered code for a test of this bit found.
+Whether the `Trespassing` infraction, kind 4 in
+[reporters.md](reporters.md), comes from it is open.
 
 What the scripts do with the callback (From samples):
 `MrxFactionManager.HandleTressPasser`, on entering, plays one of the
@@ -413,7 +425,7 @@ listed here.
    second line within 60 s.
 2. **Trespass percept bit** (`Percept_UpdateTrespass`): set it for a
    target of another faction standing in a zone of the perceiver's
-   faction. Wait for the reader (Open) before using it.
+   faction. The readers found so far are given above; not ported.
 3. **Cash and fuel natives** (ported 2026-12-28, `money.rs`): whole
    numbers, and `SetCash`/`SetFuel` do nothing when the second argument
    is true. Still missing: the save-dirty flag.
@@ -460,6 +472,7 @@ listed here.
 
 ## Still open
 
-- Who reads the percept trespass bit (0x400000 at +0xE8).
+- Whether the percept trespass bit (0x400000 at +0xE8) has readers beside those
+  named above, and what follows from it in each.
 - What the network path of `SetCash`/`SetFuel`'s second argument is for.
 - The starter data's `bBribeSystem` values per chapter (`WifStarterData`).
