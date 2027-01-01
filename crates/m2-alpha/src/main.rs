@@ -49,6 +49,7 @@
 #![cfg_attr(all(windows, feature = "windowed"), windows_subsystem = "windows")]
 
 mod action_prompt;
+mod air_swim_check;
 mod alarm_log;
 #[cfg(target_os = "android")]
 mod android;
@@ -914,6 +915,9 @@ struct Options {
     /// then a helicopter set down on the sea, each held past its
     /// `Buoyancy` delay; PASS when each sinks and she is put out.
     sink_check: bool,
+    /// `--air-swim-check`: deep water takes her out of the air
+    /// ([`air_swim_check`]).
+    air_swim_check: bool,
     /// `--walk-over-check`: pickups walked over ([`walk_over_check`]).
     walk_over_check: bool,
     /// `--roof-check`: a car is laid on its roof near her and left
@@ -1503,6 +1507,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--sink-check" => {
                 o.sink_check = true;
+                o.drive = true;
+            }
+            "--air-swim-check" => {
+                o.air_swim_check = true;
                 o.drive = true;
             }
             "--walk-over-check" => {
@@ -10856,6 +10864,10 @@ fn drive_for_screenshot(
     }
     if options.sink_check {
         sink_check(game, tick, options.sink_jennifer);
+        return Ok(());
+    }
+    if options.air_swim_check {
+        air_swim_check::run(game, tick);
         return Ok(());
     }
     if options.walk_over_check {

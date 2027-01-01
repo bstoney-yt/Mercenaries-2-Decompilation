@@ -1724,6 +1724,12 @@ impl Player {
         )
     }
 
+    /// Off her feet in a jump, a fall out of its take-off or a launch: not
+    /// the take-off, nor the landing. For `--air-swim-check`.
+    pub fn airborne(&self) -> bool {
+        matches!(self.leap, Leap::Air(_))
+    }
+
     /// In a jump or a fall, its landing included.
     pub fn leaping(&self) -> bool {
         self.leap != Leap::No
