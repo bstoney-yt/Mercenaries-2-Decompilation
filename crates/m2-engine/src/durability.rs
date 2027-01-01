@@ -461,6 +461,22 @@ pub fn sound_keys(db: &Layer<'_>) -> HashMap<u32, u32> {
         .collect()
 }
 
+/// The templates a round of a `DamageKey` leaves no decal on, each with
+/// that key: their `DisableDamageEffect` record for it (`Name`) says
+/// `DisableDecal` and not `Strict`. From the 360 code (`Decal_Project`
+/// 0x821E59A8 gives up there, store 0x83655A88; fields 0x823F71E0). A
+/// `Strict` one refuses only the surfaces its object's
+/// `DisableMaterialEffect` names; the data has none.
+pub fn undecaled(db: &Layer<'_>) -> HashSet<(u32, u32)> {
+    let t = Table::new(db, "DisableDamageEffect");
+    let [name, decal, strict] = ["Name", "DisableDecal", "Strict"].map(name_hash);
+    t.templates()
+        .flat_map(|id| t.of_template(id).iter().map(move |r| (id, *r)))
+        .filter(|(_, r)| t.word(r, decal) == Some(1) && t.word(r, strict) != Some(1))
+        .filter_map(|(id, r)| Some((id, t.word(r, name)?)))
+        .collect()
+}
+
 /// Each template's `ParticleKey`, by id: the whole object's (its record
 /// with no `Name`), else its first: what a hit on it throws up by the
 /// particle table ([`crate::tuning::KeyTable`]; `Vegetation` on the
@@ -1059,6 +1075,58 @@ pub fn explosions(db: &Layer<'_>) -> HashMap<u32, Explosion> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Decal_Project` 0x821E59A8: a record refuses the decals of its own
+    /// `DamageKey`, unless `Strict`; one that refuses other things only
+    /// doesn't.
+    #[test]
+    fn a_record_refuses_the_decals_of_its_own_round() {
+        use m2_assets::layer::{Component, Field};
+        let [rocket, bullet] = ["Rocket", "Bullet"].map(name_hash);
+        // Bound, template, Name, DisableDecal, Strict, DisableImpact.
+        let records: [[u32; 6]; 4] = [
+            [1, 10, rocket, 1, 0, 0],
+            [1, 11, bullet, 0, 0, 1],
+            [1, 12, rocket, 1, 1, 0],
+            [1, 13, bullet, 1, 0, 1],
+        ];
+        let data = records.concat();
+        let data: Vec<u8> = data.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let field = |(name, offset): (&str, u16)| Field {
+            ty: 5,
+            name_hash: name_hash(name),
+            unk_0x08: 0,
+            offset,
+            bit_shift: 0,
+            bit_width: 0,
+        };
+        let db = Layer {
+            header: [0, 0],
+            enums: &[],
+            components: vec![Component {
+                name: "DisableDamageEffect",
+                hash: name_hash("DisableDamageEffect"),
+                version: 1,
+                count: 4,
+                flags: 0,
+                record_size: 16,
+                fields: [
+                    ("Name", 0),
+                    ("DisableDecal", 4),
+                    ("Strict", 8),
+                    ("DisableImpact", 12),
+                ]
+                .map(field)
+                .to_vec(),
+                data: &data,
+                grouped: true,
+            }],
+            flgt: 0,
+            flags: &[],
+            uniq: &[],
+        };
+        assert_eq!(undecaled(&db), HashSet::from([(10, rocket), (13, bullet)]));
+    }
 
     /// A template's row is its record that names no node, wherever it
     /// stands among its parts' own; a template with only its parts' has

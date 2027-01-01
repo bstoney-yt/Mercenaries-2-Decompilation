@@ -2460,6 +2460,10 @@ pub enum StaticKey {
     Entity(u32),
 }
 
+/// Which body a static has: another as it is taken down and put up again
+/// ([`Physics::static_body`]).
+pub type StaticBody = (u32, u32);
+
 /// A tracked vehicle's road wheels: how far each may rise above where its
 /// model has it, metres. Invented (the 360 code drives tanks with their
 /// own `_TankPhysics`, not traced yet; a wheeled vehicle's springs are its
@@ -11595,6 +11599,53 @@ impl Physics {
             }
         }
         out
+    }
+
+    /// The body static `key` has now, if it stands.
+    pub fn static_body(&self, key: StaticKey) -> Option<StaticBody> {
+        self.statics.get(&key).map(|h| h.into_raw_parts())
+    }
+
+    /// The triangles of static `key` alone whose boxes come within `reach`
+    /// of `at` along each axis, world space, each with what it is made of
+    /// (a surface name hash; 0 for none known): at most `most`. What a
+    /// round's mark is cut from ([`crate::decals::cut_marks`]). A model's
+    /// shapes are one triangle mesh; another shape gives none.
+    pub fn triangles_of(
+        &self,
+        key: StaticKey,
+        at: Vec3,
+        reach: f32,
+        most: usize,
+    ) -> Vec<(u32, [Vec3; 3])> {
+        use rapier3d::parry::bounding_volume::Aabb;
+        let Some((h, c)) = self
+            .statics
+            .get(&key)
+            .and_then(|&h| Some((h, self.world.colliders.get(h)?)))
+        else {
+            return Vec::new();
+        };
+        let Some(tm) = c.shape().as_trimesh() else {
+            return Vec::new();
+        };
+        let made = self.surfaces.get(&h);
+        let pos = *c.position();
+        let near = Aabb::new(
+            vector(at - Vec3::splat(reach)),
+            vector(at + Vec3::splat(reach)),
+        )
+        .transform_by(&pos.inverse());
+        tm.bvh()
+            .intersect_aabb(&near)
+            .take(most)
+            .map(|i| {
+                let t = tm.triangle(i);
+                let p = |v: r::Vector| vec3(pos.transform_point(v));
+                let surface = made.map_or(0, |s| s.surface_of(i));
+                (surface, [p(t.a), p(t.b), p(t.c)])
+            })
+            .collect()
     }
 
     /// The first static surface along a ray: (distance, normal).
