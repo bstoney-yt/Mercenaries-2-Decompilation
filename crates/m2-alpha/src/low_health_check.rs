@@ -79,24 +79,19 @@ pub struct Check {
 }
 
 /// Why no hit would reach her now, if none would: as
-/// `Combat::hurt_player` has it, and she has to have landed.
+/// `Combat::hurt_player` has it, and on foot she has to have landed.
 fn out_of_harm(game: &Game) -> Option<String> {
     let p = game.scene.player.as_ref();
     let seat = p.and_then(|p| p.driving);
     if game.stopped {
         Some("the game is stopped".to_owned())
-    } else if let Some(i) = seat {
+    } else if let Some(i) = seat.filter(|_| !game.combat.her_seat_vulnerable) {
         let v = game.scene.vehicles.get(i);
         Some(format!(
-            "she is seated in {}, and the seat {} her",
-            v.map_or("nothing", |v| v.spec.label.as_str()),
-            if game.combat.her_seat_vulnerable {
-                "does not shield"
-            } else {
-                "shields"
-            }
+            "she is seated in {}, and the seat shields her",
+            v.map_or("nothing", |v| v.spec.label.as_str())
         ))
-    } else if !p.is_some_and(|p| p.landed) {
+    } else if seat.is_none() && !p.is_some_and(|p| p.landed) {
         Some("she has not landed".to_owned())
     } else if game.combat.untouchable() {
         Some("the scripts hold her invincible".to_owned())
@@ -341,6 +336,10 @@ mod tests {
         assert_eq!(game.combat.hp, full, "her seat shields her");
         let why = out_of_harm(&game).unwrap();
         assert!(why.contains("seated in test") && why.contains("shields"));
+        // One that lets hits through keeps her from nothing.
+        game.combat.her_seat_vulnerable = true;
+        assert_eq!(out_of_harm(&game), None);
+        game.combat.her_seat_vulnerable = false;
 
         let mut check = Check::new(None);
         let play = |check: &mut Check, game: &mut Game| {

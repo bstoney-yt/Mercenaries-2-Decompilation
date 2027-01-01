@@ -12,11 +12,14 @@ measure is **Invented**: the original has no such thing.
 | `--low-health-check` | The mission's start seats her in a speed boat, and that seat lets no hit through (**Recovered code** 0x822889F8). Likely the cause, not seen in a run | She is put ashore, and hurt once she has landed and no script holds her invincible. The line says whether she was ever hurt, and her seat, invincibility and landing | Whether the scripts let her be hurt within the 70 s |
 | `--passers-by-check` | Either 120 s of play went by before the city was read, or the scripts had left the game stopped (`WaitForStreaming`), which nothing ends once they no longer run | Both: 240 s by the wall clock with a frame each step, and a stop left on is ended | Which of the two it was: the log has a line if a stop was left on, and the state of loading and landing every 10 s |
 | `--walk-over-check` | It looked for 4 m of free ground from her start only | She is put at the nearest place with room, in rings out to 60 m | What is in the way at the start: now told for each of the 16 ways |
-| `--vehicle-sounds-check` | Every vehicle one after another, with an answer after the last | A short list: the sport bike, a VZ jeep, a Capuchin and one vehicle whose bank has no engine. `--vehicle-sounds-all-check` takes all. Both end with `FAIL` at 8 minutes, naming what was not reached, and say `FAIL` as soon as one is certain | Where the time goes: now told for each vehicle |
+| `--vehicle-sounds-check` | Every vehicle one after another, with an answer after the last | A short list: the sport bike, a VZ jeep, a Capuchin and one vehicle whose bank has no engine; without that last one, or if 60 s are not enough to find it, it ends with `FAIL` and "could not judge". `--vehicle-sounds-all-check` takes all. Both end with `FAIL` at 8 minutes, naming what was not reached, and say `FAIL` as soon as one is certain | Where the time goes: now told for each vehicle. Whether the PC game has a vehicle whose bank has no engine |
 
-A check's wait for files goes through `check_wait::until`, by the wall clock. A
-step of play takes as long as the machine needs, so seconds of play say nothing
-about how long a disk had.
+Two checks wait for files through `check_wait::until`, by the wall clock: the slow
+push for the soldier and the passers-by for the street. A step of play takes as
+long as the machine needs, so seconds of play say nothing about how long a disk
+had. The vehicle sounds have wall-clock limits of their own. The low health check
+still waits in seconds of play for her to land where it puts her, 70 s from the
+start at most.
 
 The sixth check of the study, for radio songs, failed through a fault of the game
 and is not covered here.

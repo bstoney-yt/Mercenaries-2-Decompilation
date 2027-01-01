@@ -427,11 +427,13 @@ fn bank_of(templates: &Templates, name: &str, model: u32, kind: VehicleKind) -> 
 }
 
 /// Those of `all` the short check takes: [`SHORT`]'s, and the first other
-/// one `silent` says has no engine in its bank; and what is wrong.
+/// one `silent` says has no engine in its bank (`None` once there is no time
+/// left to look); and what is wrong. Without that one the check has not tried
+/// what it is for, so that is wrong too.
 fn short(
     templates: &Templates,
     all: &Vehicles,
-    mut silent: impl FnMut(&str, u32, VehicleKind) -> bool,
+    mut silent: impl FnMut(&str, u32, VehicleKind) -> Option<bool>,
 ) -> (Vehicles, Vec<String>) {
     let (mut list, mut wrong) = (Vehicles::new(), Vec::new());
     for name in SHORT {
@@ -441,10 +443,21 @@ fn short(
             None => wrong.push(format!("no vehicle {name} with an engine's sound set")),
         }
     }
-    let mut others = all.iter().filter(|(name, _)| !list.contains_key(*name));
-    match others.find(|(name, v)| silent(name, v.1, v.2)) {
-        Some((name, &v)) => drop(list.insert(name.clone(), v)),
-        None => eprintln!("vehicle-sounds-check: no vehicle found whose bank has no engine"),
+    let mut why = "none of them has one";
+    let mut found = None;
+    for (name, &v) in all.iter().filter(|(name, _)| !list.contains_key(*name)) {
+        match silent(name, v.1, v.2) {
+            Some(true) => found = Some((name.clone(), v)),
+            Some(false) => continue,
+            None => why = "the time to look for one ran out",
+        }
+        break;
+    }
+    match found {
+        Some((name, v)) => drop(list.insert(name, v)),
+        None => wrong.push(format!(
+            "could not judge a vehicle whose bank has no engine: {why}"
+        )),
     }
     (list, wrong)
 }
@@ -486,10 +499,14 @@ pub fn run(install: &Install, every: bool) -> anyhow::Result<bool> {
             let set = templates.engine_set_for_model(model);
             let cue = set.and_then(|set| audio.cue_of(set, ENGINE_LOOP_EVENT));
             let bank = bank_of(&templates, name, model, kind);
-            cue.is_some()
-                && (banks.contains_key(&bank) || now() < until)
-                && *(banks.entry(bank))
-                    .or_insert_with(|| crate::sound::load_engine(install, bank).is_none())
+            if cue.is_none() {
+                return Some(false);
+            }
+            if !banks.contains_key(&bank) && now() >= until {
+                return None;
+            }
+            let none = || crate::sound::load_engine(install, bank).is_none();
+            Some(*banks.entry(bank).or_insert_with(none))
         });
         println!(
             "{check}: its vehicles chosen at {:.1} s",
@@ -692,7 +709,8 @@ mod tests {
     }
 
     /// The short check takes the three the sounds were corrected for and one
-    /// with no engine in its bank, and misses one that is not there.
+    /// with no engine in its bank. One of them that is not there is wrong, also
+    /// that last one, whether none has such a bank or the time ran out.
     #[test]
     fn the_short_check_takes_its_few_vehicles() {
         let mut templates = Templates::default();
@@ -709,11 +727,18 @@ mod tests {
             // Named for the model's template with the shortest name.
             all.insert(format!("v{model}"), (model, model, VehicleKind::Car));
         }
-        let (list, wrong) = short(&templates, &all, |_, model, _| model == 2);
+        let (list, wrong) = short(&templates, &all, |_, model, _| Some(model == 2));
         assert_eq!(list.keys().collect::<Vec<_>>(), ["v2", "v3", "v4", "v5"]);
         assert!(wrong.is_empty());
+        for (silent, why) in [(Some(false), "none of them"), (None, "ran out")] {
+            let (list, wrong) = short(&templates, &all, |_, _, _| silent);
+            assert_eq!((list.len(), wrong.len()), (3, 1), "{wrong:?}");
+            assert!(wrong[0].starts_with("could not judge") && wrong[0].contains(why));
+            assert!(!passes(&wrong, &[[3, 3]; 4]));
+        }
         all.remove("v4");
-        let (list, wrong) = short(&templates, &all, |_, _, _| false);
-        assert_eq!((list.len(), wrong.len()), (2, 1));
+        let (list, wrong) = short(&templates, &all, |_, model, _| Some(model == 2));
+        assert_eq!((list.len(), wrong.len()), (3, 1));
+        assert!(wrong[0].contains(SHORT[1]), "{wrong:?}");
     }
 }
