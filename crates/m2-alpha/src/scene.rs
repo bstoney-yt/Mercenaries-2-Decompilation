@@ -12,6 +12,7 @@ use anyhow::Context as _;
 use m2_engine::anim::load_clips;
 use m2_engine::memory::{Held, Seen, vec};
 use m2_engine::model::MODEL_TEXTURE_WIDTH;
+use m2_engine::spawn_fade::{SpawnFades, Standing};
 use m2_engine::vehicle::{DRIVABLE, catalogue};
 use m2_engine::vehicle_damage::PartDamage;
 use m2_engine::{
@@ -1864,6 +1865,11 @@ const FACE_KEPT: u64 = 600;
 pub struct Scene {
     /// Photo mode hides her body ([`crate::photo`]); nothing else reads it.
     pub hide_player: bool,
+    /// The opacity each vehicle and its riders were last drawn with, while
+    /// a check asks ([`crate::spawn_fade_check`]).
+    pub drawn_opacity: Option<crate::spawn_fade_check::Drawn>,
+    /// The vehicles coming up since they were spawned.
+    pub spawn_fades: SpawnFades,
     /// How many times [`Self::update`] has brought the streaming up to
     /// date (once a frame), for the scripts' `WaitForStreaming`.
     pub updates: u32,
@@ -2171,6 +2177,29 @@ pub struct ParkedVehicle {
 }
 
 impl ParkedVehicle {
+    /// The object it is: the layers' or traffic's entity, else the
+    /// scripts' guid.
+    pub fn object(&self) -> Option<u32> {
+        self.spot.map(|(e, _, _)| e).or(self.guid)
+    }
+
+    /// Its model `cpu` made again as it wakes in slot `fades.1`: sent by
+    /// traffic or a spawner it comes up again (0x823FCB98 runs each time a
+    /// model is made). Whether it took the model.
+    fn wake(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        materials: &mut MaterialCache,
+        cpu: &CpuModel,
+        fades: (&mut SpawnFades, usize),
+    ) -> Result<bool, m2_render::BackendError> {
+        let woke = self.model.reload(backend, materials, cpu)?;
+        if woke {
+            fades.0.model_up(fades.1, self.object());
+        }
+        Ok(woke)
+    }
+
     /// Takes it away for good: its layer went, the scripts removed it, or
     /// the traffic or the pursuit that sent it let it go. Its slot stays
     /// (the scene's vehicles are kept by index), but nothing finds, places
@@ -3394,6 +3423,8 @@ impl Scene {
             install: None,
             requests: crate::requests::Requests::default(),
             vehicle_wakes: HashMap::new(),
+            drawn_opacity: None,
+            spawn_fades: SpawnFades::default(),
             woken: Vec::new(),
             vehicle_sleep: Vec::new(),
             vehicle_level: Vec::new(),
@@ -4367,10 +4398,13 @@ impl Scene {
         let empty = || {
             (0..self.vehicles.len()).find(|&i| self.vehicles[i].gone && !kept.contains(&Some(i)))
         };
+        let object = vehicle.object();
         let Some(i) = slot.or_else(empty) else {
+            self.spawn_fades.model_up(self.vehicles.len(), object);
             self.vehicles.push(vehicle);
             return Ok(());
         };
+        self.spawn_fades.model_up(i, object);
         // The one it replaces gives back its buffers and its holds on
         // materials: dropped, they stayed for good.
         let old = std::mem::replace(&mut self.vehicles[i], vehicle);
@@ -4515,7 +4549,8 @@ impl Scene {
                     self.materials
                         .load_model_textures_at(backend, source, cpu, *level)?;
                     let took = if v.model.is_unloaded() {
-                        let woke = v.model.reload(backend, &mut self.materials, cpu)?;
+                        let fades = (&mut self.spawn_fades, *i);
+                        let woke = v.wake(backend, &mut self.materials, cpu, fades)?;
                         if woke {
                             let took = asked.map_or(0.0, |t| t.elapsed().as_secs_f32());
                             self.woken.push((*i, took));
@@ -4887,7 +4922,22 @@ impl Scene {
                 rig.animator.advance(dt);
             }
         }
+        self.tick_spawn_fades(dt);
         self.tick_vehicle_parts(dt);
+    }
+
+    /// Vehicles sent by traffic and the spawners come up
+    /// ([`m2_engine::spawn_fade`]).
+    fn tick_spawn_fades(&mut self, dt: f32) {
+        let hers = self.player.as_ref().and_then(|p| p.driving);
+        let vehicles = &self.vehicles;
+        self.spawn_fades.step(dt, |i| match vehicles.get(i) {
+            Some(v) if v.gone || v.model.is_unloaded() => Standing::Gone,
+            Some(_) if hers == Some(i) => Standing::Hers,
+            Some(v) if v.id.is_none() => Standing::Waiting,
+            Some(_) => Standing::Placed,
+            None => Standing::Gone,
+        });
     }
 
     /// Vehicles' parts: those just placed get their parts' health from
@@ -5239,6 +5289,8 @@ impl Scene {
                 // A wreck shows its wrecked body, turret and wheels; else
                 // its parts as they stand, once any has been hurt.
                 v.model.wrecked = v.wrecked;
+                // What it has thrown off, and one hanging, are whole.
+                v.model.tint[3] = 1.0;
                 v.model.parts_hidden = match (&v.parts, v.spec.damage.as_deref()) {
                     (Some(p), Some(dm)) if !p.untouched() => Some(p.hidden(dm)),
                     _ => None,
@@ -5315,6 +5367,14 @@ impl Scene {
                     if let Some(n) = nodes.get_mut(i) {
                         *n = m;
                     }
+                }
+                // Coming up, it is seen through; its shadow and the
+                // weapons on it are whole from the start.
+                v.model.tint[3] = self.spawn_fades.vehicle(i);
+                if let Some(drawn) = &mut self.drawn_opacity
+                    && !v.model.is_unloaded()
+                {
+                    drawn.insert(i, (v.model.tint[3], None));
                 }
                 let within = (Vec3::ZERO, reach(&v.spec.rest, v.spec.bounds));
                 lines.extend(pulled("vehicle part", i as u64, at, &nodes, within));
@@ -5585,7 +5645,7 @@ impl Scene {
         let riders = self.riders.iter();
         let riders = riders.chain(self.dying_riders.iter().map(|d| &d.rider));
         for (i, r) in riders.enumerate() {
-            let Some(k) = self.people.kinds.get(r.kind) else {
+            let Some(k) = self.people.kinds.get_mut(r.kind) else {
                 continue;
             };
             if r.frame.transform_point3(Vec3::ZERO).distance(eye) > npc::DRAW_DISTANCE {
@@ -5601,8 +5661,19 @@ impl Scene {
                 (Vec3::ZERO, 0.0),
             ));
             queue.place("rider", i as u64, &[r.frame]);
+            // They come up with the vehicle they ride.
+            if r.prop.is_none() {
+                k.model.tint[3] = self.spawn_fades.riders(r.vehicle);
+            }
+            if let Some(drawn) = &mut self.drawn_opacity
+                && r.prop.is_none()
+                && let Some(d) = drawn.get_mut(&r.vehicle)
+            {
+                d.1 = Some(k.model.tint[3]);
+            }
             k.model
                 .draw_posed_as(backend, queue, r.frame, &nodes, &skin, outfit)?;
+            k.model.tint[3] = 1.0;
         }
         queue.moved(true);
         for (what, at, velocity) in fight.projectiles() {
@@ -6934,6 +7005,118 @@ pub(crate) mod tests {
         assert_eq!(scene.reused_since(&mut seen), [1]);
         assert!(scene.reused_since(&mut seen).is_empty());
         assert_eq!(scene.reused_since(&mut 0), [1], "each reader its own");
+    }
+
+    /// A flat model of one piece whose place is the model's.
+    fn one_piece(backend: &mut dyn m2_render::RenderBackend) -> GpuModel {
+        let mut cpu = m2_engine::osprey::model();
+        cpu.pieces.truncate(1);
+        cpu.pieces[0].node = None;
+        GpuModel::upload(backend, &mut MaterialCache::new(), &cpu).unwrap()
+    }
+
+    /// Playtest item 16: a vehicle traffic sends comes up over 0.75 s from
+    /// when it stands in the world, its riders by the square past half
+    /// (0x82261F28), and again each time its model is made; a layer's
+    /// vehicle beside it, and its riders, are whole from the start, and so
+    /// is one she boards.
+    #[test]
+    fn a_vehicle_sent_comes_up_with_its_riders_and_a_layers_stands_whole() {
+        const SENT: u32 = 0xf200_0001;
+        const LAYERS: u32 = 0x55;
+        let mut backend = m2_render::RecordingBackend::new();
+        let mut scene = Scene::new(&mut backend).unwrap();
+        scene.world = Some(m2_engine::World::by_hand(Default::default()).unwrap());
+        scene.spawn_fades.ask(SENT);
+        for (i, entity) in [SENT, LAYERS].into_iter().enumerate() {
+            let mut v = parked(Some(entity), None);
+            v.model = one_piece(&mut backend);
+            scene.put_vehicle(&mut backend, None, v).unwrap();
+            let at = Mat4::from_translation(Vec3::new(i as f32 * 8.0, 9.0, 0.0));
+            scene.riders.push(crate::hijack::Rider {
+                vehicle: i,
+                prop: None,
+                guid: None,
+                seat: 0,
+                kind: 0,
+                rig: crate::npc::tests::rig(),
+                outfit: Vec::new(),
+                frame: at,
+                body: m2_engine::weapons::SeatedBody::READ,
+                seat_idle: None,
+            });
+        }
+        let mut kind = crate::npc::tests::kind("Driver", true);
+        kind.model = one_piece(&mut backend);
+        scene.people.kinds = vec![kind];
+        let view = m2_render::View::perspective(
+            Vec3::new(4.0, 5.0, 30.0),
+            Vec3::NEG_Z,
+            1.0,
+            1.0,
+            0.1,
+            1000.0,
+        );
+        // The opacity each vehicle and its rider were drawn with.
+        let mut shown = |scene: &mut Scene| {
+            let world = scene.world.as_ref().unwrap();
+            let places: Vec<Mat4> = (scene.vehicles.iter())
+                .map(|v| v.id.and_then(|id| world.physics.vehicle_transform(id)))
+                .map(|m| m.unwrap_or(Mat4::from_translation(Vec3::MAX)))
+                .collect();
+            let riders: Vec<Mat4> = scene.riders.iter().map(|r| r.frame).collect();
+            let mut queue = m2_render::DrawQueue::new();
+            backend.take_commands();
+            backend.begin_frame(&view).unwrap();
+            let fight = crate::combat::Combat::default();
+            scene.draw(&mut backend, &mut queue, &view, &fight).unwrap();
+            queue.flush(&view, &mut backend).unwrap();
+            backend.end_frame().unwrap();
+            let of = |at: &Mat4| {
+                let mut draws = backend.draws();
+                let drawn = draws.find(|d| d.world.abs_diff_eq(*at, 1e-4));
+                drawn.expect("drawn, or at least casting").tint[3]
+            };
+            [0, 1].map(|i| (of(&places[i]), of(&riders[i])))
+        };
+        // Until it has its place its time does not run.
+        scene.tick(1.0);
+        let place = |scene: &mut Scene, i: usize| {
+            let v = &mut scene.vehicles[i];
+            let at = Vec3::new(i as f32 * 8.0, 0.0, 0.0);
+            let physics = &mut scene.world.as_mut().unwrap().physics;
+            v.id = Some(physics.add_vehicle(&v.spec, at, 0.0));
+        };
+        place(&mut scene, 0);
+        place(&mut scene, 1);
+        let whole = (1.0, 1.0);
+        assert_eq!(shown(&mut scene), [(0.0, 0.0), whole]);
+        scene.tick(0.375);
+        assert_eq!(shown(&mut scene), [(0.5, 0.0), whole]);
+        scene.tick(0.1875);
+        assert_eq!(shown(&mut scene), [(0.75, 0.5625), whole]);
+        scene.tick(0.1875);
+        assert_eq!(shown(&mut scene), [whole, whole]);
+        // Its model let go as it sleeps and made again as it wakes.
+        let mut cpu = m2_engine::osprey::model();
+        cpu.pieces.truncate(1);
+        cpu.pieces[0].node = None;
+        let mut cache = MaterialCache::new();
+        scene.vehicles[0]
+            .model
+            .unload(&mut backend, &mut cache)
+            .unwrap();
+        scene.tick(0.1);
+        let fades = (&mut scene.spawn_fades, 0);
+        let woke = scene.vehicles[0].wake(&mut backend, &mut cache, &cpu, fades);
+        assert!(woke.unwrap());
+        assert_eq!(scene.spawn_fades.vehicle(0), 0.0, "again as it wakes");
+        // Hers, it is whole at once.
+        let mut her = Player::new(0.0, 0.0, 0.0, None);
+        her.driving = Some(0);
+        scene.player = Some(her);
+        scene.tick(0.01);
+        assert_eq!(scene.spawn_fades.vehicle(0), 1.0);
     }
 
     /// What the memory log says of `owner`'s `name`: how many, and bytes.

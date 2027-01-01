@@ -12,8 +12,8 @@
 //!
 //! Every sprite is sorted back to front, whatever its blend, and drawn
 //! in runs of one blend: a fireball's smoke behind its glow where it is
-//! behind, over it where it is in front (the game's own particle draw
-//! order is not read; by depth is the plain reading). Before, every glow
+//! behind, over it where it is in front (from the 360 code, 0x821E3440:
+//! all particles are sorted together by depth). Before, every glow
 //! drew after every blended sprite, so no smoke ever crossed a fireball.
 //!
 
@@ -486,6 +486,11 @@ impl ParticleDraw {
                     }
                     continue;
                 }
+                if let (Some(key), Some(run)) = (hold, run)
+                    && crate::game::water_key(key)
+                {
+                    self.sim.renew(key, h, run);
+                }
                 match (hold, run) {
                     (Some(key), _) => self.sim.hold(&self.lib, key, h, fx.at, 1.0),
                     (None, Some(run)) => self.sim.spawn_run(&self.lib, h, fx.at, run, 1.0),
@@ -619,6 +624,11 @@ impl ParticleDraw {
     /// other type not at all. Of the 69 slots the records set, 68 are
     /// type 1 and one type 0 (PC data, 2026-11-12). Returns how many
     /// effects started.
+    ///
+    /// The drifting papers (`global_particle_flotsum_papers`) are a model
+    /// in the game, never squares ([`Particles::as_models`]); that model
+    /// is not drawn yet, so they show nothing
+    /// (docs/fidelity/gaps/white-particles-round-the-camera.md).
     pub fn set_ambient(
         &mut self,
         effects: &[m2_engine::atmosphere::AmbientEffect],
@@ -641,6 +651,9 @@ impl ParticleDraw {
                 };
                 if ok {
                     started += 1;
+                    if let Some(names) = templates.model_emitters.get(&id) {
+                        self.sim.as_models(names);
+                    }
                 }
             }
         }
@@ -885,16 +898,17 @@ impl ParticleDraw {
         if self.sprites.is_empty() {
             return Ok(());
         }
-        let eye = view.eye();
+        let v = view.view;
         // Back to front, whatever each one's blend: a fireball's smoke is
         // drawn behind its glow where it is behind and over it where it
         // is in front. The two blends then alternate in runs, each a draw.
-        self.sprites.sort_by(|a, b| {
-            b.at.distance_squared(eye)
-                .total_cmp(&a.at.distance_squared(eye))
-        });
+        // By depth along the camera's forward, not by distance to the eye:
+        // from the 360 code (0x821E3440 takes each particle's offset from
+        // the camera along its forward, 0x821E4238 sorts them all by it),
+        // and what the draw queue orders the runs by.
+        let depth = |s: &Sprite| -v.transform_point3(s.at).z;
+        self.sprites.sort_by(|a, b| depth(b).total_cmp(&depth(a)));
         self.sprites.truncate(CAPACITY);
-        let v = view.view;
         let right = Vec3::new(v.x_axis.x, v.y_axis.x, v.z_axis.x);
         let up = Vec3::new(v.x_axis.y, v.y_axis.y, v.z_axis.y);
         self.vertices.clear();
@@ -912,7 +926,7 @@ impl ParticleDraw {
             };
             // The view looks down -z: the particle's depth along the
             // camera's forward. Both blends weigh colour by alpha.
-            let depth = -v.transform_point3(s.at).z;
+            let depth = depth(s);
             let mut s = *s;
             s.colour[3] *= m2_engine::particles::camera_fade(depth, self.camera_fade);
             quad(&mut self.vertices, &s, right, up, light);
@@ -921,8 +935,9 @@ impl ParticleDraw {
         backend.write_vertex_buffer(self.vb, 0, &bytes)?;
         // Each run of one blend is a draw, sorted by its nearest sprite:
         // the draw queue orders translucent draws by their sort origins'
-        // depth alone, and every sprite of the next run is nearer than
-        // this run's nearest, so the runs keep their order through it.
+        // depth, the same one the sprites are sorted by, and no sprite of
+        // the next run is farther than this run's nearest, so the runs
+        // keep their order through it.
         let run_list = runs(&self.sprites);
         self.draw_runs = run_list.len();
         for (first, end, glow) in run_list {
@@ -971,6 +986,7 @@ impl ParticleDraw {
         };
         let none = Spread::default();
         let emitter = EmitterSpec {
+            name: 1,
             offset: Vec3::ZERO,
             pose: Quat::IDENTITY,
             axis: Vec3::Y,
@@ -1103,6 +1119,46 @@ pub fn back_blast_check(install: &m2_engine::Install) -> anyhow::Result<bool> {
         if ok { "PASS" } else { "FAIL" }
     );
     Ok(ok)
+}
+
+/// `--papers-check`: the ambient effect of drifting papers
+/// (`global_particle_flotsum_papers`) kept about the camera from the
+/// install's records for 20 s over flat ground, without a world or a
+/// window. The game draws its particles as a model (0x821DD0D8), never as
+/// squares (0x826F57A8), so it must give some off and none may be a square
+/// to draw. Prints `papers-check: PASS ...` or `FAIL ...`; whether it
+/// passed.
+pub fn papers_check(install: &m2_engine::Install) -> anyhow::Result<bool> {
+    let mut source = install.open_world()?;
+    let (templates, _) = Templates::read(&mut source, &Default::default());
+    let mut draw = ParticleDraw::load(
+        &mut m2_render::NullBackend::new(),
+        &mut MaterialCache::default(),
+        &mut source,
+        &templates,
+    )?;
+    let papers = m2_engine::atmosphere::AmbientEffect {
+        kind: 1,
+        template: m2_assets::name_hash("global_particle_flotsum_papers"),
+        radius: 25.0,
+        height: 0.5,
+        variance: 0.25,
+    };
+    let started = draw.set_ambient(&[papers], &templates);
+    for _ in 0..20 * 60 {
+        draw.sim.update_terrain(&|_, _| Some((0.0, Vec3::Y)));
+        draw.sim.step(&draw.lib, 1.0 / 60.0);
+    }
+    let mut squares = Vec::new();
+    draw.sim.sprites(&draw.lib, &mut squares);
+    let pass = started > 0 && draw.live() > 0 && squares.is_empty();
+    eprintln!(
+        "papers-check: {} {started} effects started, {} papers in the air, {} drawn as squares (the game: none)",
+        if pass { "PASS" } else { "FAIL" },
+        draw.live(),
+        squares.len(),
+    );
+    Ok(pass)
 }
 
 /// Template `id` and everything its links set off, each with its place and
@@ -1318,6 +1374,147 @@ mod tests {
         let made = backend.take_pipeline_work().made;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((drawn, made), (2, 0), "(draws, pipelines they built)");
+    }
+
+    fn puff(glow: bool, at: Vec3, size: f32) -> Sprite {
+        let c = if glow { 1.0 } else { 0.0 };
+        Sprite {
+            at,
+            size,
+            turn: 0.0,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            colour: [c, c, c, 1.0],
+            glow,
+        }
+    }
+
+    fn drawer(backend: &mut dyn RenderBackend) -> ParticleDraw {
+        let desc = m2_render::TextureDesc {
+            width: 1,
+            height: 1,
+            format: m2_render::TextureFormat::Rgba8Srgb,
+        };
+        let atlas = backend.create_texture(&desc, &[&[255; 4]]).unwrap();
+        let mut cache = MaterialCache::default();
+        ParticleDraw::new(backend, &mut cache, Library::default(), atlas).unwrap()
+    }
+
+    /// Smoke and flame mixed in a column, off the middle of the view, as
+    /// the camera turns: every run is drawn in the order the sprites were
+    /// sorted in, farthest along the view first, and as long as no two
+    /// sprites change places the order stays as it is.
+    #[test]
+    fn smoke_and_glow_keep_their_order_as_the_camera_turns() {
+        let mut backend = m2_render::RecordingBackend::new();
+        let mut draw = drawer(&mut backend);
+        // Even over a 3 m column, no two alike.
+        let part = |k: usize, step: f32| (k as f32 * step).fract() - 0.5;
+        let column: Vec<Sprite> = (0..100)
+            .map(|k| {
+                let off = Vec3::new(part(k, 0.618_034), part(k, 0.414_214), part(k, 0.732_051));
+                puff(k % 3 == 0, Vec3::new(6.0, 0.0, -10.0) + off * 3.0, 1.0)
+            })
+            .collect();
+        for turn in 0..120 {
+            let angle = (turn as f32 * 0.05).to_radians();
+            let forward = Vec3::new(angle.sin(), 0.0, -angle.cos());
+            let view = View::perspective(Vec3::ZERO, forward, 1.2, 1.0, 0.2, 1000.0);
+            draw.sprites = column.clone();
+            let mut queue = DrawQueue::new();
+            let before = backend.draws().count();
+            backend.begin_frame(&view).unwrap();
+            draw.queue_sprites(&mut backend, &mut queue, &view).unwrap();
+            queue.flush(&view, &mut backend).unwrap();
+            backend.end_frame().unwrap();
+            let firsts: Vec<u32> = (backend.draws().skip(before))
+                .map(|d| match d.geometry {
+                    Geometry::Indexed { first, .. } => first,
+                    Geometry::Vertices { first, .. } => first,
+                })
+                .collect();
+            assert!(firsts.len() > 10, "{} runs", firsts.len());
+            assert!(firsts.is_sorted(), "turned {turn}: {firsts:?}");
+            let depths = draw.sprites.iter().map(|s| s.at.dot(forward));
+            assert!(depths.rev().is_sorted(), "turned {turn}");
+        }
+    }
+
+    /// In the picture: a flame off to the side, nearer along the view than
+    /// the smoke behind it though farther from the eye, shows over that
+    /// smoke, whatever puff of smoke stands in front of both elsewhere.
+    #[test]
+    fn a_flame_off_the_axis_shows_over_the_smoke_behind_it() {
+        use m2_render::gpu::WgpuBackend;
+        const SIDE: u32 = 64;
+        let mut backend = match WgpuBackend::headless(SIDE, SIDE) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping: no GPU adapter ({e})");
+                return;
+            }
+        };
+        let mut draw = drawer(&mut backend);
+        let view = View::perspective(
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+            100f32.to_radians(),
+            1.0,
+            0.1,
+            100.0,
+        );
+        let flame = puff(true, Vec3::new(8.0, 0.0, -5.0), 12.0);
+        let behind = puff(false, Vec3::new(0.0, 0.0, -8.0), 10.0);
+        let front = puff(false, Vec3::new(0.0, 0.0, -4.0), 1.0);
+        // Half a metre right of the axis at 1 m: in the flame and the smoke
+        // behind it, clear of the puff in front.
+        let c = view.projection.project_point3(Vec3::new(0.5, 0.0, -1.0));
+        let x = ((c.x * 0.5 + 0.5) * SIDE as f32) as usize;
+        let mut shade = |sprites: Vec<Sprite>| {
+            draw.sprites = sprites;
+            let mut queue = DrawQueue::new();
+            backend.begin_frame(&view).unwrap();
+            draw.queue_sprites(&mut backend, &mut queue, &view).unwrap();
+            queue.flush(&view, &mut backend).unwrap();
+            backend.end_frame().unwrap();
+            let px = backend.read_pixels().unwrap();
+            px[((SIDE / 2) as usize * SIDE as usize + x) * 4]
+        };
+        let smoke = shade(vec![behind, front]);
+        let both = shade(vec![flame, behind, front]);
+        assert!(
+            both > smoke.saturating_add(60),
+            "smoke {smoke}, with the flame {both}"
+        );
+    }
+
+    /// A vehicle's splash that has deleted itself is started again while
+    /// it is still in the water (0x82257B70); a wrecked part's smoke is
+    /// started once (0x8222FA68).
+    #[test]
+    fn a_held_splash_is_put_back_when_its_time_is_up_and_a_parts_smoke_is_not() {
+        let mut backend = m2_render::NullBackend::new();
+        let (id, effect) = (0x8000_0001, 9);
+        let templates = Templates::default();
+        for (key, starts) in [(0xd000_0000_0000_0001, 3), (5 << 32, 1)] {
+            let mut draw = ParticleDraw::endless(&mut backend, id, effect);
+            for run in draw.lib.runs.get_mut(&id).unwrap() {
+                run.auto_delete = true;
+                run.duration = 1.0;
+            }
+            for _ in 0..25 {
+                let ask = GameFx {
+                    template: FxTemplate::Id(id),
+                    at: Vec3::ZERO,
+                    hold: Some(key),
+                    turn: None,
+                    owner: None,
+                    surface: None,
+                };
+                draw.take(vec![ask], &templates);
+                draw.step(0.1);
+            }
+            assert_eq!(draw.sim.started.get(&effect), Some(&starts), "{key:#x}");
+        }
     }
 
     /// An explosion's effects are its own and its stand-ins'; one that a
@@ -1546,5 +1743,66 @@ mod tests {
             vec![(0, 2, false), (2, 3, true), (3, 4, false), (4, 6, true)]
         );
         assert!(runs(&[]).is_empty());
+    }
+
+    /// In the picture: an ambient effect whose emitter the game draws as a
+    /// model leaves the middle of the view as it was, where its white
+    /// squares stood; one without such a record still shows there.
+    #[test]
+    fn ambient_papers_draw_no_white_squares_round_the_camera() {
+        use m2_engine::atmosphere::AmbientEffect;
+        use m2_render::gpu::WgpuBackend;
+        const SIDE: u32 = 64;
+        let mut backend = match WgpuBackend::headless(SIDE, SIDE) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping: no GPU adapter ({e})");
+                return;
+            }
+        };
+        let mut middle = |shown: bool, model_emitters: HashMap<u32, Vec<u32>>| {
+            let (id, effect) = (0x8000_0001, 9);
+            let mut draw = ParticleDraw::endless(&mut backend, id, effect);
+            let e = &mut draw.lib.effects.get_mut(&effect).unwrap().emitters[0];
+            e.colour = vec![m2_assets::effect::ColourKey {
+                bgra: [255; 4],
+                intensity: 1.0,
+                unknown_6: 0.0,
+            }];
+            let templates = Templates {
+                names: HashMap::from([(id, "papers".to_owned())]),
+                model_emitters,
+                ..Templates::default()
+            };
+            // All of it in a point 5 m in front of the camera.
+            let papers = AmbientEffect {
+                kind: 0,
+                template: m2_assets::name_hash("papers"),
+                radius: 0.0,
+                height: 0.0,
+                variance: 0.0,
+            };
+            let ahead = Vec3::NEG_Z * 5.0;
+            draw.set_camera(ahead, Vec3::X, Vec3::Y, Vec3::NEG_Z);
+            assert_eq!(draw.set_ambient(&[papers], &templates), 1);
+            draw.step(0.04);
+            assert!(draw.live() > 0);
+            let view = View::perspective(Vec3::ZERO, Vec3::NEG_Z, 0.2, 1.0, 0.1, 100.0);
+            let mut queue = DrawQueue::new();
+            backend.begin_frame(&view).unwrap();
+            if shown {
+                draw.draw(&mut backend, &mut queue, &view).unwrap();
+            }
+            queue.flush(&view, &mut backend).unwrap();
+            backend.end_frame().unwrap();
+            let px = backend.read_pixels().unwrap();
+            let at = ((SIDE / 2 * SIDE + SIDE / 2) * 4) as usize;
+            [px[at], px[at + 1], px[at + 2]]
+        };
+        let empty = middle(false, HashMap::new());
+        let squares = middle(true, HashMap::new());
+        let model = middle(true, HashMap::from([(0x8000_0001, vec![1])]));
+        assert!(squares[0] > empty[0] + 40, "{squares:?} over {empty:?}");
+        assert_eq!(model, empty, "squares: {squares:?}");
     }
 }

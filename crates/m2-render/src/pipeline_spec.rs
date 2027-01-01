@@ -24,6 +24,9 @@ pub enum PipelineBlend {
     Masked,
     Translucent,
     Additive,
+    /// An opaque or cut-out material's draw part faded away
+    /// ([`DrawCall::tint`](crate::DrawCall::tint)).
+    Fading,
 }
 
 impl From<BlendMode> for PipelineBlend {
@@ -107,6 +110,7 @@ fn blend_name(b: PipelineBlend) -> &'static str {
         PipelineBlend::Masked => "masked",
         PipelineBlend::Translucent => "translucent",
         PipelineBlend::Additive => "additive",
+        PipelineBlend::Fading => "fading",
     }
 }
 
@@ -116,6 +120,7 @@ fn blend_named(s: &str) -> Option<PipelineBlend> {
         "masked" => PipelineBlend::Masked,
         "translucent" => PipelineBlend::Translucent,
         "additive" => PipelineBlend::Additive,
+        "fading" => PipelineBlend::Fading,
         _ => return None,
     })
 }
@@ -367,6 +372,25 @@ mod tests {
                 masked: true,
             },
         ]
+    }
+
+    #[test]
+    fn a_fading_draws_pipeline_reads_back_as_one() {
+        let PipelineSpec::Draw {
+            layout, topology, ..
+        } = specs()[0].clone()
+        else {
+            unreachable!()
+        };
+        let s = PipelineSpec::Draw {
+            layout,
+            topology,
+            strip_index: None,
+            blend: PipelineBlend::Fading,
+            double_sided: false,
+            depth_bias: false,
+        };
+        assert_eq!(PipelineSpec::parse(&s.to_line()), Some(s));
     }
 
     #[test]

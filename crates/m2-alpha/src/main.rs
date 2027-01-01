@@ -166,6 +166,7 @@ mod route;
 mod save;
 mod scene;
 mod scenes;
+mod scripted_prop_check;
 mod sea_check;
 mod shell;
 mod shopcheck;
@@ -174,6 +175,7 @@ mod social;
 mod soldier_round_check;
 mod sound;
 mod spans;
+mod spawn_fade_check;
 mod spawn_log;
 mod spray_check;
 mod stack;
@@ -192,6 +194,7 @@ mod traffic;
 mod traffic_log;
 mod ui;
 mod unload;
+mod used_spawner_check;
 mod vehicle_lines;
 mod vehicle_round_check;
 mod vehicle_sounds_check;
@@ -437,6 +440,9 @@ struct Options {
     /// `--back-blast-check`: which way the RPG's back blast goes
     /// ([`particles::back_blast_check`]).
     back_blast_check: bool,
+    /// `--papers-check`: whether the drifting papers, which the game draws
+    /// as a model, are drawn as squares ([`particles::papers_check`]).
+    papers_check: bool,
     /// `--camera-check <kind>`: the pad's cameras driven by a scripted
     /// stick, offscreen, PASS/FAIL against the 360 ([`camera_check`]).
     camera_check: Option<String>,
@@ -715,6 +721,9 @@ struct Options {
     /// `--passers-by-check` with `--mission`: people walk a city street
     /// ([`passers_by_check`]).
     passers_by_check: bool,
+    /// `--spawn-fade-check` with `--mission`: traffic comes up over its
+    /// time ([`spawn_fade_check`]).
+    spawn_fade_check: bool,
     /// `--walk-check`: steps lost with the stick held ([`walk_check`]).
     walk_check: bool,
     /// `--jump-fire-check` ([`jump_fire_check`]).
@@ -916,6 +925,9 @@ struct Options {
     sink_check: bool,
     /// `--walk-over-check`: pickups walked over ([`walk_over_check`]).
     walk_over_check: bool,
+    /// `--used-spawner-check`: a spawner that sends once has its vehicle
+    /// destroyed ([`used_spawner_check`]).
+    used_spawner_check: bool,
     /// `--roof-check`: a car is laid on its roof near her and left
     /// ([`roof_check`]).
     roof_check: bool,
@@ -932,6 +944,9 @@ struct Options {
     /// by an RPG and, should it stand, run into by a jeep; logs
     /// `mine-check:` lines ([`mines::MineCheck`]).
     mine_check: bool,
+    /// `--scripted-prop-check`: an intercom the scripts spawn, turn and
+    /// offer an action on ([`scripted_prop_check`]).
+    scripted_prop_check: bool,
     /// `--object-sound-check`: her C4 put down in the mission, its
     /// object-attached beep logged ([`mission::ObjectSoundCheck`]).
     object_sound_check: bool,
@@ -1304,6 +1319,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--coupled-guns-check" => o.coupled_guns_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
+            "--papers-check" => o.papers_check = true,
             "--wreck-blast-check" => {
                 o.wreck_blast_check = true;
                 o.drive = true;
@@ -1505,6 +1521,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.sink_check = true;
                 o.drive = true;
             }
+            "--used-spawner-check" => {
+                o.used_spawner_check = true;
+                o.drive = true;
+            }
             "--walk-over-check" => {
                 o.walk_over_check = true;
                 o.drive = true;
@@ -1528,6 +1548,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--mine-check" => {
                 o.mine_check = true;
+                o.mission = true;
+            }
+            "--scripted-prop-check" => {
+                o.scripted_prop_check = true;
                 o.mission = true;
             }
             "--credits-check" => {
@@ -1792,6 +1816,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--structure-check" => o.structure_check = true,
             "--drown-check" => o.drown_check = true,
             "--passers-by-check" => o.passers_by_check = true,
+            "--spawn-fade-check" => o.spawn_fade_check = true,
             "--walk-check" => o.walk_check = true,
             "--jump-fire-check" => o.jump_fire_check = true,
             "--walk-seconds" => o.walk_seconds = Some(value()?.parse()?),
@@ -2780,6 +2805,13 @@ fn run(
             anyhow::bail!("--back-blast-check needs the game (--install)");
         };
         let pass = particles::back_blast_check(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.papers_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--papers-check needs the game (--install)");
+        };
+        let pass = particles::papers_check(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     // No models named: the island (or, without an install, Jennifer's
@@ -4731,6 +4763,16 @@ fn screenshot_scene(
             game.step(intent, tick);
             i += 1;
             if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
+    } else if options.spawn_fade_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        spawn_fade_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(spawn_fade_check::EVERY) {
                 render(&mut backend, game, fov, aspect, None)?;
             }
             Ok(())
@@ -6984,6 +7026,7 @@ fn mission_for_screenshot(
         .with_skip_to(options.skip_to.clone())
         .with_job_near(options.job_near)
         .with_mine_check(options.mine_check)
+        .with_scripted_prop_check(options.scripted_prop_check)
         .with_object_sound_check(options.object_sound_check)
         .with_paradrop_check(options.paradrop_check);
     link.check_node_damage = options.check_node_damage;
@@ -10857,6 +10900,11 @@ fn drive_for_screenshot(
     if options.sink_check {
         sink_check(game, tick, options.sink_jennifer);
         return Ok(());
+    }
+    if options.used_spawner_check {
+        return used_spawner_check::run(game, tick, |game| {
+            render(backend, game, fov, aspect, None)
+        });
     }
     if options.walk_over_check {
         walk_over_check::run(game, tick);

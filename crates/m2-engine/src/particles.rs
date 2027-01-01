@@ -113,6 +113,8 @@ impl Spread {
 /// One emitter's settings, read once.
 #[derive(Debug, Clone)]
 pub struct EmitterSpec {
+    /// Its name's hash (several of an effect's may share one).
+    pub name: u32,
     /// Where it sits in the effect, metres.
     pub offset: Vec3,
     /// Its turn (`TRFM`'s rotation), which its shape and axis follow.
@@ -456,6 +458,7 @@ impl EmitterSpec {
         );
         let frames: Vec<[f32; 4]> = e.textures.iter().filter_map(|&h| atlas.rect(h)).collect();
         Self {
+            name: effect::find(p, setting::NAME).map_or(0, Attr::int),
             offset: Vec3::new(
                 place(setting::POS_X),
                 place(setting::POS_Y),
@@ -1192,6 +1195,8 @@ struct Instance {
     key: Option<u64>,
     at: Vec3,
     scale: f32,
+    /// Its emitters drawn as models, by name ([`Particles::as_models`]).
+    as_models: Vec<u32>,
     age: f32,
     /// Constant-rate emitters give off particles until this age.
     until: f32,
@@ -1224,6 +1229,9 @@ struct Instance {
     /// What it gives off over, for a mesh effect ([`Particles::spawn_mesh`]),
     /// and whether it still does (the slot's +0x7A5 bit 0x40).
     mesh: Option<(std::sync::Arc<MeshSource>, bool)>,
+    /// The age a held one is replaced at ([`Particles::renew`]), drawn on
+    /// the first ask.
+    renew_at: Option<f32>,
 }
 
 /// Where an effect's particles start.
@@ -1549,6 +1557,7 @@ impl Particles {
             key: None,
             at,
             scale,
+            as_models: Vec::new(),
             age: 0.0,
             until,
             stopped: false,
@@ -1562,6 +1571,7 @@ impl Particles {
             velocity: Vec3::ZERO,
             per_metre: 0.0,
             mesh: None,
+            renew_at: None,
         });
         true
     }
@@ -1650,8 +1660,10 @@ impl Particles {
 
     /// Keeps `effect` going at `at` for source `key` (a fire, a smoking
     /// wreck): started on the first call, moved to `at` and kept up for
-    /// [`HOLD`] more seconds on each later one. A held effect's keyed
-    /// rates start over each time they run out.
+    /// [`HOLD`] more seconds on each later one. Its keyed rates run once
+    /// and hold their last value, as the one effect the game keeps on a
+    /// source does: one whose rates end at 0 gives off no more, until it
+    /// is started afresh ([`renew`](Self::renew)).
     pub fn hold(&mut self, lib: &Library, key: u64, effect: u32, at: Vec3, scale: f32) -> bool {
         if let Some(i) = self
             .instances
@@ -1672,6 +1684,33 @@ impl Particles {
             i.key = Some(key);
         }
         true
+    }
+
+    /// Lets held effect `key` of kind `effect` go once it is as old as
+    /// its template's `run` lets it live, where that one deletes itself:
+    /// the next [`hold`](Self::hold) starts it afresh. For a source that
+    /// puts back an effect it finds gone. From the 360 code: a vehicle's
+    /// spray does (0x82257B70 spawns the template again when its last one
+    /// is no more); the state of a vehicle's part does not, starting its
+    /// effects once (0x8222FA68).
+    pub fn renew(&mut self, key: u64, effect: u32, run: EffectRun) {
+        if !run.auto_delete {
+            return;
+        }
+        let ours = |i: &Instance| i.key == Some(key) && i.effect == effect;
+        let Some(n) = self.instances.iter().position(ours) else {
+            return;
+        };
+        let renew_at = match self.instances[n].renew_at {
+            Some(at) => at,
+            None => (run.duration + self.spread(run.var)).min(run.duration),
+        };
+        let i = &mut self.instances[n];
+        i.renew_at = Some(renew_at);
+        if i.age >= renew_at {
+            i.key = None;
+            i.stopped = true;
+        }
     }
 
     /// Starts every effect template `id` shows; how many it started. With
@@ -1812,6 +1851,15 @@ impl Particles {
         true
     }
 
+    /// The effect started last draws its emitters called one of `names` as
+    /// models ([`crate::vehicle_parts::model_emitters`]): they give off as
+    /// before, but [`sprites`](Self::sprites) has no squares of theirs.
+    pub fn as_models(&mut self, names: &[u32]) {
+        if let Some(i) = self.instances.last_mut() {
+            i.as_models = names.to_vec();
+        }
+    }
+
     /// Deletes every effect kept about the camera, its particles with it,
     /// as the game deletes a record's ambient effects on a change.
     pub fn clear_about_camera(&mut self) {
@@ -1949,14 +1997,12 @@ impl Particles {
                 if !giving || inst.stopped || e.frames.is_empty() {
                     continue;
                 }
-                let clock = match (held, e.burst_end() * FRAME) {
-                    (true, end) if end > 0.0 => frame % end,
-                    _ => frame,
-                };
                 // owed += (rate x strength + ParticlesPerMeter x speed) x
                 // dt, never below 0 (0x821DBE70; strength 1, as no range
                 // gate is ported).
-                let rate = (e.rate.at(clock) + self.spread(e.rate_var)).max(0.0);
+                // A keyed rate holds its last key's value past it, a held
+                // effect's too (`EffectKey_Eval` 0x821DF920).
+                let rate = (e.rate.at(frame) + self.spread(e.rate_var)).max(0.0);
                 let rate = rate + inst.per_metre * inst.velocity.length();
                 inst.owed[k] = (inst.owed[k] + rate * dt).max(0.0);
                 // Over the ground (0x821D98B8, kind 6): only with more
@@ -2290,6 +2336,9 @@ impl Particles {
             };
             for p in &inst.particles {
                 let e = &spec.emitters[usize::from(p.emitter)];
+                if inst.as_models.contains(&e.name) {
+                    continue;
+                }
                 if let Some(s) = sprite(e, p.at, p.age / p.life, p.scale, p.draw, p.turn) {
                     out.push(s);
                 }
@@ -2456,6 +2505,7 @@ mod tests {
     /// [`FRAME`]), then none; particles live 1 s.
     fn burst() -> EmitterSpec {
         EmitterSpec {
+            name: 1,
             offset: Vec3::Y,
             pose: Quat::IDENTITY,
             axis: Vec3::Y,
@@ -3163,6 +3213,33 @@ mod tests {
         assert_eq!((p.running(), p.live()), (0, 0));
     }
 
+    /// 0x826F57A8: only a buffer without a model fills the squares. The
+    /// particles are still given off and counted, an emitter of another
+    /// name keeps its squares, and so does the same effect started by a
+    /// template that names no model.
+    #[test]
+    fn an_emitter_drawn_as_a_model_has_no_squares() {
+        let mut e = burst();
+        e.rate = plain(20.0);
+        e.life = plain(10.0);
+        let mut other = e.clone();
+        other.name = 2;
+        let mut lib = library(e);
+        lib.effects.get_mut(&7).unwrap().emitters.push(other);
+        let squares = |names: &[u32]| {
+            let mut p = Particles::default();
+            assert!(p.spawn_about_camera(&lib, 7, 25.0, 3.0));
+            p.as_models(names);
+            p.step(&lib, 1.0);
+            let mut s = Vec::new();
+            p.sprites(&lib, &mut s);
+            (p.live(), s.len())
+        };
+        assert_eq!(squares(&[]), (40, 40));
+        assert_eq!(squares(&[1]), (40, 20));
+        assert_eq!(squares(&[2, 1]), (40, 0));
+    }
+
     #[test]
     fn ambient_effects_start_on_a_disc_about_the_camera() {
         // 0x821D9ED0: evenly over a disc of the record's radius in the
@@ -3261,6 +3338,66 @@ mod tests {
             p.step(&lib, dt);
         }
         assert_eq!(p.running(), 0);
+    }
+
+    /// A wreck's smoke gives off a first puff, then a steady trickle: a
+    /// held one's rate runs once and holds its last value (`EffectKey_Eval`
+    /// 0x821DF920), rather than puffing again every time its keys run out.
+    #[test]
+    fn a_held_effects_rate_runs_once_and_holds_its_last_value() {
+        let mut e = burst();
+        e.life = plain(100.0);
+        e.rate = keyed(&[(0.0, 30.0), (2.0, 3.0)]);
+        let lib = library(e);
+        let mut p = Particles::default();
+        let mut given = Vec::new();
+        for _ in 0..5 {
+            for _ in 0..60 {
+                assert!(p.hold(&lib, 5, 7, Vec3::ZERO, 1.0));
+                p.step(&lib, 1.0 / 60.0);
+            }
+            given.push(p.live());
+        }
+        // Three a second from the first second on.
+        for w in given.windows(2) {
+            assert!((2..=4).contains(&(w[1] - w[0])), "{given:?}");
+        }
+    }
+
+    /// One whose rate ends at 0 gives off its burst once however long it is
+    /// held, as the 360's part states start theirs once (0x8222FA68). A
+    /// source that puts back an effect it finds gone (0x82257B70) has it
+    /// again each time its template's run is over.
+    #[test]
+    fn a_held_burst_comes_again_only_from_a_source_that_renews_it() {
+        let run = |auto_delete| EffectRun {
+            duration: 2.0,
+            var: 0.0,
+            auto_delete,
+            per_metre: 0.0,
+            mesh: None,
+        };
+        let bursts = |renewed: Option<EffectRun>| {
+            let lib = library(burst());
+            let mut p = Particles::default();
+            let mut at = Vec::new();
+            let mut was = 0;
+            for k in 0..300 {
+                if let Some(run) = renewed {
+                    p.renew(5, 7, run);
+                }
+                assert!(p.hold(&lib, 5, 7, Vec3::ZERO, 1.0));
+                p.step(&lib, 1.0 / 60.0);
+                if was == 0 && p.live() > 0 {
+                    at.push(k / 60);
+                }
+                was = p.live();
+            }
+            at
+        };
+        assert_eq!(bursts(None), [0]);
+        assert_eq!(bursts(Some(run(false))), [0]);
+        assert_eq!(bursts(Some(run(true))), [0, 2, 4]);
     }
 
     #[test]

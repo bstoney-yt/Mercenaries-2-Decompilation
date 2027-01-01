@@ -865,6 +865,7 @@ impl MaterialCache {
                 .and_then(|t| self.uploaded(t))
                 .map_or(0, |t| t.flags),
             depth_fade: fade.map(|f| f.0),
+            shadow_only: flags::shadow_only(material.flags),
             ..MaterialDesc::default()
         };
         let tinted = debug_tint(material, desc.texture.is_some());
@@ -1175,9 +1176,39 @@ pub mod flags {
     pub const CUT_OUT: u16 = 0x0008;
     /// Both faces drawn: hair, wires, plants, helmets' visors.
     pub const TWO_SIDED: u16 = 0x0010;
+    /// Casts a shadow. From the 360 code: the material loader 0x8256DD60
+    /// keeps it as bit 8, and the models' shadow lists (0x821C9CD8,
+    /// 0x821CB1C8, 0x821CBD88) take only materials with it. They fill draw
+    /// list 0, as `TerrainMeshRenderable::RenderShadow` (0x821F56C8) does.
+    /// Read here only beside [`NOT_IN_COLOUR`]: the port has every solid
+    /// surface cast (docs/fidelity/gaps/leaf-cards-and-wreck-smoke.md).
+    pub const CASTS: u16 = 0x0080;
+    /// Never drawn in colour or depth: stand-ins for a tree's crown or a
+    /// building that only cast its shadow. From the 360 code: the loader
+    /// keeps it as bit 10, and the models' colour lists (0x821C98D0,
+    /// 0x821CADD8, 0x821CBC90, 0x821C9BF0) and depth lists (0x821CA040,
+    /// 0x821CB5F8) leave out materials with it. From samples: 42 materials
+    /// of 39 models have it, all but two with [`CASTS`].
+    pub const NOT_IN_COLOUR: u16 = 0x0200;
     /// Never drawn: every material carrying it is coloured with the
     /// default normal map.
     pub const HIDDEN: u16 = 0x0800;
+
+    /// Whether a model's material of `flags` is drawn in no pass at all.
+    pub fn undrawn(flags: u16) -> bool {
+        flags & HIDDEN != 0 || flags & (NOT_IN_COLOUR | CASTS) == NOT_IN_COLOUR
+    }
+
+    /// Whether a model's material of `flags` is drawn into shadows alone.
+    pub fn shadow_only(flags: u16) -> bool {
+        !undrawn(flags) && flags & NOT_IN_COLOUR != 0
+    }
+}
+
+/// Whether the surfaces of material `m` of `materials` are drawn in any
+/// pass ([`flags::undrawn`]).
+fn in_some_pass(materials: &[Material], m: usize) -> bool {
+    materials.get(m).is_none_or(|m| !flags::undrawn(m.flags))
 }
 
 /// Whether to draw `material` solid magenta, to find a surface on screen:
@@ -2453,12 +2484,7 @@ impl CpuModel {
                     .material_ranges
                     .iter()
                     .filter(|r| r.start_index + r.index_count() <= group.indices.len() as u32)
-                    .filter(|r| {
-                        model
-                            .materials
-                            .get(r.material as usize)
-                            .is_none_or(|m| m.flags & flags::HIDDEN == 0)
-                    })
+                    .filter(|r| in_some_pass(&model.materials, r.material as usize))
                     .map(|r| (r.start_index, r.index_count(), r.material as usize))
                     .collect();
                 let (ranges, indices, topology, members) = if geometry.kind == GeometryKind::Tiny {
@@ -3031,7 +3057,7 @@ impl GpuModel {
         // their base texture.
         if std::env::var("M2_LOG_FOLIAGE").as_deref() == Ok("on") {
             for m in &cpu.materials {
-                if m.flags & flags::HIDDEN == 0
+                if !flags::undrawn(m.flags)
                     && base_texture(m).is_none_or(|t| materials.texture(t).is_none())
                 {
                     eprintln!(
@@ -3417,6 +3443,8 @@ impl GpuModel {
         let mut palette = Vec::new();
         let lit = self.lamp_look(look);
         let look = lit.as_deref().or(look);
+        let (lo, hi) = self.bounds;
+        queue.one_model(Some(world.transform_point3((lo + hi) * 0.5)));
         for piece in self.shown_as(self.wrecked, look) {
             let handle = if piece.bones.is_empty() {
                 if let Some(&m) = piece.node.and_then(|n| nodes.get(usize::from(n))) {
@@ -3449,6 +3477,7 @@ impl GpuModel {
                 None => self.push(queue, piece, world, handle),
             }
         }
+        queue.one_model(None);
         Ok(())
     }
 
@@ -3560,6 +3589,10 @@ impl GpuModel {
             if !keep(k) {
                 continue;
             }
+            // Part faded away, a solid is drawn over what is behind it, in
+            // one with the rest of its model.
+            let fading = !translucent && self.tint[3] < 1.0 && !self.display_blend;
+            let model = queue.model_at().filter(|_| fading);
             queue.push(Primitive {
                 call: DrawCall {
                     material,
@@ -3595,8 +3628,8 @@ impl GpuModel {
                     },
                 },
                 layer: Layer::WORLD,
-                translucent,
-                sort_origin: origin,
+                translucent: translucent || fading,
+                sort_origin: model.unwrap_or(origin),
                 user: 0,
             });
         }
@@ -3883,6 +3916,77 @@ mod tests {
 
     fn small_texture(side: u32) -> DecodedTexture {
         mips_of(side, side, 1)
+    }
+
+    /// Part faded away, its solid pieces are drawn over the world with what
+    /// is seen through, unless it blends on display values as a marker
+    /// does; whole, before it.
+    #[test]
+    fn a_fading_models_solid_pieces_are_drawn_over_the_world() {
+        let mut backend = m2_render::RecordingBackend::new();
+        let mut cache = MaterialCache::new();
+        let cpu = crate::osprey::model();
+        let mut m = GpuModel::upload(&mut backend, &mut cache, &cpu).unwrap();
+        m.pieces.retain(|p| p.ranges.iter().all(|r| !r.3));
+        m.pieces.truncate(1);
+        assert_eq!(m.pieces.len(), 1, "a solid piece");
+        // The nearer of the two is drawn first of solids, last of what is
+        // seen through.
+        let view = m2_render::View::perspective(Vec3::ZERO, Vec3::NEG_Z, 1.0, 1.0, 0.1, 100.0);
+        let mut first = |m: &GpuModel| {
+            let mut queue = DrawQueue::new();
+            for z in [-20.0, -80.0] {
+                m.draw(&mut queue, Mat4::from_translation(Vec3::Z * z));
+            }
+            backend.take_commands();
+            backend.begin_frame(&view).unwrap();
+            queue.flush(&view, &mut backend).unwrap();
+            backend.end_frame().unwrap();
+            let order: Vec<f32> = backend.draws().map(|d| d.world.w_axis.z).collect();
+            order[0]
+        };
+        let whole = first(&m);
+        m.tint[3] = 0.5;
+        assert_ne!(first(&m), whole, "farthest first");
+        m.display_blend = true;
+        assert_eq!(first(&m), whole, "a marker");
+    }
+
+    /// The solid pieces of a model part faded away take one place among
+    /// what is seen through, its middle, wherever each of them is, so that
+    /// none of another model's comes between them.
+    #[test]
+    fn a_fading_models_solid_pieces_are_drawn_together() {
+        let mut backend = m2_render::RecordingBackend::new();
+        let mut cache = MaterialCache::new();
+        let cpu = crate::osprey::model();
+        let mut m = GpuModel::upload(&mut backend, &mut cache, &cpu).unwrap();
+        m.pieces.retain(|p| p.ranges.iter().all(|r| !r.3));
+        assert!(m.pieces.len() > 1, "several solid pieces");
+        m.tint[3] = 0.5;
+        let view = m2_render::View::perspective(Vec3::ZERO, Vec3::NEG_Z, 1.0, 1.0, 0.1, 100.0);
+        let mut queue = DrawQueue::new();
+        // Two all but at one place, so that their pieces would mix.
+        for z in [-40.0, -40.1] {
+            let at = Mat4::from_translation(Vec3::Z * z);
+            m.draw_posed(&mut backend, &mut queue, at, &[], &[])
+                .unwrap();
+        }
+        assert_eq!(queue.model_at(), None, "said no longer");
+        backend.take_commands();
+        backend.begin_frame(&view).unwrap();
+        queue.flush(&view, &mut backend).unwrap();
+        backend.end_frame().unwrap();
+        // Which of the two each draw is of: nothing but its place tells.
+        let of: Vec<bool> = (backend.draws())
+            .map(|d| {
+                m.pieces
+                    .iter()
+                    .any(|p| d.world == Mat4::from_translation(Vec3::Z * -40.0) * p.local)
+            })
+            .collect();
+        let changes = of.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!((of[0], changes), (false, 1), "the farther, then the nearer");
     }
 
     /// A far model brought a sign's specular and normal maps in as solid
@@ -4389,6 +4493,39 @@ mod tests {
         assert!(backend.material(b).double_sided);
         cache.set_double_sided(&mut backend, false).unwrap();
         assert!(!backend.material(b).double_sided);
+    }
+
+    /// The 360's colour and depth lists leave out a material of flag
+    /// 0x0200, its shadow list takes one of 0x0080 (0x821C98D0,
+    /// 0x821CA040, 0x821C9CD8): a tree's crown stand-in (0x0298) only
+    /// casts, one that doesn't even cast is drawn nowhere, and its leaves
+    /// (0x0418, 0x0098) are drawn.
+    #[test]
+    fn a_stand_in_that_only_casts_is_kept_out_of_the_colour_picture() {
+        let mut backend = NullBackend::new();
+        let mut cache = MaterialCache::new();
+        let of = |flags: u16| Material {
+            flags,
+            ..material(u32::from(flags), 0)
+        };
+        let materials: Vec<Material> = [0x0298, 0x0288, 0x0280, 0x0200, 0x0800, 0x0418, 0x0098, 0]
+            .into_iter()
+            .map(of)
+            .collect();
+        let made: Vec<(bool, bool)> = (0..materials.len())
+            .map(|m| {
+                let id = cache.material(&mut backend, &materials[m]).unwrap();
+                (
+                    in_some_pass(&materials, m),
+                    backend.material(id).shadow_only,
+                )
+            })
+            .collect();
+        let (casts, nowhere, drawn) = ((true, true), (false, false), (true, false));
+        assert_eq!(
+            made,
+            [casts, casts, casts, nowhere, nowhere, drawn, drawn, drawn]
+        );
     }
 
     #[test]

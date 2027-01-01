@@ -114,6 +114,8 @@ pub struct DrawQueue {
     stage: Stage,
     /// Given to the draws pushed ([`DrawQueue::moved`]).
     moved: bool,
+    /// Given by [`DrawQueue::one_model`].
+    model_at: Option<Vec3>,
     places: Places,
 }
 
@@ -140,8 +142,21 @@ impl DrawQueue {
             order,
             stage: Stage::Collecting,
             moved: false,
+            model_at: None,
             places: Places::default(),
         }
+    }
+
+    /// The solid pieces pushed from here on are one model's, standing `at`:
+    /// part faded away they sort together, from there, as the 360 gives a
+    /// model's segments one depth (0x821C4498). `None`: each by itself.
+    pub fn one_model(&mut self, at: Option<Vec3>) {
+        self.model_at = at;
+    }
+
+    /// Where [`one_model`](Self::one_model) said.
+    pub fn model_at(&self) -> Option<Vec3> {
+        self.model_at
     }
 
     /// Takes the last frame's places for this one ([`place`](Self::place));
@@ -238,9 +253,14 @@ impl DrawQueue {
         }
         let mut stats = SubmitStats::default();
         let mut last_material: Option<MaterialId> = None;
+        let mut last_at: Option<Vec3> = None;
         let entries = &self.entries;
         let result = self.order.iter().try_for_each(|&(_, i)| {
             let p = &entries[i as usize].1;
+            if p.translucent && last_at != Some(p.sort_origin) {
+                backend.next_model();
+                last_at = Some(p.sort_origin);
+            }
             backend.draw(&p.call)?;
             stats.draws += 1;
             if last_material != Some(p.call.material) {

@@ -421,6 +421,9 @@ pub struct Game {
     /// an HQ exit, a starter's talk), its object and prompt, as the
     /// mission last found it; the use key takes it before anything else.
     pub context: Option<(u32, String)>,
+    /// That action's text as the scripts gave it (`[neut]` and text ids in
+    /// it), for the game's HUD; `None` for the port's own.
+    pub context_script: Option<String>,
     /// The context action she took with the use key, for the mission to
     /// tell the scripts.
     pub context_taken: Option<u32>,
@@ -814,6 +817,7 @@ impl Game {
             support_hp: 0.0,
             lens: (60.0, 16.0 / 9.0),
             context: None,
+            context_script: None,
             context_taken: None,
             aboard: None,
             aboard_seat: None,
@@ -4916,7 +4920,7 @@ impl Game {
                 .as_ref()
                 .filter(|_| self.on_foot && !self.input_locked && !self.cinematic)
                 .filter(|_| !self.support.busy())
-                .map(|(_, text)| text.clone()),
+                .map(|(_, text)| self.context_script.as_ref().unwrap_or(text).clone()),
             hijack_keys: None,
             driving,
             crosshair: crosshair.filter(|_| self.support.looking().is_none()),
@@ -8364,6 +8368,15 @@ fn water_effects(
     }
 }
 
+/// The source keys of [`water_effects`], by their top four bits.
+const WATER_KEYS: u64 = 0xd000_0000_0000_0000;
+
+/// Whether held effect `key` is a vehicle's spray or wake: one started
+/// again once it is gone ([`m2_engine::particles::Particles::renew`]).
+pub(crate) fn water_key(key: u64) -> bool {
+    key & 0xf000_0000_0000_0000 == WATER_KEYS
+}
+
 /// What [`water_effects`] keeps going on vehicle `i` at `at`, with `share` of it in the water at `speed`, m/s.
 pub(crate) fn water_effects_of<'a>(
     i: usize,
@@ -8381,7 +8394,7 @@ pub(crate) fn water_effects_of<'a>(
             combat::GameFx {
                 template: combat::FxTemplate::Id(e.effect),
                 at: at.transform_point3(place),
-                hold: Some(0xd000_0000_0000_0000 | (i as u64) << 8 | k as u64),
+                hold: Some(WATER_KEYS | (i as u64) << 8 | k as u64),
                 turn: None,
                 // On its node (the link table, 0x83656008): it rides with
                 // the vehicle.

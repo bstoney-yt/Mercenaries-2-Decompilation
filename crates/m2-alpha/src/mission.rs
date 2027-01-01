@@ -42,14 +42,14 @@ use m2_engine::world::member_stem;
 use m2_engine::{
     CatalogueEntry, Install, Physics, StaticKey, TemplateInfo, Templates, VehicleKind,
 };
-use m2_game::api::{Camera, Command, VISIBLE_RANGE};
+use m2_game::api::{CONTEXT_REACH, Camera, Command, VISIBLE_RANGE};
 use m2_game::events::World as _;
 use m2_game::follow_role::FollowStep;
 use m2_game::hud::ObjectiveMessage;
 use m2_game::layers::LayerOp;
 use m2_game::mission::{GameData, Mission, PLAYER};
 use m2_game::vehicle_state::VehicleCommand;
-use m2_math::glam::{Quat, Vec3, Vec3Swizzles};
+use m2_math::glam::{Mat4, Quat, Vec3, Vec3Swizzles};
 
 use crate::combat::{self, Weapon};
 use crate::config::Config;
@@ -1769,6 +1769,8 @@ pub struct MissionLink {
     loose_pickups: Vec<u32>,
     /// `--mine-check` ([`crate::mines::MineCheck`]).
     mine_check: Option<crate::mines::MineCheck>,
+    /// `--scripted-prop-check` ([`crate::scripted_prop_check`]).
+    scripted_prop_check: Option<crate::scripted_prop_check::Check>,
     /// Sounds the scripts cued on an object (`Sound.CueSound(object,
     /// cue)`: her C4's `wpn_bomb_timer_01_armed`), whether each is to stop
     /// instead, and where the object is ([`Self::take_object_sounds`]).
@@ -2067,6 +2069,7 @@ impl MissionLink {
             loose_pickups: Vec::new(),
             sounds: Vec::new(),
             mine_check: None,
+            scripted_prop_check: None,
             object_sounds: Vec::new(),
             alarms_raised: Vec::new(),
             object_sound_check: None,
@@ -2437,6 +2440,12 @@ impl MissionLink {
     /// ([`crate::mines::MineCheck`]).
     pub fn with_mine_check(mut self, on: bool) -> Self {
         self.mine_check = on.then(crate::mines::MineCheck::default);
+        self
+    }
+
+    /// `--scripted-prop-check` ([`crate::scripted_prop_check`]).
+    pub fn with_scripted_prop_check(mut self, on: bool) -> Self {
+        self.scripted_prop_check = on.then(Default::default);
         self
     }
 
@@ -4886,6 +4895,9 @@ impl MissionLink {
                 _ => leave_ride(game, mission, g),
             }
         }
+        if let Some(check) = &mut self.scripted_prop_check {
+            check.tick(game, mission, dt);
+        }
         // A person's action (a verified HVT's) is where they lie in play,
         // not where the scripts last placed them.
         let actions: Vec<_> = mission
@@ -4905,7 +4917,7 @@ impl MissionLink {
         let offered = match game.aboard {
             Some(g) => Some((g, RIDE_OUT.to_owned())),
             None => on_foot
-                .and_then(|at| nearest_context(&actions, at))
+                .and_then(|at| nearest_context(&actions, |g| object_box(game, g), at))
                 .map(|(g, id)| (g, mission.text(&id)))
                 .or_else(|| {
                     let at = on_foot?;
@@ -4919,6 +4931,13 @@ impl MissionLink {
                         .map(|(g, _)| (g, RIDE_IN.to_owned()))
                 }),
         };
+        // As the scripts wrote it, for their own HUD, which reads its
+        // colour words and text ids itself (from the 360 code, 0x82207538:
+        // the prompt's script is given the text the action was made with).
+        game.context_script = offered.as_ref().and_then(|(g, text)| {
+            let written = mission.context_text(*g)?;
+            (mission.text(&written) == *text).then_some(written)
+        });
         if offered != game.context {
             match &offered {
                 Some((g, text)) => eprintln!("context: {text:?} offered at {g:#x}"),
@@ -6240,6 +6259,9 @@ impl MissionLink {
                     .iter()
                     .find(|n| n.spawn == Some(g))
                     .map(|n| n.character.position);
+                // One about an object's box: she goes for its middle as
+                // for one with no reach given (the bot's own way).
+                let reach = if reach < 0.0 { CONTEXT_REACH } else { reach };
                 Some((g, person.or_else(|| at.map(Vec3::from))?, reach))
             })
             .collect()
@@ -7458,9 +7480,16 @@ const CONTEXT_RISE: f32 = 2.5;
 /// The context action (`(object, position, text id, reach)`, as
 /// [`m2_game::mission::Mission::context_actions`] lists them) nearest `at`
 /// within its reach, measured flat, and within [`CONTEXT_RISE`] of it up
-/// or down: its object and text id.
+/// or down: its object and text id. One whose reach is less than 0 is in
+/// reach within that much of its object's box (`boxes`: where it stands
+/// and its model's box), as
+/// [`ContextAction::reach`](m2_game::api::ContextAction::reach) has it.
+/// One whose box is not known is taken from its place, within
+/// [`CONTEXT_REACH`]: a stand-in (the 360 offers nothing until the model
+/// is there).
 fn nearest_context(
     actions: &[(u32, Option<[f32; 3]>, String, f32)],
+    boxes: impl Fn(u32) -> Option<(Mat4, (Vec3, Vec3))>,
     at: Vec3,
 ) -> Option<(u32, String)> {
     actions
@@ -7468,10 +7497,45 @@ fn nearest_context(
         .filter_map(|(g, pos, text, reach)| {
             let p = Vec3::from(pos.as_ref()?.to_owned());
             let flat = p.with_y(0.0).distance(at.with_y(0.0));
-            (flat <= *reach && (p.y - at.y).abs() <= CONTEXT_RISE).then_some((flat, g, text))
+            let about = |reach: f32| flat <= reach && (p.y - at.y).abs() <= CONTEXT_RISE;
+            let (near, off) = match (*reach < 0.0).then(|| boxes(*g)) {
+                None => (about(*reach), flat),
+                Some(Some((place, (lo, hi)))) => {
+                    let local = place.inverse().transform_point3(at);
+                    let within = local.cmpge(lo + *reach).all() && local.cmple(hi - *reach).all();
+                    let origin = place.w_axis.truncate();
+                    (within, origin.with_y(at.y).distance(at))
+                }
+                Some(None) => (about(CONTEXT_REACH), flat),
+            };
+            near.then_some((off, g, text))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, &g, text)| (g, text.clone()))
+}
+
+/// Where the scripts' object `g` is now (one pushed off its spot, where it
+/// has got to) and its model's box: a prop, a vehicle or one of the
+/// island's own objects; `None` for anything else, or while its model is
+/// not there.
+fn object_box(game: &Game, g: u32) -> Option<(Mat4, (Vec3, Vec3))> {
+    let world = game.scene.world.as_ref()?;
+    let props = &game.scene.props;
+    if let Some(shown) = props.bounds_now(&world.physics, g) {
+        return Some(shown);
+    }
+    if let Some(v) = game.scene.vehicles.iter().find(|v| v.guid == Some(g)) {
+        return Some((world.physics.vehicle_transform(v.id?)?, v.model.bounds));
+    }
+    let object = world.object_of_entity(g)?;
+    // Put up as a prop (some of its parts broken), it is that.
+    let adopted = props.bounds_now(&world.physics, crate::destruct::key(object));
+    adopted.or_else(|| {
+        Some((
+            world.object_place(object)?,
+            world.object_model(object)?.bounds,
+        ))
+    })
 }
 
 /// A scripts' helicopter with its own pilot that an action objective's
@@ -8321,6 +8385,11 @@ impl Fleet {
                 }
                 crate::scene::ScriptsFind::Nothing => {
                     self.asked.insert(g, mission.now());
+                    // The waves' helicopters come up over their time
+                    // (0x8223AB38), no other of the scripts' spawns does.
+                    if w.heli_waves.following().contains(&g) {
+                        game.scene.spawn_fades.ask(g);
+                    }
                     game.scene.load_vehicle(g, models);
                 }
             }
@@ -12313,6 +12382,11 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         }
         Command::Turn { guid, yaw } => {
             game.scene.people.turn_scripted(*guid, *yaw);
+            // A prop too (an outpost's intercom, put on its set's
+            // hardpoint).
+            if let Some(world) = &mut game.scene.world {
+                game.scene.props.turn(&mut world.physics, *guid, *yaw);
+            }
             return false;
         }
         // The briefings' camera shots: held until the scene ends.
@@ -15017,6 +15091,65 @@ mod tests {
         assert!(!comes(true, 102.0));
         assert!(!comes(true, 102.9));
         assert!(comes(true, 103.0));
+    }
+
+    /// The scripts' helicopter waves come up over their time (0x8223AB38
+    /// asks for it); a helicopter the scripts spawn themselves (0x82336790
+    /// does not) stands there whole.
+    #[test]
+    fn a_waves_helicopter_comes_up_and_the_scripts_own_stands_whole() {
+        use m2_game::api::Object;
+        const WAVES: u32 = 0x4000_0070;
+        const SCRIPTS: u32 = 0x4000_0071;
+        struct Sends;
+        impl m2_game::heliwaves::WaveWorld for Sends {
+            fn player(&self) -> Option<([f32; 3], f32)> {
+                Some(([0.0; 3], 0.0))
+            }
+            fn spawn(&mut self, _: u32, _: [f32; 3], _: f32) -> Option<u32> {
+                Some(WAVES)
+            }
+            fn alive_at(&self, _: u32) -> Option<[f32; 3]> {
+                Some([0.0; 3])
+            }
+        }
+        let mut index = m2_engine::world::WorldIndex::default();
+        let info = m2_engine::world::TemplateInfo {
+            model: Some(1),
+            vehicle: Some(m2_engine::world::VehicleKind::Helicopter),
+            engine: None,
+            person: false,
+            human: false,
+        };
+        index.template_db.by_name.insert("a copter".into(), info);
+        let mut scene = crate::Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+        scene.world = Some(m2_engine::World::by_hand(index).unwrap());
+        scene.catalogue = Some(Default::default());
+        scene.player = Some(crate::player::Player::new(0.0, 0.0, 0.0, None));
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        {
+            let mut w = m.world().borrow_mut();
+            for g in [WAVES, SCRIPTS] {
+                w.insert(g, Object::new("A Copter", [0.0, 0.0, 20.0]));
+            }
+            w.heli_waves.start(vec![m2_game::heliwaves::Wave {
+                count: 1,
+                delay: 0.0,
+                distance: 200.0,
+                units: vec![(1, 1)],
+            }]);
+            w.heli_waves.update(0.1, &mut Sends);
+            assert_eq!(w.heli_waves.following(), [WAVES]);
+        }
+        let mut fleet = Fleet::default();
+        fleet.sync(&mut game, &mut m, &[]);
+        let fades = &mut game.scene.spawn_fades;
+        for (slot, (g, opacity)) in [(WAVES, 0.0), (SCRIPTS, 1.0)].into_iter().enumerate() {
+            assert!(fleet.requested.contains(&g), "{g:#x} is not loaded");
+            fades.model_up(slot, Some(g));
+            assert_eq!(fades.vehicle(slot), opacity, "{g:#x}");
+        }
     }
 
     /// JetCon001's attack, on made-up data: a layer with a helicopter, its
@@ -18607,7 +18740,7 @@ mod tests {
             ),
         ];
         let at = |x: f32, y: f32| Vec3::new(x, y, 0.0);
-        let near = |p| nearest_context(&actions, p).map(|(g, _)| g);
+        let near = |p| nearest_context(&actions, |_| None, p).map(|(g, _)| g);
         // Beside the exit: it, though the talk reaches too.
         assert_eq!(near(at(0.5, 450.0)), Some(1));
         // Nearer the starter.
@@ -18616,9 +18749,145 @@ mod tests {
         assert_eq!(near(at(10.0, 450.0)), None);
         assert_eq!(near(at(1.0, 446.0 - CONTEXT_RISE - 0.5)), None);
         assert_eq!(
-            nearest_context(&actions, at(0.0, 450.0)),
+            nearest_context(&actions, |_| None, at(0.0, 450.0)),
             Some((1, "[ContextAction.Exit]".to_owned()))
         );
+    }
+
+    /// Playtest item 56: no prompt beside an oil tank. Its script gives a
+    /// reach of -3: within 3 m of its box, wherever its origin is.
+    #[test]
+    fn an_action_with_a_reach_below_zero_is_offered_about_its_objects_box() {
+        let tag = "[ContextAction.TagFuel]";
+        let tank = Vec3::new(100.0, 20.0, 50.0);
+        let actions = vec![(7, Some(tank.to_array()), tag.to_owned(), -3.0)];
+        // Hand-made: 5 m by 8.5 m, turned a quarter, so its long side
+        // lies along x.
+        let place = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            tank,
+        );
+        let bounds = (Vec3::new(-2.5, 0.0, -4.25), Vec3::new(2.5, 3.0, 4.25));
+        let by = |offset: Vec3| {
+            nearest_context(
+                &actions,
+                |g| (g == 7).then_some((place, bounds)),
+                tank + offset,
+            )
+        };
+        let offered = Some((7, tag.to_owned()));
+        // Beside it, up to 3 m off either side.
+        assert_eq!(by(Vec3::new(0.0, 0.0, 3.0)), offered);
+        assert_eq!(by(Vec3::new(7.2, 0.0, 0.0)), offered);
+        assert_eq!(by(Vec3::new(0.0, 0.0, 5.4)), offered);
+        assert_eq!(by(Vec3::new(7.3, 0.0, 0.0)), None);
+        assert_eq!(by(Vec3::new(0.0, 0.0, 5.6)), None);
+        // And over and under it.
+        assert_eq!(by(Vec3::new(0.0, 5.9, 0.0)), offered);
+        assert_eq!(by(Vec3::new(0.0, 6.1, 0.0)), None);
+        assert_eq!(by(Vec3::new(0.0, -3.1, 0.0)), None);
+        // Its box not known: from its place, as one with no reach given.
+        let bare = |x: f32| nearest_context(&actions, |_| None, tank + Vec3::X * x);
+        assert_eq!(bare(1.9), offered);
+        assert_eq!(bare(2.1), None);
+    }
+
+    /// The game's HUD is given the prompt as the scripts wrote it, with
+    /// its colour word; the bot is given a reach it can walk to.
+    #[test]
+    fn a_munitions_prompt_goes_to_the_hud_as_written() {
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        let State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        let tank = mission.spawn("Thing", [40.0, 3.0, 0.0]).unwrap();
+        let add = format!("Pg.AddContextAction({tank}, '[neut]Tag it', -3)");
+        mission.run(&add, "test").unwrap();
+        game.scene.player = Some(crate::player::Player::new(41.0, 0.0, 0.0, None));
+        (game.scene.player.as_mut().unwrap()).drop_at(Vec3::new(41.0, 3.0, 0.0));
+        game.on_foot = true;
+        link.tick(&mut game, 0.1);
+        assert_eq!(game.context, Some((tank, "Tag it".to_owned())));
+        let hud = game.hud_info(None);
+        assert_eq!(hud.context_action.as_deref(), Some("[neut]Tag it"));
+        let offers = link.offers(&game);
+        let reach = offers.iter().find(|o| o.0 == tank).map(|o| o.2);
+        assert_eq!(reach, Some(CONTEXT_REACH));
+    }
+
+    /// The scripts' turn reaches their props, not only their people.
+    #[test]
+    fn a_turn_by_the_scripts_reaches_a_prop() {
+        let mut game = test_game();
+        game.scene.world = Some(m2_engine::World::by_hand(Default::default()).unwrap());
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let guid = m2_game::api::FIRST_SPAWNED + 5;
+        game.scene.props.show_for_test(guid, Vec3::ONE);
+        let turn = Command::Turn { guid, yaw: 1.5 };
+        obey(&mut game, &m, &mut Fleet::default(), &turn);
+        let (p, _) = game.scene.props.get(guid).expect("shown");
+        assert!(p.rotation.angle_between(Quat::from_rotation_y(1.5)) < 1e-3);
+        assert_eq!(p.position, Vec3::ONE);
+    }
+
+    /// A munition pushed off its spot takes its prompt with it.
+    #[test]
+    fn a_moved_props_action_is_offered_where_it_has_got_to() {
+        let mut game = test_game();
+        let mut world = m2_engine::World::by_hand(Default::default()).unwrap();
+        let guid = m2_game::api::FIRST_SPAWNED + 5;
+        let was = Vec3::new(10.0, 1.0, 0.0);
+        (game.scene.props).show_body_for_test(&mut world.physics, guid, was);
+        let moved = was + Vec3::X * 20.0;
+        let (_, ids) = game.scene.props.as_bodies().next().expect("a body");
+        let body = ids[0];
+        let quarter = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        (world.physics).move_debris(body, Mat4::from_rotation_translation(quarter, moved));
+        game.scene.world = Some(world);
+        let (place, _) = super::object_box(&game, guid).expect("shown");
+        let to = Mat4::from_rotation_translation(quarter, moved);
+        assert!(place.abs_diff_eq(to, 1e-4), "{place}");
+        let actions = vec![(guid, Some(moved.to_array()), "Tag".to_owned(), -3.0)];
+        let by = |at: Vec3| nearest_context(&actions, |g| object_box(&game, g), at).is_some();
+        assert!(by(moved + Vec3::Z * 2.9));
+        assert!(!by(was));
+    }
+
+    /// An island object put up as a prop has the prop's box.
+    #[test]
+    fn an_island_object_put_up_as_a_prop_has_its_box() {
+        let mut game = test_game();
+        let at = Vec3::new(4.0, 0.0, 2.0);
+        let mut index = m2_engine::WorldIndex::default();
+        index.objects.push(m2_engine::world::ObjectPlacement {
+            entity: 77,
+            model: 0,
+            position: at,
+            rotation: Quat::IDENTITY,
+            named: false,
+            fade: None,
+            template: 0,
+        });
+        game.scene.world = Some(m2_engine::World::by_hand(index).unwrap());
+        assert!(super::object_box(&game, 77).is_none(), "no model yet");
+        let bounds = (Vec3::NEG_ONE, Vec3::splat(2.0));
+        let key = crate::destruct::key(0);
+        game.scene.props.show_box_for_test(key, at, 0, bounds);
+        let (place, found) = super::object_box(&game, 77).expect("shown");
+        assert_eq!((place.w_axis.truncate(), found), (at, bounds));
+    }
+
+    /// The box is that of the prop as it stands in play.
+    #[test]
+    fn a_props_box_is_found_for_its_action() {
+        let mut game = test_game();
+        game.scene.world = Some(m2_engine::World::by_hand(Default::default()).unwrap());
+        let (at, bounds) = (Vec3::new(1.0, 2.0, 3.0), (Vec3::NEG_ONE, Vec3::splat(2.0)));
+        game.scene.props.show_box_for_test(7, at, 0, bounds);
+        let (place, found) = super::object_box(&game, 7).expect("shown");
+        assert_eq!((place.w_axis.truncate(), found), (at, bounds));
+        assert!(super::object_box(&game, 8).is_none());
     }
 
     use super::*;

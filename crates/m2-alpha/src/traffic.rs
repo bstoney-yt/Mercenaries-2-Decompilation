@@ -3,7 +3,7 @@
 //! sub-layer the game loaded: `layers_static` holds many, and the game
 //! loads only some) spawns a vehicle from its list while the player is
 //! within its radius, again `SecondsPerCycle` after the last one
-//! is wrecked. A vehicle with a patrol path drives it; one without stands
+//! is wrecked, unless it sends one only. A vehicle with a patrol path drives it; one without stands
 //! where its spawner is (the roadblocks' gun trucks). The player can take
 //! any of them over.
 //!
@@ -52,10 +52,12 @@
 //! 0x82243320, [`m2_engine::spawner_look`]): nothing more is sent while it
 //! is out, until it is as far as the leash (field 56) from the spawner,
 //! which lets it go, and then `SecondsPerCycle` on. One a `TrafficSpawner`
-//! (field 108) sent is never let go, and `SpawnerType` 2 and 5 send once.
+//! (field 108) sent is never let go. `SpawnerType` 2 and 5 send once: used
+//! up with their first vehicle (`Spawner_DeactivateRoll` 0x82241F10), they
+//! send no other, whatever becomes of it (`SpawnerB_Update` 0x82240FC8),
+//! until they start afresh ([`Traffic::wake`]). A wreck frees the others.
 //! Inferred: the leash's distance is taken in three dimensions. The port's
-//! own: the leash is only run on a vehicle the player has driven; and a
-//! wreck frees its spawner whatever its type.
+//! own: the leash is only run on a vehicle the player has driven.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -140,6 +142,9 @@ pub struct Traffic {
     loading: HashMap<u32, (f32, u32)>,
     /// Spawners whose vehicle never loaded: they are left be.
     failed: HashSet<u32>,
+    /// Spawners that send once and have sent (the 360's state 5): they send
+    /// no other until they start afresh.
+    used_up: HashSet<u32>,
     /// Per spawner: the waypoint its vehicle drives to, and whether it
     /// has finished an open path.
     next: HashMap<u32, (usize, bool)>,
@@ -197,6 +202,12 @@ impl Traffic {
         self.points.contains_key(&entity)
     }
 
+    /// Whether the vehicles for `entity` are sent by a live spawner, not a
+    /// layer's own boat standing on its patrol.
+    pub fn sends(&self, entity: u32) -> bool {
+        self.points.get(&entity).is_some_and(|t| !t.placed)
+    }
+
     fn index(&mut self, index: &WorldIndex) {
         if self.indexed {
             return;
@@ -252,6 +263,7 @@ impl Traffic {
         };
         self.index(&world.index);
         let people = &scene.people;
+        let mut sent = Vec::new();
         let gone = self.pass(
             &scene.vehicles,
             |e| scene.world_loads.get(&e).copied().unwrap_or(0),
@@ -281,9 +293,15 @@ impl Traffic {
                     t.name, models[0].label, at.x, at.y, at.z
                 );
                 scene.load_world_vehicle(entity, at, forward.x.atan2(forward.z), crew, models);
+                sent.push(entity);
                 true
             },
         );
+        // A live spawner's come up over their time (`Spawner_SpawnOne`
+        // 0x82243CA0 asks for it); a layer's own boat stands there whole.
+        for e in sent.into_iter().filter(|&e| self.sends(e)) {
+            scene.spawn_fades.ask(e);
+        }
         for line in self.log.report("vehicle", dt) {
             eprintln!("{line}");
         }
@@ -338,7 +356,8 @@ impl Traffic {
             coming
         });
         self.wake(focus, around.layer_in);
-        // The spawners whose vehicle is out; a wreck frees its spawner.
+        // The spawners whose vehicle is out; a wreck frees its spawner
+        // (one that sends once is used up all the same).
         let mut out: HashSet<u32> = HashSet::new();
         let mut gone = Vec::new();
         for (i, v) in vehicles.iter().enumerate() {
@@ -428,6 +447,9 @@ impl Traffic {
                 if self.failed.contains(&entity) {
                     break 'why "its one never loaded";
                 }
+                if self.used_up.contains(&entity) {
+                    break 'why "used up";
+                }
                 let radius = rules.active_radius;
                 if !in_radius(rules.looks.radius_type, radius, d) || (t.placed && d > radius) {
                     break 'why "she isn't in its radius";
@@ -445,6 +467,9 @@ impl Traffic {
                 };
                 if !request(entity, t, name) {
                     break 'why "no model for what it picked";
+                }
+                if matches!(t.spawner.kind, 2 | 5) {
+                    self.used_up.insert(entity);
                 }
                 self.loading.insert(entity, (0.0, loads(entity)));
                 self.log.asked(entity, 1);
@@ -479,6 +504,7 @@ impl Traffic {
                 self.awake.remove(&e);
                 self.live.remove(&e);
                 self.failed.remove(&e);
+                self.used_up.remove(&e);
                 self.slept.push(e);
                 if !near {
                     self.log.stands(e, &t.name, 1, "its owner is asleep");
@@ -970,6 +996,49 @@ impl Traffic {
         (best, rejects)
     }
 
+    /// The standing spawners that send one vehicle only (`SpawnerType` 2
+    /// and 5) whose layer is in, nearest `focus` first: entity, name, place,
+    /// `SecondsPerCycle` and whether `focus` is in its radius, for `--used-spawner-check`.
+    pub fn once(
+        &self,
+        focus: Vec3,
+        layer_in: impl Fn(Option<u32>) -> bool,
+    ) -> Vec<(u32, String, Vec3, f32, bool)> {
+        let mut once: Vec<_> = self
+            .points
+            .values()
+            .filter(|t| {
+                matches!(t.spawner.kind, 2 | 5)
+                    && t.route.len() < 2
+                    && !t.vehicles.is_empty()
+                    && layer_in(t.layer)
+            })
+            .map(|t| {
+                let s = &t.spawner;
+                let d = flat(t.position - focus).length();
+                let near = in_radius(s.looks.radius_type, s.active_radius, d);
+                (
+                    t.entity,
+                    t.name.clone(),
+                    t.position,
+                    s.seconds_per_cycle,
+                    near,
+                )
+            })
+            .collect();
+        once.sort_by(|a, b| {
+            let d = |p: Vec3| flat(p - focus).length();
+            d(a.2).total_cmp(&d(b.2)).then(a.0.cmp(&b.0))
+        });
+        once
+    }
+
+    /// How many vehicles spawner `entity` has asked for, and where it
+    /// stands, for `--used-spawner-check`.
+    pub fn asked(&self, entity: u32) -> Option<(u32, &'static str)> {
+        self.log.of(entity).map(|(asked, _, why)| (asked, why))
+    }
+
     /// A line per traffic vehicle out: what, where, how fast, which
     /// waypoint; and the spawners nearest `focus`, for checking.
     pub fn report(
@@ -1416,6 +1485,8 @@ pub(crate) mod tests {
         physics: Physics,
         vehicles: Vec<ParkedVehicle>,
         loads: HashMap<u32, u32>,
+        /// Whether the spawners' layer is in.
+        layer_in: bool,
     }
 
     impl Town {
@@ -1433,6 +1504,7 @@ pub(crate) mod tests {
                 physics: Physics::new(),
                 vehicles: Vec::new(),
                 loads: HashMap::new(),
+                layer_in: true,
             }
         }
 
@@ -1451,7 +1523,7 @@ pub(crate) mod tests {
                     },
                     Vec3::new(x, 0.0, 0.0),
                     &Around {
-                        layer_in: &|_| true,
+                        layer_in: &|_| self.layer_in,
                         held: &|e| held.contains(&e),
                         others,
                         busy: &|_| false,
@@ -1505,6 +1577,38 @@ pub(crate) mod tests {
         let near: Vec<u32> = town.out().into_iter().filter(|&e| e >= 200).collect();
         assert_eq!(near, (200..212).collect::<Vec<u32>>());
         assert_eq!(town.traffic.log.of(200), Some((1, 1, "its one is out")));
+    }
+
+    // `Spawner_SpawnOne` 0x82243CA0 asks for the fade; a layer's own boat on
+    // its patrol is made by the layer reader (0x823E6AB8), which does not.
+    #[test]
+    fn a_live_spawners_vehicle_comes_up_and_a_layers_boat_stands_whole() {
+        let (sent, boat) = (100, 101);
+        let mut index = WorldIndex {
+            traffic: vec![gun_truck(sent, 0.0), gun_truck(boat, 0.0)],
+            ..Default::default()
+        };
+        index.traffic[1].placed = true;
+        let info = m2_engine::world::TemplateInfo {
+            model: Some(1),
+            vehicle: Some(m2_engine::world::VehicleKind::Car),
+            engine: None,
+            person: false,
+            human: false,
+        };
+        index.template_db.by_name.insert("guntruck".into(), info);
+        let mut scene = Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+        scene.world = Some(m2_engine::World::by_hand(index).unwrap());
+        scene.catalogue = Some(Default::default());
+        let mut t = Traffic::default();
+        for _ in 0..10 {
+            t.spawn(&mut scene, Vec3::ZERO, |_| false, TICK);
+        }
+        for (slot, (e, opacity)) in [(sent, 0.0), (boat, 1.0)].into_iter().enumerate() {
+            assert!(t.loading.contains_key(&e), "{e} is not asked for");
+            scene.spawn_fades.model_up(slot, Some(e));
+            assert_eq!(scene.spawn_fades.vehicle(slot), opacity, "{e}");
+        }
     }
 
     // Left alone far behind, they are taken away, and stand there again
@@ -1750,12 +1854,58 @@ pub(crate) mod tests {
         }
     }
 
-    // A wreck frees its spawner after its cycle, hers or not, and the old
-    // wreck doesn't ask again while the next one loads.
+    // A spawner of `SpawnerType` 2 or 5 is used up with its first vehicle
+    // (0x82241F10) and sends no other once that is destroyed (0x82240FC8),
+    // hers or not.
+    #[test]
+    fn a_wreck_of_a_spawner_that_sends_once_is_not_replaced() {
+        for (kind, hers) in [(2, false), (2, true), (5, false), (5, true)] {
+            let mut r = Roadblock::new(kind, None, false);
+            if hers {
+                r.run(1.0, Some(0));
+            }
+            r.vehicles[0].wrecked = true;
+            r.run(60.0, None);
+            assert_eq!((r.asked, r.vehicles.len()), (1, 1), "kind {kind}");
+            assert_eq!(r.traffic.log.of(7), Some((1, 1, "used up")));
+        }
+    }
+
+    // It starts afresh from its record, and sends its one again, once its
+    // owner has slept and woken (0x822457B8 from 0x82243BB0), or its layer
+    // has gone and come.
+    #[test]
+    fn a_used_up_spawner_sends_again_once_it_starts_afresh() {
+        for layer in [false, true] {
+            let mut town = Town::new([gun_truck(100, 0.0)]);
+            town.look(0.0, 5, &[], [0; 4]);
+            town.vehicles[0].wrecked = true;
+            // Past its cycle of 5 s, she by it, then as far as it stays
+            // awake (1.2 x 100 m, and 7 m).
+            town.look(0.0, 600, &[], [0; 4]);
+            town.look(126.0, 60, &[], [0; 4]);
+            assert_eq!(town.loads[&100], 1, "she never left");
+            if layer {
+                town.layer_in = false;
+                town.look(0.0, 5, &[], [0; 4]);
+                town.layer_in = true;
+            } else {
+                town.look(128.0, 5, &[], [0; 4]);
+            }
+            assert_eq!(town.loads[&100], 1, "stopped");
+            town.look(0.0, 600, &[], [0; 4]);
+            assert_eq!(town.loads[&100], 2, "started afresh, once");
+        }
+    }
+
+    // A wreck frees any other spawner (type 0, the patrols') after its
+    // cycle, hers or not (state 5 is not set, 0x82241F10; the cycle,
+    // 0x82240780), and the old wreck doesn't ask again while the next one
+    // loads.
     #[test]
     fn a_wreck_is_replaced_once_after_the_cycle() {
         for hers in [false, true] {
-            let mut r = Roadblock::new(2, None, false);
+            let mut r = Roadblock::new(0, None, false);
             if hers {
                 r.run(1.0, Some(0));
             }

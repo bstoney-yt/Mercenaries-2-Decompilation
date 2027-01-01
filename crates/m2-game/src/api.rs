@@ -1042,15 +1042,20 @@ pub enum Command {
 ///
 /// From the scripts: `Pg.AddContextAction(guid, text, reach, 0, 0, 255,
 /// reach, false)`; the HQ's exits pass 2 (twice), a starter's talk 4, the
-/// wardrobe only its guid, text and 1. The third argument is taken as how
-/// near (metres) she must stand: inferred, as the only distance-like value
-/// every call gives, growing with the size of what is used; the rest are
-/// not read. `Event.ContextAction` `{ 0, guid }` waits for her to take it.
+/// wardrobe only its guid, text and 1, a munition -3. The third argument is
+/// how near (metres) she must stand ([`ContextAction::reach`]); the rest
+/// are not read. `Event.ContextAction` `{ 0, guid }` waits for her to take it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContextAction {
     /// The prompt's text id (`[ContextAction.Exit]`).
     pub text: String,
-    /// Metres from the object within which it is offered.
+    /// How near she must be to be offered it, metres. From the 360 code
+    /// (`ContextAction_UpdatePrompts`, 0x82207538): 0 or more is that far
+    /// from the object's place, in all three axes or, when 0x824675F0
+    /// answers yes, flat; less than 0 is the
+    /// object's model's box grown by that much on every side, turned with
+    /// the object. The munitions (an oil tank, a bomb, a pile of cash)
+    /// give -3, the only such calls (from the scripts).
     pub reach: f32,
 }
 
@@ -6557,7 +6562,9 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             // From the 360 code (0x823381e8): nil for bad arguments.
             return values([Value::Nil]);
         };
-        let reach = num(a.get(2)).filter(|r| *r > 0.0).unwrap_or(CONTEXT_REACH);
+        // From the 360 code (0x823381e8): any number is kept as given;
+        // only a call without one gets the default.
+        let reach = num(a.get(2)).unwrap_or(CONTEXT_REACH);
         w.context_actions.insert(
             guid,
             ContextAction {
@@ -10416,6 +10423,8 @@ mod tests {
                 Pg.AddContextAction(13, "[ContextAction.ChangeOutfit]", 1)
                 Pg.AddContextAction(14, "[ContextAction.Enter]")
                 Pg.RemoveContextAction(12)
+                -- A munition's (an oil tank): 3 m about its box.
+                Pg.AddContextAction(15, "[neut][ContextAction.TagFuel]", -3, 0, 0, 0, 0)
                 "#,
             )
             .exec()
@@ -10432,6 +10441,7 @@ mod tests {
                 (11, "[ContextAction.Exit]", 2.0),
                 (13, "[ContextAction.ChangeOutfit]", 1.0),
                 (14, "[ContextAction.Enter]", CONTEXT_REACH),
+                (15, "[neut][ContextAction.TagFuel]", -3.0),
             ]
         );
     }

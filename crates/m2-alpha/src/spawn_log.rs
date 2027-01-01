@@ -56,7 +56,6 @@ impl SpawnLog {
     }
 
     /// (asked for, made, why) of spawner `id`.
-    #[cfg(test)]
     pub fn of(&self, id: u32) -> Option<(u32, u32, &'static str)> {
         self.rows.get(&id).map(|r| (r.asked, r.made, r.why))
     }
