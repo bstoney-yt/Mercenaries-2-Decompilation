@@ -251,6 +251,12 @@ impl RoadTraffic {
         }
     }
 
+    /// The entities of those put out.
+    #[cfg(test)]
+    pub(crate) fn out(&self) -> Vec<u32> {
+        self.cars.keys().copied().collect()
+    }
+
     /// How many are out, but for those she took.
     fn live(&self) -> usize {
         self.cars.keys().filter(|e| !self.taken.contains(e)).count()
@@ -1720,10 +1726,10 @@ fn people_box_clear(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn road(entity: u32, points: &[(f32, f32)]) -> Road {
+    pub(crate) fn road(entity: u32, points: &[(f32, f32)]) -> Road {
         Road {
             entity,
             layer: 0,

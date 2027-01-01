@@ -4767,16 +4767,13 @@ fn screenshot_scene(
             }
             Ok(())
         })?;
-    } else if options.spawn_fade_check && game.on_foot && game.scene.player.is_some() {
-        let mut i = 0u32;
-        spawn_fade_check::run(&mut game, tick, |game, intent| {
-            game.step(intent, tick);
-            i += 1;
-            if i.is_multiple_of(spawn_fade_check::EVERY) {
-                render(&mut backend, game, fov, aspect, None)?;
-            }
-            Ok(())
-        })?;
+    } else if options.spawn_fade_check
+        && game.on_foot
+        && game.scene.player.is_some()
+        && let Some(install) = install
+    {
+        let lens = (fov, aspect);
+        spawn_fade_check::play(backend, game, install, link.as_mut(), tick, lens)?;
     } else if options.passers_by_check && game.on_foot && game.scene.player.is_some() {
         let mut i = 0u32;
         passers_by_check::run(&mut game, tick, |game, intent| {

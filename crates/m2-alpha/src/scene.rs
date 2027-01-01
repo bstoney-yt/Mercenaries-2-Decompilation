@@ -7008,7 +7008,7 @@ pub(crate) mod tests {
     }
 
     /// A flat model of one piece whose place is the model's.
-    fn one_piece(backend: &mut dyn m2_render::RenderBackend) -> GpuModel {
+    pub(crate) fn one_piece(backend: &mut dyn m2_render::RenderBackend) -> GpuModel {
         let mut cpu = m2_engine::osprey::model();
         cpu.pieces.truncate(1);
         cpu.pieces[0].node = None;

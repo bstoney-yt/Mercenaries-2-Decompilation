@@ -37,7 +37,8 @@ has an `EffectModel` record.
 `ParticleDraw::set_ambient`. No draw or view distance changed.
 
 `--papers-check` runs the effect from the install's records and fails if one of
-its particles is a square to draw.
+its particles is a square to draw. Its first rides saw no papers at all;
+repaired, not run since ([checks-that-saw-nothing.md](checks-that-saw-nothing.md)).
 
 ## What remains
 
