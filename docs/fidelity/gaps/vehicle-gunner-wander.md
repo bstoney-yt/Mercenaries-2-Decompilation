@@ -13,7 +13,7 @@ gun's own cone spread them. Soldiers on foot had the 360's wandering aim
 
 | Port before | The 360 | Level | Now |
 |---|---|---|---|
-| Crews of the armies' vehicles, pursuers' gunners: none | `FireCtl_Think` 0x822C95D8 runs for cars (0x822ACB28), boats (0x822A9750), tanks (0x822B6508) and turrets (0x822B7C10) as for soldiers (0x822B3130), and calls `FireCtl_UpdateAim` 0x822CB030, which asks neither who shoots nor from what | Recovered code | They wander (`crews_fire`, `pilots_fire`), wherever the port has them fire: not a tank's main gun, next row |
+| Crews of the armies' vehicles, pursuers' gunners: none | `FireCtl_Think` 0x822C95D8 runs for cars (0x822ACB28), boats (0x822A9750), tanks (0x822B6508) and turrets (0x822B7C10) as for soldiers (0x822B3130), and calls `FireCtl_UpdateAim` 0x822CB030, which asks neither who shoots nor from what | Recovered code | They wander (`crews_fire`), wherever the port has them fire: not a tank's main gun, next row |
 | A tank's main gun (and any gun the port counts as a cannon): no AI driver fires it, `Combat::fire_mount` refuses his seat | The tank's task 0x822B6508 runs the same fire control, so its aim wanders | Recovered code | **Still open**: no shot to wander. The guns of the tank's other seats fire, and wander |
 | Allies on her vehicle's guns: none | The same task, `TurretAttack` 0x822B7C10 | Recovered code | They wander (`gunners_fire`) |
 | Helicopter pilots: none | 0x822AE598 wanders the point itself, gives that to a turret, then has 0x822CB030 wander it again: twice a think while he holds the trigger | Recovered code | Twice a frame while the trigger is held, once otherwise |

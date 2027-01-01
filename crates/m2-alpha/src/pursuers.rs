@@ -16,7 +16,8 @@
 //! - A car's driver with no gun of his own pursues her (`CarPursue`,
 //!   0x822ADE08); its gunners fire their seats' guns at her by the AI's
 //!   fire control (`TurretAttack` 0x822B7C10 -> 0x822C95D8 ->
-//!   0x822F0098, as the gunships' [`crate::combat::Combat::pilots_fire`]).
+//!   0x822F0098: [`Combat::crews_fire`](crate::combat::Combat), which is
+//!   told of her by [`Ask`]).
 //!
 //! - A driver with a gun of his own, or the driver of a car labelled
 //!   `Apc` with a crew (its gunners here), runs `CarAttack` instead
@@ -69,9 +70,24 @@ use m2_engine::tank_attack::{Hull, TankAttack};
 use m2_engine::target_record::TargetRecord;
 use m2_math::glam::{Mat4, Quat, Vec3};
 
-use crate::gunships::Shot;
 use crate::reinforce::Standing;
 use crate::scene::ParkedVehicle;
+
+/// A gunner a pursuit has at her this frame: his fire control's tests are
+/// met (in reach, able to bear, a sight line clear). It fires no gun: whoever
+/// sits at it does ([`crate::combat::Combat::ask_guns`]), and nobody there,
+/// nothing is fired.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ask {
+    /// The vehicle (in the scene's) and the seat (of
+    /// [`crate::combat::armed_seats`]: 0 the driver's).
+    pub vehicle: usize,
+    pub seat: usize,
+    /// Her velocity, and what he has seen of it
+    /// ([`m2_engine::gunner_aim::Watch`]).
+    pub velocity: Vec3,
+    pub watched: Vec3,
+}
 
 /// What gives the `AiHintNode` points of a static ([`crate::path_hints`]).
 pub type Hints<'a> = &'a dyn Fn(StaticKey) -> Vec<(u32, Vec3)>;
@@ -663,8 +679,8 @@ pub struct Pursuers {
     /// Which boat has the run at her (0x822A86B0's claim).
     boat_run: Option<u32>,
     second: f32,
-    /// Shots their gunners ask of their guns this frame.
-    pub shots: Vec<Shot>,
+    /// Their gunners who have her in their sights this frame.
+    pub asks: Vec<Ask>,
     gone: HashSet<u32>,
     /// Sent so far, for the log.
     pub sent: usize,
@@ -925,7 +941,7 @@ impl Pursuers {
     /// Drives the cars for a step of `dt`: each placed where it comes in
     /// as soon as its vehicle has loaded, moving as it comes; then its
     /// driver at her (at `her`, moving `her_velocity`, `in_vehicle` or on
-    /// foot) and its gunners asking to fire ([`shots`](Self::shots)).
+    /// foot) and its gunners asking to fire ([`asks`](Self::asks)).
     /// Those wrecked or off the leash are taken away ([`take_dropped`]).
     #[allow(clippy::too_many_arguments)]
     pub fn drive(
@@ -940,7 +956,7 @@ impl Pursuers {
         hints: Hints<'_>,
         dt: f32,
     ) {
-        self.shots.clear();
+        self.asks.clear();
         // Their gunners' watch on her motion (0x822C95D8, every 0.25 s).
         self.watch.see(her, dt);
         let mut drop = Vec::new();
@@ -1375,19 +1391,11 @@ impl Pursuers {
                     if !p.sees || !p.reports[k].fires() {
                         continue;
                     }
-                    self.shots.push(Shot {
+                    self.asks.push(Ask {
                         vehicle: i,
-                        at: her,
-                        dist: (her - at).length(),
-                        run: false,
                         seat: k,
-                        priority: mount.priority,
-                        lead: Some(crate::gunships::Lead {
-                            velocity: her_velocity,
-                            watched: self.watch.velocity,
-                            speed: mount.weapon.ammo.velocity,
-                            gravity: mount.weapon.ammo.gravity,
-                        }),
+                        velocity: her_velocity,
+                        watched: self.watch.velocity,
                     });
                 }
             }

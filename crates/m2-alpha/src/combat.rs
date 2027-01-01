@@ -3347,6 +3347,9 @@ pub struct Combat {
     /// ([`crate::gunships`]), her camera's eye and heading then (for
     /// [`Combat::pilots_fire`]'s view check), and each such gun's timers.
     pub pilot_shots: Vec<crate::gunships::Shot>,
+    /// The gunners a pursuit has at her this frame ([`crate::pursuers`]),
+    /// for [`Combat::crews_fire`].
+    pursuit_asks: Vec<crate::pursuers::Ask>,
     /// What the scripts' orders have the crews of vehicles attack, by the
     /// vehicle's guid, one for each of its riders with such an order
     /// ([`crate::orders`]).
@@ -3870,6 +3873,7 @@ impl Default for Combat {
             gunner_wander: Vec::new(),
             rider_aims: Default::default(),
             pilot_shots: Vec::new(),
+            pursuit_asks: Vec::new(),
             ordered: std::collections::HashMap::new(),
             pilot_view: None,
             pilot_guns: std::collections::HashMap::new(),
@@ -9040,13 +9044,33 @@ impl Combat {
     /// `Vision` 1.25 is vehicles' (from samples). She is one of those they
     /// choose among, if their army fights her and she isn't disguised
     /// ([`People::fights_for`](crate::npc::People::fights_for)).
+    ///
+    /// A pursuit's gunner is one of these, and this his only fire control.
+    /// From the 360 code: a mind has one, at its +0x5C, which its task runs
+    /// once a think (`TurretAttack` 0x822B7C10, `CarAttack` 0x822ACB28,
+    /// `TankAttack` 0x822B6508, `BoatAttack` 0x822A9750 -> 0x822C95D8); a
+    /// pursuit gives each of its units a goal, her (0x82236F80), and fires
+    /// nothing itself. So what it asks ([`crate::pursuers::Ask`]) only
+    /// names his target: her, before any he would pick (inferred, from that
+    /// goal's priority of 12, 0x82DE895C), past the look for a clear line here, its own
+    /// sight lines being clear. While it asks nothing he looks for himself.
     fn crews_fire(&mut self, f: &mut Field<'_>, dt: f32) {
         const VISION: f32 = 1.25;
         let driven = f.player.driving;
         let mark = self.her_mark(f);
+        let asks = std::mem::take(&mut self.pursuit_asks);
+        let she = self.target(f.player, true);
         for i in 0..f.vehicles.len() {
             let v = &f.vehicles[i];
-            let Some(side) = v.army() else { continue };
+            // One of no army has guns only for a pursuit: a soldier who took
+            // a car to chase her is aboard without his army's name.
+            let side = v.army();
+            if side.is_none()
+                && !asks.iter().any(|a| a.vehicle == i)
+                && !self.crews.keys().any(|k| k.0 == i)
+            {
+                continue;
+            }
             if v.wrecked || Some(i) == driven || v.spec.armed.is_empty() {
                 continue;
             }
@@ -9055,9 +9079,8 @@ impl Combat {
             };
             let centre = body.transform_point3(Vec3::Y);
             let seats = armed_seats(v);
-            let fights_her = f.people.fights_for(side);
-            let her = self
-                .target(f.player, true)
+            let fights_her = side.is_some_and(|s| f.people.fights_for(s));
+            let her = she
                 .filter(|_| fights_her)
                 .map(|at| (crate::npc::HER, at, f.people.seen_at()));
             for (seat, &mount) in seats.iter().enumerate() {
@@ -9097,13 +9120,17 @@ impl Combat {
                     };
                     o.iter().find(its)
                 });
+                let asked = (asks.iter())
+                    .find(|a| (a.vehicle, a.seat) == (i, seat))
+                    .filter(|_| !told.is_some_and(|t| t.outranks_a_foe()))
+                    .zip(she);
                 let gun = self.crews.entry((i, seat)).or_default();
                 // She is no foe of theirs any more (disguised as one of them,
                 // say): dropped at once, not held as one out of sight is
                 // (0x822E0D68). Not where an order has them at her.
                 let on_her = gun.slot.who == Some(crate::npc::HER);
                 let ordered_at_her = told.is_some_and(|t| t.who == crate::npc::HER);
-                if on_her && !fights_her && !ordered_at_her {
+                if on_her && !fights_her && !ordered_at_her && asked.is_none() {
                     (gun.slot, gun.at) = Default::default();
                     (gun.watch, gun.unseen) = Default::default();
                 }
@@ -9111,7 +9138,14 @@ impl Combat {
                 gun.cycle.tick(dt);
                 gun.clip.tick(dt);
                 gun.look -= dt;
-                if gun.look <= 0.0 {
+                if let Some((_, at)) = asked {
+                    if gun.slot.who != Some(crate::npc::HER) {
+                        gun.watch = Default::default();
+                        gun.slot.clear();
+                        gun.slot.offer(crate::npc::HER, 1.0);
+                    }
+                    (gun.at, gun.unseen) = (Some(at), 0.0);
+                } else if gun.look <= 0.0 {
                     gun.look = CREW_LOOK;
                     let current = gun.at.map(|a| a.distance(centre));
                     let held = gun.at.filter(|_| gun.slot.who.is_some());
@@ -9121,7 +9155,7 @@ impl Combat {
                     if best.who == Some(crate::npc::ORDERED) {
                         best.clear();
                     }
-                    let seen = f.people.foes_of(side, centre);
+                    let seen = side.map_or(Vec::new(), |s| f.people.foes_of(s, centre));
                     for (who, at, visibility) in seen.into_iter().chain(her) {
                         let d = at.distance(centre);
                         let in_slot = best.who == Some(who);
@@ -9181,7 +9215,8 @@ impl Combat {
                         && let Some(at) = gun.at
                     {
                         eprintln!(
-                            "war: a {side} {} goes for {:?} at {:.0} m",
+                            "war: a {} {} goes for {:?} at {:.0} m",
+                            side.unwrap_or_default(),
                             v.spec.label,
                             best.who,
                             at.distance(centre)
@@ -9221,7 +9256,8 @@ impl Combat {
                 // Where a round will find it, and how much it falls on the way.
                 gun.watch.see(at, dt);
                 let seen = gun.watch.velocity;
-                let at = m2_engine::gunner_aim::aim(centre, at, seen, seen, true, at, speed, fall);
+                let (moves, seen) = asked.map_or((seen, seen), |(a, _)| (a.velocity, a.watched));
+                let at = m2_engine::gunner_aim::aim(centre, at, moves, seen, true, at, speed, fall);
                 // A TOW mount's wire runs along its gun as it is laid
                 // ([`tow_wire_line`]), not toward where the crew wants it.
                 if let Some(s) = tow {
@@ -9266,6 +9302,8 @@ impl Combat {
                         let margin = m2_engine::weapons::ai_turret_margin(aim_ai);
                         v.spec.aimers[a].record.reaches(want, margin)
                     }
+                    // No turret to lay: a pursuit has asked whether it bears.
+                    None if asked.is_some() => true,
                     None => {
                         let nose = body.transform_vector3(Vec3::Z).normalize_or(Vec3::Z);
                         (at - centre).normalize_or(nose).dot(nose)
@@ -9335,7 +9373,7 @@ impl Combat {
         pursuers: &crate::pursuers::Pursuers,
     ) {
         self.pilot_shots = gunships.shots.clone();
-        self.pilot_shots.extend(pursuers.shots.iter().copied());
+        self.pursuit_asks = pursuers.asks.clone();
     }
 
     /// AI pilots' guns ([`pilot_shots`](Self::pilot_shots)): each fires
@@ -9441,25 +9479,17 @@ impl Combat {
             let (aims, aim_ai) = (self.rider_aim(v, seat), m.weapon.aim_ai);
             let turret = v.spec.aimer_of_seat(seat).is_some();
             let away = self.her_back(f, from);
-            let heli = s.lead.is_none();
             self.wander_step(&mut wander, aims, away, dt);
             let first = wander;
-            if heli && trigger != m2_engine::weapons::Trigger::Off {
+            if trigger != m2_engine::weapons::Trigger::Off {
                 self.wander_step(&mut wander, aims, away, dt);
             }
             self.pilot_guns.entry((i, s.seat)).or_default().wander = wander;
             if !fire || !loaded {
                 continue;
             }
-            // A gunner leads her and aims up by its round's drop
-            // ([`m2_engine::gunner_aim`], 0x822C95D8).
-            let at = s.lead.map_or(s.at, |l| {
-                m2_engine::gunner_aim::aim(
-                    from, s.at, l.velocity, l.watched, true, s.at, l.speed, l.gravity,
-                )
-            });
-            let point = if heli { first.aim(from, at) } else { at };
-            let laid = if heli && turret { point } else { at };
+            let point = first.aim(from, s.at);
+            let laid = if turret { point } else { s.at };
             let wandered = wander.aim(from, point);
             let at = m2_engine::gunner_aim::mounted_aim(from, laid, wandered, aim_ai);
             if let Some(gap) = self.fire_mount(f, i, s.seat, s.priority, Some(at)) {
@@ -21473,6 +21503,68 @@ pub(crate) mod tests {
         assert_eq!(run(&mut c, Some("Vza")), (true, true));
     }
 
+    // A pursuit's gunner goes by the pursuit's own tests of reach, bearing
+    // and sight (0x822C95D8's), so his gun reaches what it did: her off the
+    // nose of a car whose gun has no turret here, behind what stops a
+    // crew's look, and from a car a soldier took, aboard under no army's
+    // name. Once the pursuit asks nothing, or nobody is at the gun, it is
+    // silent.
+    #[test]
+    fn a_pursuits_gunner_fires_when_the_pursuit_has_her_in_his_sights() {
+        let dt = 1.0 / 60.0;
+        let fires = |who: Option<&str>, asks: bool| {
+            let mut physics = ground();
+            let mut v = gunship(0.0);
+            v.spec.kind = "car".into();
+            v.spec.tuning.gun = None;
+            v.spec.armed.remove(0);
+            v.spec.armed[0].priority = 0;
+            v.crew = (who.iter())
+                .map(|w| ("seat_driver".to_owned(), w.to_string()))
+                .collect();
+            let wall = &v.spec.clone();
+            v.id = Some(physics.add_vehicle(&v.spec, Vec3::Y * 0.1, 0.0));
+            // Hers off to its side, with another vehicle across the line.
+            physics.add_vehicle(wall, Vec3::new(25.0, 0.1, 0.0), 0.0);
+            physics.step(dt);
+            let mut vehicles = vec![v];
+            let mut player = Player::new(30.0, 0.0, 0.0, None);
+            let mut people = People::default();
+            for _ in 0..3 {
+                player.update(&physics, Default::default(), dt);
+            }
+            let mut c = Combat::default();
+            let arsenal = Arsenal::default();
+            let mut rounds = 0;
+            for _ in 0..240 {
+                c.pursuit_asks = Vec::from_iter(asks.then_some(crate::pursuers::Ask {
+                    vehicle: 0,
+                    seat: 0,
+                    velocity: Vec3::ZERO,
+                    watched: Vec3::ZERO,
+                }));
+                let mut f = Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                };
+                c.crews_fire(&mut f, dt);
+                rounds += c.projectiles().count();
+                c.projectiles.clear();
+            }
+            assert_eq!(c.crews_on_her().is_empty(), rounds == 0);
+            rounds > 0
+        };
+        for who in ["VZ Soldier", "Soldier"] {
+            assert!(fires(Some(who), true), "{who}");
+            assert!(!fires(Some(who), false), "{who}, not asked");
+        }
+        assert!(!fires(None, true), "nobody at it");
+    }
+
     /// Whose gun [`mounted_spread`] has fire.
     #[derive(Clone, Copy, PartialEq)]
     enum Mounts {
@@ -21558,7 +21650,16 @@ pub(crate) mod tests {
             match whose {
                 Mounts::Crew => c.crews_fire(&mut f, dt),
                 Mounts::HerGunner => c.gunners_fire(&mut f, dt),
-                Mounts::Pursuer | Mounts::Pilot => {
+                Mounts::Pursuer => {
+                    c.pursuit_asks = vec![crate::pursuers::Ask {
+                        vehicle: 0,
+                        seat: 0,
+                        velocity: Vec3::ZERO,
+                        watched: Vec3::ZERO,
+                    }];
+                    c.crews_fire(&mut f, dt);
+                }
+                Mounts::Pilot => {
                     c.pilot_shots = vec![crate::gunships::Shot {
                         vehicle: 0,
                         at: c.target(f.player, true).expect("she stands"),
@@ -21566,12 +21667,6 @@ pub(crate) mod tests {
                         run: false,
                         seat: 0,
                         priority: 0,
-                        lead: (whose == Mounts::Pursuer).then_some(crate::gunships::Lead {
-                            velocity: Vec3::ZERO,
-                            watched: Vec3::ZERO,
-                            speed: 60.0,
-                            gravity: 0.0,
-                        }),
                     }];
                     c.pilots_fire(&mut f, dt);
                 }
@@ -21579,7 +21674,10 @@ pub(crate) mod tests {
             ways.extend(c.projectiles().map(|p| p.2));
             c.projectiles.clear();
         }
-        let wander = c.pilot_guns.get(&(0, 0)).map(|g| g.wander);
+        let wander = match whose {
+            Mounts::Pilot => c.pilot_guns.get(&(0, 0)).map(|g| g.wander),
+            _ => c.crews.get(&(0, 0)).map(|g| g.wander),
+        };
         (ways, wander.unwrap_or_default())
     }
 
@@ -21593,8 +21691,10 @@ pub(crate) mod tests {
             w.aim(Vec3::ZERO, Vec3::Z * 60.0) - Vec3::Z * 60.0
         };
         let (pilot, gunner) = (after(Mounts::Pilot, 4), after(Mounts::Pursuer, 8));
-        assert!(pilot.length() > 1e-3, "{pilot}");
-        assert!(pilot.distance(gunner) < 1e-5, "{pilot} {gunner}");
+        // Some 0.5 m, and alike but for the height each takes the line to
+        // her from: the gunner 1 m over his vehicle's origin.
+        assert!(pilot.length() > 0.1, "{pilot}");
+        assert!(pilot.distance(gunner) < 1e-3, "{pilot} {gunner}");
     }
 
     // 0x822C95D8: a gunner in a vehicle runs the soldiers' fire control, so

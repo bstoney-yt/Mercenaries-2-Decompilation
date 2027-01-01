@@ -225,6 +225,31 @@ fn chase(spec: &VehicleSpec, crew: &[(String, String)]) -> Fired {
 mod tests {
     use super::*;
 
+    // The check's own scene, with a stand-in for the game's jeep: its gun is
+    // one gunner's (0x822C95D8), and silent without him (0x822EE6D8).
+    #[test]
+    fn a_pursuits_jeep_fires_for_its_gunner_alone() {
+        let seat = m2_assets::name_hash("seat_gunner");
+        let mut spec = crate::npc::tests::tank(Default::default());
+        (spec.kind, spec.tracked) = ("car".into(), false);
+        spec.armed = vec![m2_engine::weapons::Mounted {
+            seat,
+            priority: 0,
+            weapon: crate::combat::tests::gun(2, 300, false),
+            nodes: Vec::new(),
+        }];
+        let crew = ["seat_driver", "seat_gunner"].map(|s| (s.to_owned(), "VZ Soldier".to_owned()));
+        let fired = chase(&spec, &crew);
+        let gap = spec.armed[0].gap();
+        let soon = too_soon(&fired.manned, gap);
+        assert!(
+            holds(&fired, gap),
+            "{} rounds, {soon} too soon, {} with nobody at it",
+            fired.manned.len(),
+            fired.empty.len()
+        );
+    }
+
     /// The check passes one gunner's fire alone: neither two triggers, nor
     /// an empty gun's, nor none at all.
     #[test]
