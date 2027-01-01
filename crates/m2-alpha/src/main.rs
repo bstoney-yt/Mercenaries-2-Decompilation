@@ -111,6 +111,7 @@ mod hijack;
 mod hijack_camera;
 mod hijack_camera_log;
 mod homing;
+mod inland_boat_check;
 mod input;
 mod jobs;
 mod jump_check;
@@ -412,6 +413,9 @@ struct Options {
     /// `--bike-bars-check`: whether motorbikes' handlebars are drawn turning
     /// ([`bike_bars_check`]).
     bike_bars_check: bool,
+    /// `--inland-boat-check`: whether the boats the layers put on water above
+    /// the sea float there ([`inland_boat_check`]).
+    inland_boat_check: bool,
     /// `--crew-gun-check`: which guns of crewed vehicles fire at her
     /// ([`crew_gun_check`]).
     crew_gun_check: bool,
@@ -1296,6 +1300,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--spray-check" => o.spray_check = true,
             "--soldier-round-check" => o.soldier_round_check = true,
             "--bike-bars-check" => o.bike_bars_check = true,
+            "--inland-boat-check" => o.inland_boat_check = true,
             "--crew-gun-check" => o.crew_gun_check = true,
             "--mounted-gun-check" => o.mounted_gun_check = true,
             "--vehicle-round-check" => o.vehicle_round_check = true,
@@ -2676,6 +2681,13 @@ fn run(
             anyhow::bail!("--bike-bars-check needs the game (--install)");
         };
         let pass = bike_bars_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.inland_boat_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--inland-boat-check needs the game (--install)");
+        };
+        let pass = inland_boat_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.crew_gun_check {
