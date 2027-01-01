@@ -117,6 +117,17 @@ pub struct Route {
 }
 
 impl Route {
+    /// A way made by hand along `points`, to the last of them.
+    #[cfg(test)]
+    pub fn along(points: Vec<Vec3>) -> Self {
+        Self {
+            goal: points[points.len() - 1],
+            points,
+            reaches: true,
+            leg: 0,
+        }
+    }
+
     /// The way from `from` to `to` for `mover`, over ground higher than the
     /// sea at `sea`: within [`MARGIN`] of the straight way, else within
     /// [`WIDE_MARGIN`]. Straight there, not reaching, if no way gets any
