@@ -31,8 +31,9 @@ All in `crates/m2-alpha/src/autoplay.rs`.
   distance the other goals use), or an outpost over 1000 m
   (`OUTPOST_ON_FOOT`; at first 120 m too, see below). It gives the nearest
   empty vehicle within 150 m and within half the way to the goal
-  (`RIDE_SHARE`). She walks to its door and presses the use key, as before for
-  other goals.
+  (`RIDE_SHARE`). One she has set out for is kept to up to 300 m (`RIDE_KEEP`),
+  as the way to it may lead away from it first. She walks to its door and
+  presses the use key, as before for other goals.
 - She gets out within 15 m of an outpost's flag and within 40 m of a person, now
   measured across the ground: by the straight distance she would sit below a
   flag or a person high above for good. Where the person is not there yet she
