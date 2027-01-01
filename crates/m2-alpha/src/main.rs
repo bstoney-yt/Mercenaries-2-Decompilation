@@ -63,6 +63,7 @@ mod binoculars;
 mod blip;
 mod boarding;
 mod breakables;
+mod bullet_mark_check;
 mod cache;
 mod camera;
 mod camera_check;
@@ -717,6 +718,9 @@ struct Options {
     passers_by_check: bool,
     /// `--walk-check`: steps lost with the stick held ([`walk_check`]).
     walk_check: bool,
+    /// `--bullet-mark-check`: her rifle's round marks a wall
+    /// ([`bullet_mark_check`]).
+    bullet_mark_check: bool,
     /// `--jump-fire-check` ([`jump_fire_check`]).
     jump_fire_check: bool,
     /// `--knock-nearest <s>` with `--screenshot` on foot: that many
@@ -1793,6 +1797,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--drown-check" => o.drown_check = true,
             "--passers-by-check" => o.passers_by_check = true,
             "--walk-check" => o.walk_check = true,
+            "--bullet-mark-check" => o.bullet_mark_check = true,
             "--jump-fire-check" => o.jump_fire_check = true,
             "--walk-seconds" => o.walk_seconds = Some(value()?.parse()?),
             "--part-destroy-check" => {
@@ -4718,6 +4723,16 @@ fn screenshot_scene(
     } else if options.jump_fire_check && game.on_foot && game.scene.player.is_some() {
         let mut i = 0u32;
         jump_fire_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
+    } else if options.bullet_mark_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        bullet_mark_check::run(&mut game, tick, |game, intent| {
             game.step(intent, tick);
             i += 1;
             if i.is_multiple_of(30) {
