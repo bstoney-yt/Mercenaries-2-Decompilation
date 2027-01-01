@@ -7373,7 +7373,6 @@ impl Autoplay {
             if passes_again(self.passed_at, here, PASS_MOVED) && self.pass_road_point("no headway")
             {
                 self.passed_at = Some(here);
-                self.wander = None;
                 self.fresh_headway();
                 return true;
             }
@@ -11772,6 +11771,22 @@ mod tests {
             here
         });
         assert!(!hopped.is_empty());
+    }
+
+    /// Nearer as the crow flies with a longer way found meanwhile: the count
+    /// begins again, but the least she had left stays, so walking the longer
+    /// way down to it is no headway.
+    #[test]
+    fn coming_nearer_does_not_forget_the_least_left_by_her_way() {
+        let to = Vec3::X * 95.0;
+        let on = |was, flat, left| Some(Wander::on(was, to, flat, Some(left), 1.0));
+        let was = on(None, 95.0, 100.0);
+        let nearer = on(was, 90.0, 150.0);
+        assert_eq!(nearer.map(|w| (w.left, w.spent)), Some((100.0, 0.0)));
+        let along = on(nearer, 90.0, 120.0);
+        assert_eq!(along.map(|w| w.spent), Some(1.0));
+        let past = on(along, 90.0, 96.0);
+        assert_eq!(past.map(|w| (w.left, w.spent)), Some((96.0, 0.0)));
     }
 
     /// Outposts on the 12-28 nightly: as the next call for soldiers came due
