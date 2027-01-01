@@ -144,6 +144,7 @@ fn own_launch(o: &Options) -> Option<&'static str> {
                 || o.gunner_wander_check
                 || o.coupled_guns_check
                 || o.binocular_check
+                || o.gunship_pilot_check
                 || o.back_blast_check
                 || o.camera_check.is_some()
                 || o.write_config,

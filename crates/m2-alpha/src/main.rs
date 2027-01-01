@@ -101,6 +101,7 @@ mod gps;
 mod gps_check;
 mod grapple;
 mod gunner_wander_check;
+mod gunship_pilot_check;
 mod gunships;
 mod halt;
 mod hands;
@@ -421,6 +422,9 @@ struct Options {
     /// `--mounted-gun-check`: whether the wager's three mounted guns are
     /// drawn and show their reticles, and hers after ([`mounted_gun_check`]).
     mounted_gun_check: bool,
+    /// `--gunship-pilot-check`: whether a pursuit's helicopter falls silent
+    /// and sinks once its pilot is shot ([`gunship_pilot_check`]).
+    gunship_pilot_check: bool,
     /// `--vehicle-round-check`: how fast her vehicles' shells and rockets
     /// fly, and an AI gunner's ([`vehicle_round_check`]).
     vehicle_round_check: bool,
@@ -1318,6 +1322,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--gunner-wander-check" => o.gunner_wander_check = true,
             "--coupled-guns-check" => o.coupled_guns_check = true,
             "--binocular-check" => o.binocular_check = true,
+            "--gunship-pilot-check" => o.gunship_pilot_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--papers-check" => o.papers_check = true,
             "--wreck-blast-check" => {
@@ -2715,6 +2720,13 @@ fn run(
             anyhow::bail!("--mounted-gun-check needs the game (--install)");
         };
         let pass = mounted_gun_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.gunship_pilot_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--gunship-pilot-check needs the game (--install)");
+        };
+        let pass = gunship_pilot_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.vehicle_round_check {

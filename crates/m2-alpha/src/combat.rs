@@ -471,7 +471,7 @@ pub fn armed_seats(v: &ParkedVehicle) -> Vec<u32> {
 /// (0x822C95D8) runs from a rider's own mind, whose weapon slots are filled
 /// from the seat he sits in and no other (0x822EE6D8); and a template's
 /// riders are made only for the seats its `Rider` records name (0x82408C30).
-fn manned(v: &ParkedVehicle, seat: u32) -> bool {
+pub(crate) fn manned(v: &ParkedVehicle, seat: u32) -> bool {
     v.crew
         .iter()
         .any(|(name, _)| crate::hijack::seat_hash(name) == seat)

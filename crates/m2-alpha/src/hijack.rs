@@ -4676,6 +4676,43 @@ pub(crate) mod tests {
         }
     }
 
+    // A round that kills the pilot of a pursuit's helicopter in his seat
+    // ends its fire and its flight: his mind alone did both (0x822B1250).
+    #[test]
+    fn a_pursuit_helicopters_pilot_shot_in_the_seat_fires_no_more() {
+        const DT: f32 = 1.0 / 60.0;
+        let mut game = crewed_jeep();
+        let from = Vec3::new(0.0, 60.0, 150.0);
+        let entity = (game.gunships).send("Vza", "Alouette3".into(), from, Vec3::ZERO);
+        let world = game.scene.world.as_mut().unwrap();
+        let v = &mut game.scene.vehicles[0];
+        world.physics.remove_vehicle(v.id.take().unwrap());
+        let armed = crate::combat::tests::gunship(0.0).spec;
+        v.spec.armed = armed.armed;
+        (v.spec.kind, v.spec.tracked) = (armed.kind, false);
+        v.spec.tuning.flight = Some(m2_engine::tuning::FlightTuning::DEFAULT);
+        (v.guid, v.spot) = (None, Some((entity, from, 0.0)));
+        let run = |game: &mut Game, ticks: usize| {
+            let mut shots = 0;
+            for _ in 0..ticks {
+                game.combat.hp = game.combat.max_hp;
+                game.step(Default::default(), DT);
+                shots += game.gunships.shots.len();
+            }
+            let id = game.scene.vehicles[0].id.expect("in play");
+            let physics = &game.scene.world.as_ref().unwrap().physics;
+            (shots, physics.vehicle_transform(id).unwrap().w_axis.y)
+        };
+        let (shots, up) = run(&mut game, 900);
+        assert!(shots > 0, "it never fired");
+        let pilot = m2_assets::name_hash("seat_driver");
+        game.combat.rider_kills.push((0, pilot));
+        ready().seat(&mut game, DT);
+        let (shots, now) = run(&mut game, 240);
+        assert_eq!(shots, 0, "nobody is at its guns");
+        assert!(now < up - 2.0, "from {up} m to {now}");
+    }
+
     // The crew of a destroyed vehicle are put out at their seats' exits and
     // die there (0x822A5D98), whatever their seats leave: a body and a gun
     // each. The scripts' own rider is left to the mission, and with her at
