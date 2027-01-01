@@ -50,14 +50,23 @@ fn zone(name: &'static str) -> Option<tracy_client::Span> {
     tracy_client::Client::running().map(|client| client.span_alloc(Some(name), "", file!(), 0, 0))
 }
 
+/// The time the spans go by. Tests may stop it ([`FakeClock`]).
+fn now() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = FakeClock::read() {
+        return now;
+    }
+    Instant::now()
+}
+
 /// Runs `f`, adding the time it took to `name`'s. With the `tracy`
 /// feature the run is a Tracy zone of the same name too.
 pub fn time<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
     #[cfg(feature = "tracy")]
     let _zone = zone(name);
-    let started = Instant::now();
+    let started = now();
     let out = f();
-    add(name, started.elapsed());
+    add(name, now() - started);
     out
 }
 
@@ -81,12 +90,12 @@ pub struct Lap(Instant);
 
 impl Lap {
     pub fn new() -> Self {
-        Self(Instant::now())
+        Self(now())
     }
 
     /// Ends the section `name` and starts the next.
     pub fn mark(&mut self, name: &'static str) {
-        let now = Instant::now();
+        let now = now();
         add(name, now - self.0);
         self.0 = now;
     }
@@ -95,6 +104,44 @@ impl Lap {
 impl Default for Lap {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Tests: this thread's spans go by a clock that stands still but for what
+/// the test lets pass, until this is dropped.
+#[cfg(test)]
+pub struct FakeClock;
+
+#[cfg(test)]
+thread_local! {
+    /// The time it shows, and how much passes at each reading.
+    static FAKE: std::cell::Cell<Option<(Instant, Duration)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+impl FakeClock {
+    /// Stops the clock; `each` passes whenever it is read.
+    pub fn stop(each: Duration) -> Self {
+        FAKE.set(Some((Instant::now(), each)));
+        Self
+    }
+
+    /// Lets `time` pass, as slow work would.
+    pub fn pass(time: Duration) {
+        FAKE.set(FAKE.get().map(|(now, each)| (now + time, each)));
+    }
+
+    fn read() -> Option<Instant> {
+        let (now, each) = FAKE.get()?;
+        FAKE.set(Some((now + each, each)));
+        Some(now)
+    }
+}
+
+#[cfg(test)]
+impl Drop for FakeClock {
+    fn drop(&mut self) {
+        FAKE.set(None);
     }
 }
 
