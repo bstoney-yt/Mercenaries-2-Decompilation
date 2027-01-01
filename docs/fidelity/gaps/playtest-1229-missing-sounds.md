@@ -34,8 +34,9 @@ What a player says comes from two other events:
 
 ## Every vehicle
 
-`--vehicle-sounds-check` stands every vehicle on asphalt, pulls away, brakes by
-foot and by hand, and prints for each what its data has and what ours plays. It
+`--vehicle-sounds-all-check` stands every vehicle on asphalt, pulls away, brakes by
+foot and by hand, and prints for each what its data has and what ours plays;
+`--vehicle-sounds-check` does so with four of them. It
 needs the PC game and has not been run on it here. Of the 58 vehicle sound sets
 in the 360's data, by the same rules:
 

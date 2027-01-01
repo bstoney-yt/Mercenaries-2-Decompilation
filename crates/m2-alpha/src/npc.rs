@@ -8616,6 +8616,28 @@ impl People {
         }
     }
 
+    /// How far the model `model` of template `template`'s own has come, for
+    /// a check that waits for it.
+    pub fn model_state(&self, template: &str, model: Option<u32>) -> String {
+        let Some(model) = model else {
+            let role = role_for(template);
+            return format!("no model of his own, role {role:?}");
+        };
+        let key = (model, template.to_owned());
+        let how = if self.kinds.iter().any(|k| k.named && k.role == template) {
+            "in"
+        } else if self.refused.contains(&key) {
+            "could not be read"
+        } else if self.wanted.contains(&key) {
+            "asked for, and no frame drawn since to fetch it"
+        } else if self.asked.contains(&key) {
+            "being read"
+        } else {
+            "never asked for"
+        };
+        format!("his model {model:08x} {how}")
+    }
+
     /// The kind of template `template` in its own model `model`, once
     /// that is in; asks for the model the first time.
     fn own(&mut self, template: &str, model: u32) -> Option<usize> {
