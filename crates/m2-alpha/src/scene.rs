@@ -6884,27 +6884,78 @@ pub(crate) mod tests {
     /// 0x821C57A8; playtest item 35).
     #[test]
     fn what_is_beside_the_view_is_drawn_for_its_shadow() {
-        let mut backend = m2_render::RecordingBackend::new();
-        let mut scene = Scene::new(&mut backend).unwrap();
         let beside = Vec3::new(-20.0, 4.0, -10.0);
-        (scene.props).show_drawn_for_test(&mut backend, 1, beside, 2.0);
-        scene.world = Some(World::by_hand(Default::default()).unwrap());
-        let mut drawn = |sun: Vec3| {
-            let mut view = View::perspective(Vec3::Y * 2.0, Vec3::NEG_Z, 1.0, 1.0, 0.1, 500.0);
-            view.lighting.sun_direction = sun;
-            backend.take_commands();
-            backend.begin_frame(&view).unwrap();
-            let mut queue = DrawQueue::new();
-            let fight = combat::Combat::default();
-            scene.draw(&mut backend, &mut queue, &view, &fight).unwrap();
-            queue.flush(&view, &mut backend).unwrap();
-            backend.end_frame().unwrap();
-            let its = |d: &&DrawCall| d.world.w_axis.truncate() == beside;
-            backend.draws().filter(its).count()
-        };
+        let cube = (Vec3::splat(-2.0), Vec3::splat(2.0));
+        let drawn = |sun: Vec3| draws_of_one_prop(beside, cube, sun, None);
         assert!(drawn(Vec3::new(1.0, -1.0, 0.0)) > 0, "it casts into view");
         assert_eq!(drawn(Vec3::new(-1.0, -1.0, 0.0)), 0, "it casts away");
         assert_eq!(drawn(Vec3::new(1.0, 0.5, 0.0)), 0, "no sun");
+    }
+
+    /// The light is followed to 10 m under the ground below the camera
+    /// (0x821C57A8, 0x821C0150): the terrain's there, not the sea's 36 m
+    /// further down, which stands in where no terrain is loaded.
+    #[test]
+    fn a_props_shadow_is_followed_to_under_the_terrain() {
+        let beside = Vec3::new(-40.0, 4.0, -10.0);
+        let cube = (Vec3::splat(-2.0), Vec3::splat(2.0));
+        let sun = Vec3::new(1.0, -1.0, 0.0);
+        assert_eq!(draws_of_one_prop(beside, cube, sun, Some(0.0)), 0);
+        assert!(draws_of_one_prop(beside, cube, sun, Some(-30.0)) > 0);
+        assert!(draws_of_one_prop(beside, cube, sun, None) > 0, "the sea's");
+    }
+
+    /// 0x821C57A8 goes by the height of the origin: a prop hanging 18 m
+    /// from its own casts further than its middle would have it.
+    #[test]
+    fn a_hanging_props_shadow_is_followed_from_its_origin() {
+        let sun = Vec3::new(1.0, -1.0, 0.0);
+        let (lo, hi) = (Vec3::new(-1.0, -18.0, -1.0), Vec3::new(1.0, 0.0, 1.0));
+        // The same box in the same place, hung from its top or held by its
+        // middle.
+        let top = Vec3::new(-62.0, 20.0, -10.0);
+        let half = Vec3::Y * 9.0;
+        let middle = (lo + half, hi + half);
+        assert!(draws_of_one_prop(top, (lo, hi), sun, Some(0.0)) > 0);
+        assert_eq!(draws_of_one_prop(top - half, middle, sun, Some(0.0)), 0);
+    }
+
+    /// How many draws a frame has of a prop at `at`, its box `bounds`, the
+    /// light going along `sun`, looking along -z from 2 m up over terrain at
+    /// the height `ground`, or none.
+    fn draws_of_one_prop(at: Vec3, bounds: (Vec3, Vec3), sun: Vec3, ground: Option<f32>) -> usize {
+        let mut backend = m2_render::RecordingBackend::new();
+        let mut scene = Scene::new(&mut backend).unwrap();
+        (scene.props).show_drawn_for_test(&mut backend, 1, at, bounds);
+        let mut world = World::by_hand(Default::default()).unwrap();
+        if let Some(y) = ground {
+            let corner = |x, z| Vec3::new(x, y, z);
+            let flat = m2_engine::CollisionShape::mesh(
+                &[
+                    corner(-50.0, -50.0),
+                    corner(50.0, -50.0),
+                    corner(50.0, 50.0),
+                    corner(-50.0, 50.0),
+                ],
+                &[[0, 2, 1], [0, 3, 2]],
+            )
+            .unwrap();
+            let cell = m2_engine::StaticKey::Cell(1);
+            (world.physics).add_static(cell, &flat, Vec3::ZERO, Quat::IDENTITY);
+            world.physics.step(1.0 / 60.0);
+        }
+        scene.world = Some(world);
+        let mut view = View::perspective(Vec3::Y * 2.0, Vec3::NEG_Z, 1.0, 1.0, 0.1, 500.0);
+        view.lighting.sun_direction = sun;
+        backend.take_commands();
+        backend.begin_frame(&view).unwrap();
+        let mut queue = DrawQueue::new();
+        let fight = combat::Combat::default();
+        scene.draw(&mut backend, &mut queue, &view, &fight).unwrap();
+        queue.flush(&view, &mut backend).unwrap();
+        backend.end_frame().unwrap();
+        let its = |d: &&DrawCall| d.world.w_axis.truncate() == at;
+        backend.draws().filter(its).count()
     }
 
     /// She stands at the 360's 0.1 m/s (its squared speed against 0.01,

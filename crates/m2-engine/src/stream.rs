@@ -2683,7 +2683,8 @@ impl World {
                             let (lo, hi) = m.bounds;
                             let centre = o.position + o.rotation * ((lo + hi) * 0.5);
                             let radius = (hi - lo).length() * 0.5;
-                            frustum.sees(centre, radius) || casters.reach(centre, radius)
+                            frustum.sees(centre, radius)
+                                || casters.reach(centre, radius, o.position.y)
                         }
                     {
                         let at = Mat4::from_rotation_translation(o.rotation, o.position);
@@ -5435,6 +5436,32 @@ mod tests {
         v.lighting.sun_direction = Vec3::new(-1.0, -1.0, 0.0);
         assert_eq!(drawn(&Casters::of(&v, 0.0)), 0);
         assert_eq!(drawn(&Casters::none()), 0);
+    }
+
+    /// 0x821C57A8: how far the light is followed goes by the object's
+    /// origin, for one that hangs from it too.
+    #[test]
+    fn a_hanging_objects_shadow_is_followed_from_its_origin() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        let mut model = model_with(5, 7);
+        model.bounds = (Vec3::new(-3.0, -29.0, -3.0), Vec3::new(3.0, -20.0, 3.0));
+        stand_one(&mut world, &send, &mut backend, &mut materials, model);
+        // Its middle is 24.5 m under its origin, 50 m to the left.
+        let eye = Vec3::new(50.0, -22.0, 10.0);
+        let mut v = m2_render::View::perspective(eye, Vec3::NEG_Z, 1.0, 1.0, 0.1, 500.0);
+        v.lighting.sun_direction = Vec3::new(1.0, -1.0, 0.0);
+        let frustum = Frustum::from_view_proj(v.projection * v.view);
+        let (middle, radius) = (Vec3::Y * -24.5, 6.2);
+        let casters = Casters::of(&v, -30.0);
+        assert!(!frustum.sees(middle, radius));
+        assert!(!casters.reach(middle, radius, middle.y));
+        backend.begin_frame(&Default::default()).unwrap();
+        let mut queue = DrawQueue::default();
+        (world.draw(&mut backend, &mut queue, eye, &frustum, &casters)).unwrap();
+        backend.end_frame().unwrap();
+        assert_eq!(world.stats.objects_drawn, 1);
     }
 
     /// A world of trees of one species (fade 200 m) at `places`, its model
