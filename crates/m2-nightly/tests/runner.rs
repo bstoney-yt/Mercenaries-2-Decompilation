@@ -7,6 +7,10 @@ use m2_nightly::detect::{Killed, Kind, Thresholds};
 use m2_nightly::night::Outcome;
 use m2_nightly::run::{NightConfig, run_night};
 
+/// A limit no stand-in may meet by being slow: on a busy machine one took
+/// over 3 s to write its first line.
+const FAR: u32 = 300;
+
 fn config(name: &str, contracts: &[&str]) -> NightConfig {
     let root = std::env::temp_dir().join(format!("m2-nightly-it-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -20,10 +24,10 @@ fn config(name: &str, contracts: &[&str]) -> NightConfig {
         contracts: contracts.iter().map(|s| s.to_string()).collect(),
         contracts_listed: contracts.len(),
         thresholds: Thresholds {
-            hang_seconds: 3.0,
+            hang_seconds: FAR.into(),
             ..Thresholds::default()
         },
-        wall_seconds: 60,
+        wall_seconds: u64::from(FAR) * 2,
         deadline_unix: None,
         min_start_seconds: 0,
         lock: root.join("gpu.lock"),
@@ -42,23 +46,12 @@ fn config(name: &str, contracts: &[&str]) -> NightConfig {
 
 #[test]
 fn a_night_of_fakes_is_judged_and_written() {
-    let cfg = config(
-        "mix",
-        &[
-            "FakePass",
-            "FakePanic",
-            "FakeCrash",
-            "FakeHang",
-            "FakeStuck",
-        ],
-    );
+    let cfg = config("mix", &["FakePass", "FakePanic", "FakeCrash", "FakeStuck"]);
     let n = run_night(&cfg).expect("night");
     let by = |id: &str| n.results.iter().find(|r| r.contract == id).unwrap();
     assert_eq!(by("FakePass").outcome, Outcome::Pass);
     assert_eq!(by("FakePanic").issue_kinds, vec![Kind::Panic]);
     assert_eq!(by("FakeCrash").issue_kinds, vec![Kind::Crash]);
-    assert_eq!(by("FakeHang").exit.killed, Some(Killed::Hang));
-    assert_eq!(by("FakeHang").issue_kinds, vec![Kind::Hang]);
     assert_eq!(by("FakeStuck").exit.killed, Some(Killed::Stuck));
     assert_eq!(by("FakeStuck").issue_kinds, vec![Kind::Stuck]);
     // Files: per run and for the night; the lock is released.
@@ -67,7 +60,28 @@ fn a_night_of_fakes_is_judged_and_written() {
     assert!(cfg.out.join("FakeStuck").join("FakeStuck.err").exists());
     let report = std::fs::read_to_string(cfg.out.join("report.md")).unwrap();
     assert!(report.len() < 3000);
-    assert!(report.contains("pass 1 | fail 4"), "{report}");
+    assert!(report.contains("pass 1 | fail 3"), "{report}");
+    assert!(!cfg.lock.exists());
+    let state = std::fs::read_to_string(cfg.state.as_ref().unwrap()).unwrap();
+    assert!(state.contains("FakeStuck"));
+    let _ = std::fs::remove_dir_all(cfg.out.parent().unwrap());
+}
+
+/// A night of its own, for its short limit: one that is slow to start is
+/// stopped as hung too, so nothing here may need to start in time.
+#[test]
+fn a_hang_is_stopped_and_the_night_goes_on() {
+    let mut cfg = config("hang", &["FakeHang", "FakePanic"]);
+    cfg.thresholds.hang_seconds = 3.0;
+    let n = run_night(&cfg).expect("night");
+    let hang = &n.results[0];
+    assert_eq!(hang.outcome, Outcome::Fail);
+    assert_eq!(hang.exit.killed, Some(Killed::Hang));
+    assert_eq!(hang.issue_kinds, vec![Kind::Hang]);
+    // Played, whether it got as far as its panic or not.
+    assert_eq!(n.results[1].outcome, Outcome::Fail);
+    let report = std::fs::read_to_string(cfg.out.join("report.md")).unwrap();
+    assert!(report.contains("pass 0 | fail 2"), "{report}");
     assert!(!cfg.lock.exists());
     let state = std::fs::read_to_string(cfg.state.as_ref().unwrap()).unwrap();
     assert!(state.contains("FakeHang"));
@@ -77,7 +91,6 @@ fn a_night_of_fakes_is_judged_and_written() {
 #[test]
 fn an_alarm_leaves_the_pass_and_a_hung_quit_is_stopped_early() {
     let mut cfg = config("alarm", &["FakeAlarm", "FakeQuit"]);
-    cfg.thresholds.hang_seconds = 50.0;
     cfg.thresholds.quit_seconds = 2.0;
     let n = run_night(&cfg).expect("night");
     // Completed: it counts as a pass, and its alarm is still filed.
@@ -94,7 +107,7 @@ fn an_alarm_leaves_the_pass_and_a_hung_quit_is_stopped_early() {
     let quit = &n.results[1];
     assert_eq!(quit.exit.killed, Some(Killed::Hang));
     assert_eq!(quit.issue_kinds, vec![Kind::QuitHung]);
-    assert!(quit.exit.wall_seconds < 40.0);
+    assert!(quit.exit.wall_seconds < cfg.thresholds.hang_seconds);
     let _ = std::fs::remove_dir_all(cfg.out.parent().unwrap());
 }
 
@@ -154,7 +167,6 @@ fn a_held_lock_skips_the_night_at_its_deadline() {
 #[test]
 fn the_deadline_aborts_the_run_playing() {
     let mut cfg = config("deadline", &["FakeHang", "FakePass"]);
-    cfg.thresholds.hang_seconds = 600.0;
     cfg.deadline_unix = Some(m2_nightly::gpu::now_unix() + 3);
     let n = run_night(&cfg).expect("night");
     assert_eq!(n.results[0].outcome, Outcome::Aborted);

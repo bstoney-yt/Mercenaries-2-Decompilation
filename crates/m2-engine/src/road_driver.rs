@@ -182,7 +182,19 @@ const TURN_IN: f32 = 0.75;
 /// corner its lane makes with where it goes, and 5 m on from the corner. None
 /// where the roads' ends or the lanes' all but meet. Its U-turn, onto the same road, is
 /// left out: the port's traffic makes none at a junction.
-pub fn turn_path(from: Vec3, from_right: f32, middle: Vec3, to: Vec3, to_right: f32) -> Vec<Vec3> {
+///
+/// `from_half` and `to_half` are half the widths of the two lanes' strips.
+/// Each point comes with the one it is given there: the lane it comes by,
+/// but at both ends of a right turn the lane it goes by. Its follower keeps
+/// its whole reach within that of the way
+/// ([`crate::path_follower::Follower::update_in_lane`]).
+pub fn turn_path(
+    from: Vec3,
+    (from_right, from_half): (f32, f32),
+    middle: Vec3,
+    to: Vec3,
+    (to_right, to_half): (f32, f32),
+) -> Vec<(Vec3, f32)> {
     if from.distance_squared(to) < TURN_ENDS {
         return Vec::new();
     }
@@ -195,17 +207,46 @@ pub fn turn_path(from: Vec3, from_right: f32, middle: Vec3, to: Vec3, to_right: 
         return Vec::new();
     }
     if dir_in.dot(dir_out) > TURN_STRAIGHT {
-        return [0.25, 0.5, 0.75].map(|t| a.lerp(b, t)).to_vec();
+        return [0.25, 0.5, 0.75]
+            .map(|t| (a.lerp(b, t), from_half))
+            .to_vec();
     }
     if dir_out.dot(right(dir_in)) < TURN_LEFT {
         return vec![
-            middle + right(dir_in) * from_right - dir_in * TURN_MIDDLE,
-            middle + right(dir_out) * to_right + dir_out * TURN_MIDDLE,
+            (
+                middle + right(dir_in) * from_right - dir_in * TURN_MIDDLE,
+                from_half,
+            ),
+            (
+                middle + right(dir_out) * to_right + dir_out * TURN_MIDDLE,
+                from_half,
+            ),
         ];
     }
     let corner = a + dir_in * (b - a).dot(dir_in);
-    vec![a, a.lerp(corner, TURN_IN), corner + dir_out * TURN_OUT]
+    vec![
+        (a, to_half),
+        (a.lerp(corner, TURN_IN), from_half),
+        (corner + dir_out * TURN_OUT, to_half),
+    ]
 }
+
+/// A road is laid out for its follower with a point each so many metres
+/// (0x820B7B44; 0x822C0958, 0x822C1240), in at least so many steps
+/// (0x822E55A0), and the road after a turn from so far in, metres, or a
+/// tenth of it if that is less (0x820BAF84, 0x820BB468).
+pub const ROUTE_STEP: f32 = 15.0;
+pub const ROUTE_LEAST: usize = 5;
+pub const ROUTE_IN: f32 = 5.0;
+/// Those points lie this much further right of the road's line than the
+/// lane's middle, whichever way it goes, metres (0x820D9EDC times the way's
+/// sign; 0x822E55A0). A turn's points do not (0x822E4D48).
+pub const ROUTE_RIGHT: f32 = 0.5;
+/// Out of the lane it wants, its way reaches the other lane its speed's
+/// metres and this many further on (0x820BAEEC; 0x822C0958), and till then
+/// has this half-width, metres (0x820B7B44).
+pub const LANE_LEAD: f32 = 10.0;
+pub const LANE_LEAD_HALF: f32 = 15.0;
 
 /// Under this it brakes and holds, m/s (0x822AAD80's 0.5).
 pub const HOLD: f32 = 0.5;
@@ -298,26 +339,43 @@ mod tests {
     // (+z ahead, +x to its left), its lane 4 m right of its road's line.
     #[test]
     fn a_turn_is_laid_through_the_junction() {
-        let near = |got: Vec<Vec3>, want: &[(f32, f32)]| {
+        let near = |got: Vec<(Vec3, f32)>, want: &[(f32, f32)], halves: &[f32]| {
             assert_eq!(got.len(), want.len(), "{got:?}");
-            for (g, &(x, z)) in got.iter().zip(want) {
+            assert!(got.iter().map(|g| &g.1).eq(halves), "{got:?}");
+            for ((g, _), &(x, z)) in got.iter().zip(want) {
                 assert!(g.distance(Vec3::new(x, 0.0, z)) < 1e-3, "{got:?}");
             }
         };
         let from = Vec3::new(0.0, 0.0, -20.0);
-        let to = |x, z| turn_path(from, 4.0, Vec3::ZERO, Vec3::new(x, 0.0, z), 4.0);
+        let to = |x, z| {
+            turn_path(
+                from,
+                (4.0, 3.0),
+                Vec3::ZERO,
+                Vec3::new(x, 0.0, z),
+                (4.0, 2.0),
+            )
+        };
         // Straight on: across in quarters.
-        near(to(0.0, 20.0), &[(-4.0, -10.0), (-4.0, 0.0), (-4.0, 10.0)]);
+        near(
+            to(0.0, 20.0),
+            &[(-4.0, -10.0), (-4.0, 0.0), (-4.0, 10.0)],
+            &[3.0; 3],
+        );
         // Left: by the junction's middle, out of one lane into the other.
-        near(to(20.0, 0.0), &[(-4.0, -0.25), (0.25, 4.0)]);
+        near(to(20.0, 0.0), &[(-4.0, -0.25), (0.25, 4.0)], &[3.0; 2]);
         // Right: from its lane's end, round the corner the lanes make.
-        near(to(-20.0, 0.0), &[(-4.0, -20.0), (-4.0, -8.0), (-9.0, -4.0)]);
+        near(
+            to(-20.0, 0.0),
+            &[(-4.0, -20.0), (-4.0, -8.0), (-9.0, -4.0)],
+            &[2.0, 3.0, 2.0],
+        );
         // Lanes that all but meet need no turn.
         let close = Vec3::new(0.0, 0.0, 1.0);
-        assert!(turn_path(-close, 4.0, Vec3::ZERO, close, 4.0).is_empty());
+        assert!(turn_path(-close, (4.0, 3.0), Vec3::ZERO, close, (4.0, 3.0)).is_empty());
         // Nor do roads whose ends do, however far apart their lanes lie.
         let (a, b) = (Vec3::new(0.0, 0.0, -0.4), Vec3::new(0.4, 0.0, 0.0));
-        assert!(turn_path(a, 4.0, Vec3::ZERO, b, -4.0).is_empty());
+        assert!(turn_path(a, (4.0, 3.0), Vec3::ZERO, b, (-4.0, 3.0)).is_empty());
     }
 
     // 0x8223D340, coming up from the south (+z ahead, +x to its left).
