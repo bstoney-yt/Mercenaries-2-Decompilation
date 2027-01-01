@@ -85,11 +85,42 @@ began, both nights. Driving she got out there after 49, 74, 123 and 142 s; on
 the other two tries the truck was wrecked on the way.
 
 1000 m is invented. Every outpost the read logs name is at most 928 m
-(PirCon051) or at least 1397 m off (GurCon052) when she sets out, so
-PirCon052's (1.6 km) is still driven to.
+(PirCon051) or at least 1397 m off (GurCon052) when she first sets out, so
+PirCon052's (1.6 km) is still driven to. Setting out again on the way she can
+be nearer: see the next section.
 
 Not changed: at an outpost farther off she still gets out within 15 m of the
 flag, the vehicle by it, and still takes a client's vehicle.
+
+## On foot again on the way to a far outpost (2027-01-01)
+
+The 1000 m rule alone had her walk the rest whenever she got out, or lost her
+vehicle, within 1000 m of an outpost that was far at first. In PirCon052 on
+12-28 that place exists: she fought a soldier 624 s in and set out again
+at 629 s, 923 m from the flag. The way on from there took her some 800 s.
+
+Were empty vehicles there? Yes. Between about 570 and 598 s the log puts five
+VZ vehicles with no driver aboard near that place:
+
+| Vehicle | From her |
+|---|---|
+| M151 Softtop (`0x10fe55`) | 97 m |
+| M35 (Cargo) (`0x10fe53`) | 125 m |
+| M35 (Cargo) (`0x10fe56`) | 129 m |
+| M151 Softtop (`0x10fe54`) | 138 m |
+| M151 Softtop (`0x10fc8e`) | 194 m, too far |
+
+Two more M151, 24 and 26 m off, had a driver. The five have script ids, so she
+could take them before `docs/autoplay-parked-vehicles.md` too. That they
+still stood there, whole, at 629 s is inferred.
+
+So an outpost that was over 1000 m off when she set out for it is now driven to
+from 120 m on (`Autoplay::far_outpost`), as before the 1000 m rule. One that
+never was so far is walked to as before (ChiCon050's 655 m, ChiCon051's 848 m,
+AllCon050's 854 m, PirCon051's 928 m). How long the drive takes there is not
+known: on foot the way by road led her far round.
+
+The test is `on_foot_again_on_the_way_to_a_far_outpost_she_drives_on`.
 
 ## Not changed
 
