@@ -28,7 +28,7 @@ use m2_engine::hand_ik;
 use m2_engine::tuning::Handling;
 use m2_engine::{BoundClip, Physics, Pose, Skeleton, VehicleId, VehicleSpec};
 use m2_math::glam::Vec3;
-use std::f32::consts::FRAC_PI_4;
+use std::f32::consts::{FRAC_PI_4, PI, TAU};
 
 /// Hands turned less than this from one end of a clip to the other,
 /// radians, say nothing of which way it goes (invented).
@@ -117,17 +117,23 @@ pub fn hands_from_middle(skeleton: &Skeleton, clip: &BoundClip, at: f32) -> Opti
     hands_between(skeleton, &pose(0.5), &pose(at))
 }
 
-/// How far a bike's handlebars are drawn turned about the vertical, radians,
-/// left positive: the highest node that steers with the front wheel without
-/// rolling (taken to be the bars, or the fork they are part of), posed as it
-/// is drawn. `None` if only the wheel itself steers.
+/// How far a bike's handlebars are drawn turned about their own axis, radians,
+/// left positive: the node its front record names
+/// ([`VehicleSpec::steering_column`]), else the highest that steers with the
+/// front wheel without rolling, posed as it is drawn. `None` if only the wheel
+/// itself steers.
 pub fn bars_drawn(spec: &VehicleSpec, wheels: &[(f32, f32)]) -> Option<f32> {
-    let bars = (spec.steered_nodes().into_iter())
-        .filter(|&i| !spec.spins(i))
-        .max_by(|&a, &b| spec.rest[a].w_axis.y.total_cmp(&spec.rest[b].w_axis.y))?;
+    let highest = || {
+        (spec.steered_nodes().into_iter())
+            .filter(|&i| !spec.spins(i))
+            .max_by(|&a, &b| spec.rest[a].w_axis.y.total_cmp(&spec.rest[b].w_axis.y))
+    };
+    let bars = spec.steering_column().or_else(highest)?;
     let turn = spec.posed_nodes(wheels, 0.0, 0.0, 0.0)[bars] * spec.rest[bars].inverse();
-    let ahead = turn.transform_vector3(Vec3::Z);
-    Some(ahead.x.atan2(ahead.z))
+    let (axis, angle) = turn.to_scale_rotation_translation().1.to_axis_angle();
+    let up = spec.rest[bars].y_axis.truncate();
+    let angle = if angle > PI { angle - TAU } else { angle };
+    Some(if axis.dot(up) < 0.0 { -angle } else { angle })
 }
 
 /// What her hands and the handlebars are held at. Angles in radians; left is

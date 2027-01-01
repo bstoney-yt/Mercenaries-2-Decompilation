@@ -121,8 +121,9 @@ confirmed by hashing.
   (0x82280930). If that never comes, the state does it:
   `WeaponUser_OnState` (0x82280FF8), on her leaving `ThrowGrenadeIdle`,
   `ThrowGrenadeRun` or `GrabGrenade` for a state that is none of the grab's,
-  the hold's or the throw's, lets a player's item go (0x8227E758), once a
-  timer of hers is out (read as the cook timer, Inferred).
+  the hold's or the throw's, lets the item go (0x8227E758), but only from
+  someone whose health is gone (0x83656548 +4, 0.01 or less; first read here
+  as a cook timer).
 - **The weapon comes back with it.** The same state change stops the item's
   fire (0x822832F8) and clears the "weapon in use" word (+0x20), which is
   what keeps a gun from starting (0x82283070). It waits for no event. The
@@ -134,8 +135,8 @@ confirmed by hashing.
 - **A hold** (`HoldGrenade`) has no such way out in that function: it ends by
   the button coming up (0x822832F8), or by a state that allows no weapons,
   which removes the item (0x82282B48).
-- **Ours differs:** a grenade whose throw is cut short is not let go, and a
-  smoke is given back (Invented). Neither holds her. Left as it is: not shown
+- **Ours differs:** a dying thrower's grenade is not let go, and a smoke cut
+  short is given back (Invented). Neither holds her. Left as it is: not shown
   to be the report's cause.
 
 ## How the original brings the HUD's boxes back

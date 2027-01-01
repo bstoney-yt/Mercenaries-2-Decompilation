@@ -942,6 +942,9 @@ pub struct HudState {
     /// machine gun while she has it chosen, a helicopter's guns or rocket
     /// pods, a gunner's gun ([`seat_gun`]); the emplaced gun's she mans.
     pub seat_gun: Option<SeatGun>,
+    /// Her seat in the vehicle she rides fires no weapon
+    /// ([`crate::scene::ParkedVehicle::seat_fires`]).
+    pub seat_unarmed: bool,
     /// Which way the camera that draws the frame looks, degrees, growing
     /// as it turns left (`Player.GetCameraXZHeading`): hers in play, on
     /// foot or driving ([`crate::game::Game::view_heading`]). The radar's
@@ -1240,11 +1243,13 @@ pub struct HudCall {
 }
 
 /// The reticle's kind and health for a person under it: soldiers who have
-/// turned on her are enemies (-1), anyone else 0; their health of the most
+/// turned on her, or whose army is `hostile` to her, are enemies (-1),
+/// anyone else 0 (the 360 goes by the relation alone, below -33:
+/// 0x822F0A70); their health of the most
 /// they started with (a soldier's template's, a civilian's 100), which the
 /// arc shows a share of.
-fn target_health(n: &crate::npc::Npc) -> (i32, i32, i32) {
-    let enemy = n.soldier && n.alert;
+fn target_health(n: &crate::npc::Npc, hostile: bool) -> (i32, i32, i32) {
+    let enemy = n.soldier && (n.alert || hostile);
     let most = n.most_hp.round().max(1.0);
     (
         -i32::from(enemy),
@@ -1267,15 +1272,17 @@ impl HudState {
             .and_then(|p| p.driving)
             .and_then(|i| game.scene.vehicles.get(i));
         let at = player.map(|p| p.character.position);
-        // On foot, the person a shot fired now would hit.
+        // The person under the crosshair, on foot and from a seat, past
+        // the vehicle she rides (from the 360 code: one pick for both,
+        // which leaves out her own ride, 0x8243B890).
         let people = &game.scene.people;
+        let own = vehicle.and_then(|v| v.id);
         let target = player
-            .filter(|p| p.driving.is_none())
             .zip(game.scene.world.as_ref())
-            .and_then(|(p, w)| Combat::aim_probe(&w.physics, people, p))
+            .and_then(|(p, w)| Combat::aim_probe_past(&w.physics, people, p, own))
             .and_then(|(_, person)| people.npcs.get(person?))
             .filter(|n| n.alive)
-            .map(target_health);
+            .map(|n| target_health(n, n.faction.is_some_and(|f| people.fights_for(f))));
         let hurts = game
             .combat
             .take_hurts()
@@ -1287,6 +1294,7 @@ impl HudState {
             world_waits: game.pda_paused,
             hp: vehicle.map_or(game.combat.hp_percent(), |v| v.health()),
             in_vehicle: vehicle.is_some(),
+            seat_unarmed: vehicle.is_some_and(|v| !v.seat_fires(game.combat.seat)),
             at_gun: vehicle.is_none() && game.combat.manned.is_some(),
             health: vehicle_health.unwrap_or([game.combat.hp, game.combat.max_hp]),
             vehicle_health,
@@ -1450,7 +1458,7 @@ fn seat_gun(v: &crate::scene::ParkedVehicle, seat: usize, switch: usize) -> Opti
     } else {
         let m = v.seat_mount(seat, switch)?;
         let full = || m2_engine::weapons::AiClip::size(m);
-        (&m.weapon, v.rounds_of(m).unwrap_or_else(full))
+        (&m.weapon, v.coupled_rounds(m).unwrap_or_else(full))
     };
     Some(SeatGun {
         template: w.template,
@@ -2693,6 +2701,10 @@ struct Told {
     vehicle_health: Option<([f32; 2], bool)>,
     /// `GuiReticleUpdate`'s seven values as last told (None for nil).
     reticle_values: Option<[Option<f32>; 7]>,
+    /// Where the reticle stood as last logged ([`RETICLE_LOG_STEP`]).
+    reticle_logged: Option<[f32; 2]>,
+    /// The standing last told from a seat, for the log.
+    seat_standing: Option<f32>,
     /// The gun in her hands, whether she holds the designator, and whether
     /// she drives a vehicle with a cannon.
     weapon: Option<(Weapon, bool, bool, bool)>,
@@ -2706,6 +2718,8 @@ struct Told {
     gun: Option<u32>,
     /// The template of the weapon her seat fires ([`HudState::seat_gun`]).
     seat_gun: Option<u32>,
+    /// Her seat was told to have no weapon ([`HudState::seat_unarmed`]).
+    seat_unarmed: bool,
     ammo: Option<[i64; 5]>,
     /// The icon the explosive box was told (`Some(None)`: the grenade's).
     explosive: Option<Option<u32>>,
@@ -2766,6 +2780,9 @@ impl Told {
 /// How far (in -1..=1 screen units, across plus up) the aim point moves
 /// before the reticle is moved.
 const RETICLE_STEP: f32 = 0.002;
+
+/// How far it moves (the same units) before the log says where it is.
+const RETICLE_LOG_STEP: f32 = 0.5;
 
 struct Thread {
     mission: Mission,
@@ -4922,13 +4939,28 @@ impl Thread {
                     ],
                 )?;
                 fire(lua, "GuiReticlePositionChange", t)?;
+                // The crosshair's short lines take their middle from
+                // `Gui.GetReticlePosition` only as `GuiReticleUpdate` is
+                // heard, so it is told again with every move. On the 360
+                // the reticle stands still at (0, 0.25) (0x8231AAB8) and
+                // dot and lines can't part; here it follows her aim, and
+                // with an empty gun, whose spread doesn't change, the
+                // lines stayed where they were last told (playtest item 50).
+                self.told.reticle_values = None;
+                let far = (self.told.reticle_logged)
+                    .is_none_or(|[a, b]| (a - x).abs() + (b - y).abs() > RETICLE_LOG_STEP);
+                if far {
+                    self.told.reticle_logged = Some([x, y]);
+                    eprintln!("hud: the reticle's dot and lines at ({x:.2}, {y:.2})");
+                }
             }
         }
         // From the 360 code (0x8234E060, on fire 0x8234E7D8): seven
         // values, told as any changes:
-        // - the standing of who is under the aim: -90, 0 or 90 (0 with
-        //   no one). The port knows enemies only: -90 for them, 0 for the
-        //   rest (inferred: 0x82457AE8's 0 read as hostile, 2 friendly);
+        // - the standing of who is under the aim: -90 below a relation of
+        //   -33 (red), 90 above 33 (blue), else 0 (white), and 0 with no
+        //   one (0x82457AE8, 0x822F0A70). The port knows enemies only:
+        //   -90 for them, 0 for the rest;
         // - x, y: only while she uses a seat's weapon, where it aims on
         //   the screen; nil on foot (the on-foot crosshair moves by
         //   `GuiReticlePositionChange`);
@@ -4936,6 +4968,15 @@ impl Thread {
         //   1.8 radians; nil without a weapon;
         // - the target's health and most, or -1 and -1.
         let values = reticle_values(s);
+        // (Only where there is a reticle to colour.)
+        let reticle_up = s.seated() && !s.seat_unarmed && s.reticle.is_some();
+        let standing = values[0].filter(|_| reticle_up);
+        if standing != self.told.seat_standing {
+            self.told.seat_standing = standing;
+            if let (Some(-90.0), Some((_, hp, most))) = (standing, s.target) {
+                eprintln!("hud: from her seat, an enemy under the aim ({hp}/{most}): reticle red");
+            }
+        }
         if self.told.reticle_values != Some(values) {
             self.told.reticle_values = Some(values);
             let v = |x: Option<f32>| x.map_or(Value::Nil, |x| Value::Number(x.into()));
@@ -5037,6 +5078,7 @@ impl Thread {
         if self.told.weapon != Some((s.weapon, holding, cannon, mg))
             || self.told.gun != gun
             || self.told.seat_gun != aboard.map(|g| g.template)
+            || self.told.seat_unarmed != s.seat_unarmed
             || self.told.homing_up != homing_up
             || self.told.laser_up != laser_up
         {
@@ -5047,6 +5089,7 @@ impl Thread {
             self.told.lasing = false;
             self.told.gun = gun;
             self.told.seat_gun = aboard.map(|g| g.template);
+            self.told.seat_unarmed = s.seat_unarmed;
             // The vehicle's gun by its own template's name; a tank's cannon
             // has none.
             if let Some(o) = self
@@ -5068,6 +5111,9 @@ impl Thread {
                     g.name, g.template
                 ),
                 None if cannon => eprintln!("hud: aboard, the gun box shows the cannon"),
+                None if s.seat_unarmed => {
+                    eprintln!("hud: aboard, her seat has no weapon: no reticle, no gun in the box");
+                }
                 None => {}
             }
             // The gun in her rifle's place shows as its `WeaponUI` says,
@@ -5087,7 +5133,7 @@ impl Thread {
                     }
                     // Not aboard with the vehicle's gun up (play of
                     // 2026-12-24: the log named her rifle there).
-                    if !mg && !cannon {
+                    if !mg && !cannon && !s.seat_unarmed {
                         eprintln!(
                             "hud: the gun box shows {name} (icon {:08x}, reticle {:08x}, crosshair {})",
                             ui.icon, ui.reticle, ui.crosshair
@@ -5163,26 +5209,40 @@ impl Thread {
             // health type: that bar shows only on a target. The crosshair
             // for every gun but the cannon (inferred, as the textures are:
             // the tank's none is its own template's).
-            let t = table(
-                lua,
-                [
-                    ("uNewCurrentGun", Value::String(lua.create_string(&icon)?)),
-                    ("uNewCurrentGunGuid", guid_value(guid)),
-                    (
-                        "sReticleType",
-                        Value::String(lua.create_string(reticle_type(
-                            homing_up,
-                            laser_up,
-                            ui_kind.map(|k| k.0),
-                        ))?),
-                    ),
-                    (
-                        "uReticleTexture",
-                        Value::String(lua.create_string(&reticle)?),
-                    ),
-                    ("bReticleCrosshair", Value::Boolean(crosshair)),
-                ],
-            )?;
+            // In a seat with no weapon the 360 tells of none: the icon 0,
+            // a number, which the gun box takes for no weapon, and the type
+            // `None`, which hides the reticle (0x8234F458).
+            let t = if s.seat_unarmed {
+                let none = Value::String(lua.create_string("None")?);
+                table(
+                    lua,
+                    [
+                        ("uNewCurrentGun", Value::Integer(0)),
+                        ("sReticleType", none),
+                    ],
+                )?
+            } else {
+                table(
+                    lua,
+                    [
+                        ("uNewCurrentGun", Value::String(lua.create_string(&icon)?)),
+                        ("uNewCurrentGunGuid", guid_value(guid)),
+                        (
+                            "sReticleType",
+                            Value::String(lua.create_string(reticle_type(
+                                homing_up,
+                                laser_up,
+                                ui_kind.map(|k| k.0),
+                            ))?),
+                        ),
+                        (
+                            "uReticleTexture",
+                            Value::String(lua.create_string(&reticle)?),
+                        ),
+                        ("bReticleCrosshair", Value::Boolean(crosshair)),
+                    ],
+                )?
+            };
             // The lock-on frame's size, as wide as the launcher's cone.
             let cone = match seat_gun {
                 Some((g, _)) => g.cone,
@@ -5195,7 +5255,8 @@ impl Thread {
             }
             // The target-health bar's shape, sent with the record's other
             // fields (360 0x8234F458).
-            if let (Value::Table(t), Some((_, health))) = (&t, ui_kind) {
+            if let (Value::Table(t), Some((_, health))) = (&t, ui_kind.filter(|_| !s.seat_unarmed))
+            {
                 t.raw_set("sReticleHealthType", health_type(health))?;
             }
             fire(lua, "GuiWeaponEquippedUpdate", t)?;
@@ -5245,7 +5306,7 @@ impl Thread {
             )?;
             fire(lua, "GuiShowAmmoCounter", t)?;
         }
-        let ammo = ammo(
+        let mut ammo = ammo(
             s.weapon,
             s.fired,
             s.picked,
@@ -5254,6 +5315,10 @@ impl Thread {
             seat_gun.map(|(g, _)| g.left).or(s.cannon.map(|c| c.0)),
             s.grenades,
         );
+        // No weapon in her seat: no numbers (-1 each, 0x8234D030).
+        if s.seat_unarmed {
+            ammo[..3].fill(-1);
+        }
         if self.told.ammo != Some(ammo) {
             self.told.ammo = Some(ammo);
             let names = [
@@ -8506,7 +8571,7 @@ mod tests {
     }
 
     /// A HUD with no game data: an empty archive, and no scripts.
-    fn bare_hud() -> Thread {
+    pub(super) fn bare_hud() -> Thread {
         // A header alone: no types, blocks, assets or paths.
         let end = 0x48u32.to_le_bytes();
         let zero = 0u32.to_le_bytes();
@@ -8993,6 +9058,14 @@ mod tests {
     #[test]
     fn the_gun_box_shows_the_vehicles_weapon_aboard_and_hers_after() {
         let heli = crate::combat::tests::gunship(0.0);
+        // Two guns coupled to fire together: their clips added up
+        // (0x8234D030).
+        let mut pair = crate::combat::tests::gunship(0.0);
+        pair.spec.armed[0].nodes = vec![Some(0)];
+        let mut other = pair.spec.armed[0].clone();
+        other.nodes = vec![Some(1)];
+        pair.spec.armed.push(other);
+        assert_eq!(seat_gun(&pair, 0, 0).map(|g| g.left), Some(600));
         let own = m2_engine::weapons::GunUi {
             icon: 0x30,
             reticle: 0x31,
@@ -9045,7 +9118,7 @@ mod tests {
         // Three rockets fired leave 13 of the 16 (0x8234D030).
         let mut used = crate::combat::tests::gunship(0.0);
         let launcher = used.spec.armed[1].clone();
-        assert!((0..3).all(|_| used.take_round(&launcher)));
+        assert!((0..3).all(|_| used.take_round(&launcher, 0)));
         assert_eq!(seat_gun(&used, 0, 1).map(|g| g.left), Some(13));
         assert_eq!(
             shown(state(mg.clone(), true), CANNON_GUID),
@@ -10113,16 +10186,196 @@ mod paint_tests {
         // A civilian keeps the default profile (75) but starts at 100:
         // full reads full, half reads half.
         let mut civilian = person(None);
-        assert_eq!(target_health(&civilian), (0, 100, 100));
+        assert_eq!(target_health(&civilian, false), (0, 100, 100));
         civilian.hp = 50.0;
-        assert_eq!(target_health(&civilian), (0, 50, 100));
+        assert_eq!(target_health(&civilian, false), (0, 50, 100));
         // A soldier placed with their template's health, turned on her.
         let mut soldier = person(Some(1));
         soldier.hp = soldier.ai.health;
         soldier.most_hp = soldier.ai.health;
         soldier.alert = true;
         let most = soldier.ai.health.round() as i32;
-        assert_eq!(target_health(&soldier), (-1, most, most));
+        assert_eq!(target_health(&soldier, false), (-1, most, most));
+        // One of a hostile army who has not seen her yet; not a civilian.
+        soldier.alert = false;
+        assert_eq!(target_health(&soldier, false).0, 0);
+        assert_eq!(target_health(&soldier, true).0, -1);
+        assert_eq!(target_health(&civilian, true).0, 0);
+    }
+
+    /// Playtest item 32: from a vehicle's seat too, a soldier under the
+    /// crosshair is told, seen past her own vehicle, and turns the reticle
+    /// red.
+    #[test]
+    fn a_soldier_under_the_crosshair_is_told_from_a_vehicles_seat() {
+        use crate::npc::{Brain, Npc};
+        let index = m2_engine::world::WorldIndex::default();
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let mut soldier = Npc::new(
+            0,
+            &crate::npc::tests::rig(),
+            Vec3::new(0.0, 1.0, 30.0),
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(1),
+        );
+        soldier.landed = true;
+        soldier.alert = true;
+        let chest = soldier.chest();
+        scene.people.npcs.push(soldier);
+        // Her vehicle stands in the crosshair's line, as it does from a
+        // gunner's seat.
+        let mut heli = crate::combat::tests::gunship(0.0);
+        let ahead = Vec3::new(0.0, 0.0, 4.0);
+        heli.id = Some(world.physics.add_vehicle(&heli.spec, ahead, 0.0));
+        world.physics.step(1.0 / 60.0);
+        scene.vehicles.push(heli);
+        scene.world = Some(world);
+        let carried = crate::combat::tests::gun(9, 30, false);
+        let mut game = crate::mounted_gun_check::game(scene, &carried);
+        let p = game.scene.player.as_mut().unwrap();
+        p.aim_crosshair_at(chest);
+        let on_foot = HudState::of(&mut game);
+        assert_eq!(on_foot.target, None, "the vehicle hides him on foot");
+        let p = game.scene.player.as_mut().unwrap();
+        p.driving = Some(0);
+        p.seated = true;
+        p.aim_crosshair_at(chest);
+        let seat = HudState::of(&mut game);
+        assert!(seat.in_vehicle && !seat.seat_unarmed);
+        assert_eq!(seat.target.map(|t| t.0), Some(-1));
+        assert_eq!(super::reticle_values(&seat)[0], Some(-90.0));
+        // Of a hostile army he is one before he has noticed her; of
+        // another he is not.
+        game.scene.people.npcs[0].alert = false;
+        for (faction, kind) in [("Vza", -1), ("Oil", 0)] {
+            game.scene.people.npcs[0].faction = Some(faction);
+            let seen = HudState::of(&mut game).target.map(|t| t.0);
+            assert_eq!(seen, Some(kind), "{faction}");
+        }
+    }
+
+    /// Playtest item 50: the reticle's lines take their middle from
+    /// `Gui.GetReticlePosition` as `GuiReticleUpdate` is heard, its dot
+    /// from `GuiReticlePositionChange`: both are told of every move, also
+    /// when nothing else changes (an empty gun's spread stands still).
+    #[test]
+    fn the_reticles_lines_move_with_its_dot_when_the_gun_is_empty() {
+        let mut hud = super::tests::bare_hud();
+        hud.mission
+            .run(
+                "MrxGuiInterface = {_GetWidgetsForPlayers = function() return {} end} \
+                 MrxGuiBase = {ProcessEventImmediate = function(e) \
+                 if e.EventType == 'GuiReticlePositionChange' then dot = {e.nX, e.nY} end end} \
+                 Event.__m2_fire = function(kind) \
+                 if kind == 'GuiReticleUpdate' then lines = {Gui.GetReticlePosition()}; \
+                 told = (told or 0) + 1 end \
+                 return 1 end",
+                "listen",
+            )
+            .unwrap();
+        let empty = |at| HudState {
+            dt: 0.1,
+            reticle: Some(at),
+            spread: Some(0.05),
+            rifle: Rounds { clip: 0, stored: 0 },
+            rifle_clip: 30,
+            ..HudState::default()
+        };
+        let read = |hud: &Thread| {
+            let g = hud.mission.lua().globals();
+            let at = |k: &str| g.get::<Vec<f32>>(k).unwrap();
+            (at("dot"), at("lines"), g.get::<u32>("told").unwrap())
+        };
+        for (k, at) in (1..).zip([[0.0, 1.0], [0.0, 0.25], [0.1, 0.2]]) {
+            hud.feed(&empty(at)).unwrap();
+            let (dot, lines, told) = read(&hud);
+            assert_eq!((dot, told), (at.to_vec(), k));
+            assert_eq!(lines, at.to_vec(), "the lines stay with the dot");
+        }
+        // Standing still, nothing is told again.
+        hud.feed(&empty([0.1, 0.2])).unwrap();
+        assert_eq!(read(&hud).2, 3);
+    }
+
+    /// The log says the reticle turned red from a seat only where there is
+    /// one: not in a seat with no weapon.
+    #[test]
+    fn no_red_reticle_is_logged_for_a_seat_without_a_weapon() {
+        let mut hud = super::tests::bare_hud();
+        hud.mission
+            .run(
+                "MrxGuiInterface = {_GetWidgetsForPlayers = function() return {} end} \
+                 MrxGuiBase = {ProcessEventImmediate = function() end}",
+                "listen",
+            )
+            .unwrap();
+        let mut standing = |seat_unarmed, reticle| {
+            let s = HudState {
+                dt: 0.1,
+                in_vehicle: true,
+                seat_unarmed,
+                reticle,
+                target: Some((-1, 75, 75)),
+                ..HudState::default()
+            };
+            hud.feed(&s).unwrap();
+            hud.told.seat_standing
+        };
+        assert_eq!(standing(true, Some([0.0; 2])), None, "no weapon");
+        assert_eq!(standing(false, Some([0.0; 2])), Some(-90.0));
+        assert_eq!(standing(false, None), None, "no reticle");
+    }
+
+    /// Playtest item 31: a seat with no weapon (a gun jeep's driver's) is
+    /// told of as the 360 does: no gun, no reticle, no rounds
+    /// (0x8234F458, 0x8234D030). The gunner's seat and getting out bring
+    /// them back.
+    #[test]
+    fn a_seat_without_a_weapon_shows_no_reticle_and_no_rounds() {
+        let mut hud = super::tests::bare_hud();
+        hud.mission
+            .run(
+                "Event.__m2_fire = function(kind, t) \
+                 if kind == 'GuiWeaponEquippedUpdate' and t.uNewCurrentGun then \
+                 seen = type(t.uNewCurrentGun) .. ' ' .. t.sReticleType end \
+                 if kind == 'GuiAmmoUpdate' then rounds = {t.PrimaryClipSize, \
+                 t.PrimaryCurrentAmmo, t.PrimaryStoredAmmo} end \
+                 return 1 end",
+                "listen",
+            )
+            .unwrap();
+        let mut shown = |s: &HudState| {
+            hud.feed_guns(s).unwrap();
+            let g = hud.mission.lua().globals();
+            let seen: String = g.get("seen").unwrap();
+            (seen, g.get::<Vec<i64>>("rounds").unwrap())
+        };
+        let on_foot = HudState {
+            rifle: Rounds::of(120, 30),
+            rifle_clip: 30,
+            ..HudState::default()
+        };
+        let driver = HudState {
+            in_vehicle: true,
+            seat_unarmed: true,
+            ..on_foot.clone()
+        };
+        let heli = crate::combat::tests::gunship(0.0);
+        let gunner = HudState {
+            seat_unarmed: false,
+            seat_gun: seat_gun(&heli, 0, 0),
+            ..driver.clone()
+        };
+        let normal = "string Normal".to_owned();
+        let none = ("number None".to_owned(), vec![-1, -1, -1]);
+        assert_eq!(shown(&on_foot), (normal.clone(), vec![30, 30, 90]));
+        assert_eq!(shown(&driver), none);
+        assert_eq!(shown(&gunner), (normal.clone(), vec![0, 300, -1]));
+        assert_eq!(shown(&driver), none);
+        assert_eq!(shown(&on_foot), (normal, vec![30, 30, 90]));
     }
 
     fn frame(log: &[&str]) -> Output {

@@ -723,15 +723,22 @@ pub fn gravity_scales(db: &Layer<'_>) -> HashMap<u32, f32> {
         .collect()
 }
 
-/// Each template's `ModifierKey` (its field of that name, a name hash:
-/// `PropFragile`, `Prop`, `Fence`, `Shack`, `Car`, `Tank`, ...), by id:
-/// the damage table's row for what its objects take of each kind of
-/// damage (on 1,083 templates).
+/// Each template's `ModifierKey` for its whole (its field of that name, a
+/// name hash: `PropFragile`, `Prop`, `Fence`, `Shack`, `Car`, `Tank`,
+/// ...), by id: the damage table's row for what its objects take of each
+/// kind of damage.
+///
+/// A template may have several records: one naming no node, the whole's,
+/// and one for each part with a row of its own (a building's lamps,
+/// [`crate::vehicle_damage::PartHealths::keys`]), in any order. From the
+/// 360 code: 0x82398BF8 sorts an object's records by node, the one naming
+/// none kept as the whole's, and 0x82398B18 gives that one for a part with
+/// none of its own or above it. A template with only its parts' records has
+/// no row, and is not here.
 pub fn modifier_keys(db: &Layer<'_>) -> HashMap<u32, u32> {
     let t = Table::new(db, "ModifierKey");
-    let field = name_hash("ModifierKey");
     t.templates()
-        .filter_map(|id| Some((id, t.word(t.of_template(id).first()?, field)?)))
+        .filter_map(|id| Some((id, crate::tuning::whole_key(&t, id)?)))
         .collect()
 }
 
@@ -1052,6 +1059,67 @@ pub fn explosions(db: &Layer<'_>) -> HashMap<u32, Explosion> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A template's row is its record that names no node, wherever it
+    /// stands among its parts' own; a template with only its parts' has
+    /// none. An Allied or Chinese guard tower's comes after those of its
+    /// two small parts, and is `Building`.
+    #[test]
+    fn a_templates_row_is_the_whole_ones_not_its_lamps() {
+        use m2_assets::layer::{Component, Field};
+        const LAMP: u32 = 0x77;
+        const OTHER: u32 = 0x78;
+        let [building, fragile, car] = ["Building", "PropFragile", "Car"].map(name_hash);
+        let records = [
+            [1, 10, LAMP, fragile],
+            [1, 10, 0, building],
+            [1, 11, 0, building],
+            [1, 11, LAMP, fragile],
+            [1, 12, LAMP, car],
+            [1, 13, LAMP, fragile],
+            [1, 13, OTHER, fragile],
+            [1, 13, 0, building],
+        ];
+        let data = records.concat();
+        let data: Vec<u8> = data.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let field = |(name, offset): (&str, u16)| Field {
+            ty: 5,
+            name_hash: name_hash(name),
+            unk_0x08: 0,
+            offset,
+            bit_shift: 0,
+            bit_width: 0,
+        };
+        let component = |name, count, fields: Vec<(&str, u16)>, data| Component {
+            name,
+            hash: name_hash(name),
+            version: 1,
+            count,
+            flags: 0,
+            record_size: 8,
+            fields: fields.into_iter().map(field).collect(),
+            data,
+            grouped: true,
+        };
+        let keys = modifier_keys(&Layer {
+            header: [0, 0],
+            enums: &[],
+            components: vec![component(
+                "ModifierKey",
+                8,
+                vec![("Name", 0), ("ModifierKey", 4)],
+                &data,
+            )],
+            flgt: 0,
+            flags: &[],
+            uniq: &[],
+        });
+        let of = |id| keys.get(&id).copied();
+        assert_eq!(of(10), Some(building), "its lamp's record comes first");
+        assert_eq!(of(11), Some(building));
+        assert_eq!(of(12), None);
+        assert_eq!(of(13), Some(building), "a guard tower");
+    }
 
     /// A point beside a blast is pushed out and up by `MaxForce` times
     /// the falloff, held to 10 m/s across the ground (0x8215C840).

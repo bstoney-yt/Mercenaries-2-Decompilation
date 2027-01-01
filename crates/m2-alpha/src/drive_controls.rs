@@ -487,6 +487,7 @@ mod tests {
                         throttle: a.ahead,
                         steer: a.steer,
                         brake: false,
+                        foot_brake: 0.0,
                         parked: false,
                     },
                 );

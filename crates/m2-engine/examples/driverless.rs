@@ -121,7 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ),
             );
             // The 360's coast, worked out as a point mass from the code
-            // (0x821A0528's drag at throttle 0 through 0x8219CAE8, the
+            // (0x821A0528's drag at throttle 0 through 0x8219C518, the
             // engine's speed by 0x8219E678 over the template radius,
             // each axle's rolling push 0x8219FB08): `expected_coast`.
             let want = expected_coast(&spec);
@@ -222,6 +222,9 @@ fn start(spec: &VehicleSpec, lift: f32) -> (Physics, VehicleId) {
 /// the let-go and each second after, and its gear each second.
 fn coast(spec: &VehicleSpec, after: VehicleControls) -> (Vec<f32>, Vec<usize>) {
     let (mut p, id) = start(spec, 0.0);
+    // The player drives it, then gets out: the 360 pushes a car with no
+    // player aboard another way (0x8219EDA0).
+    p.set_player_aboard(id, true);
     let mut t = 0.0;
     while p.vehicle_speed(id) < LET_GO && t < 30.0 {
         p.drive(
@@ -234,6 +237,7 @@ fn coast(spec: &VehicleSpec, after: VehicleControls) -> (Vec<f32>, Vec<usize>) {
         p.step(DT);
         t += DT;
     }
+    p.set_player_aboard(id, false);
     let mut out = vec![p.vehicle_speed(id)];
     let mut gears = Vec::new();
     for sec in 0..10 {
@@ -263,8 +267,8 @@ fn coast(spec: &VehicleSpec, after: VehicleControls) -> (Vec<f32>, Vec<usize>) {
 /// The 360 code's coast from [`LET_GO`] m/s on the flat with every input
 /// 0, as a point mass of the template's `Mass`: the engine's drag at
 /// throttle 0 (0x821A0528, [`m2_engine::tuning::EngineTuning::step`]) in
-/// its gear, through the drive (0x8219CAE8: twice the drive over the
-/// rear radius, the shares summing to 2), the engine turning at twice
+/// its gear, on its body as a car no player is aboard has it (0x8219C518:
+/// 0.025 m/s² a newton-metre, whatever the gear), the engine turning at twice
 /// its wheels' rpm (0x8219E678, shares summing to 2, over the template
 /// radius), with each axle's rolling push, mass x coefficient x speed
 /// up to 1 m/s, 3x at a standstill easing to 1x at `LowSpeedLimit`
@@ -288,8 +292,7 @@ fn expected_coast(spec: &VehicleSpec) -> Vec<f32> {
     for i in 1..=6000 {
         let rpm = 2.0 * v / e.radius * 60.0 / std::f32::consts::TAU;
         let torque = e.step(&mut gb, dt, 0.0, rpm, false);
-        let drive = e.ratio(gb.gear).abs() * torque;
-        let engine = 2.0 * drive / e.radius;
+        let engine = 0.025 * mass * torque;
         let rolling: f32 = [true, false]
             .into_iter()
             .map(|front| tyres.slowing(front, v, 0.0, 0.0, 0.0, 0.0) * mass * v.min(1.0))

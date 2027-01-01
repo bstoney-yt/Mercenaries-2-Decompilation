@@ -236,6 +236,29 @@ impl Swing {
     }
 }
 
+/// Whether the door on node `bone` is gone, so that there is none to open
+/// or shut (0x8229DD28): of the nodes under it none is shown, or with none
+/// under it, it is hidden itself. `parents` and `hidden` are the model's
+/// nodes'. A door torn off hides the panels under its bone and never the
+/// bone: of the 360 data's 227 door bones with nodes under them, no state
+/// switches one.
+pub fn gone(bone: usize, parents: &[Option<u16>], hidden: &[bool]) -> bool {
+    let shown = |i: usize| !hidden.get(i).copied().unwrap_or(false);
+    let up = |i: &usize| Some(usize::from((*parents.get(*i)?)?));
+    let mut under = (0..parents.len())
+        .filter(|&i| i != bone)
+        .filter(|&i| {
+            std::iter::successors(Some(i), up)
+                .take(parents.len())
+                .any(|a| a == bone)
+        })
+        .peekable();
+    if under.peek().is_none() {
+        return !shown(bone);
+    }
+    !under.any(shown)
+}
+
 /// The node's local transform swung `angle` radians: about the door's axis
 /// in the node's own frame.
 pub fn swung(rest: Mat4, door: &Door, angle: f32) -> Mat4 {
@@ -486,6 +509,20 @@ mod tests {
         // Without one: out at once after her clip.
         assert_eq!(Step::exit(None), Step::Exit { door: false });
         assert_eq!(Step::Exit { door: false }.next(None), None);
+    }
+
+    /// A door bone (1) with a whole and a dented panel under it, one shown at
+    /// a time; the bone is never hidden. With both hidden she opens nothing,
+    /// getting in or out.
+    #[test]
+    fn a_door_torn_off_is_no_door_to_open() {
+        let parents = [None, Some(0), Some(1), Some(1), Some(0)];
+        assert!(!gone(1, &parents, &[false, false, false, true, false]));
+        assert!(!gone(1, &parents, &[false, false, true, false, false]));
+        assert!(gone(1, &parents, &[false, false, true, true, false]));
+        // With no node under it, by itself.
+        assert!(!gone(4, &parents, &[false; 5]));
+        assert!(gone(4, &parents, &[false, false, false, false, true]));
     }
 
     #[test]

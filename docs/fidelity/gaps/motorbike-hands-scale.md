@@ -21,7 +21,7 @@ drawn one. In ours nothing steers by it.
 | The driver's seat takes the +0x84 of the car's first wheel that steers, for an animation set of class A14A4912 | 0x822A6538 | Recovered code |
 | It holds the seat's `SteerSweep` clip at (that + 45°) / 90°, held to 45° either way | 0x8229BC50 | Recovered code |
 | The bones take the same +0x84, sign turned: for each wheel one node is placed, one turned by it if the wheel steers, one spun | `CarPhysTrack` update 0x824157E0, apply 0x82415908 | Recovered code; the sign turn also seen in Xenia |
-| Which axis that node turns about | the apply is partly unreadable in our listing | Unknown |
+| Which axis that node turns about | read since: its own y axis, [torn-doors-broken-lamps-and-bars.md](torn-doors-broken-lamps-and-bars.md) | Inferred |
 | What reads `SteerMaxVisualAngle` (`_CarPhysicsV2` +0x008) | nothing in the chain above | Unknown |
 
 Measured in Xenia, 2026-12-26, one Chopper in one place, 7 rides and 4 standing
@@ -110,9 +110,8 @@ here. One known part: the original's stick is followed over some steps first
   between standing and about 21, or over 70. The rule there is the code's; that
   ours agrees with the original there is **inferred**. So it is on other bikes'
   records, and braking and coasting, which were not compared.
-- The axis. Ours turns the fork about the vertical through the axle. Whether the
-  original's is raked, which would also change how far the bars look to tip, is
-  not known. A picture from behind could still differ for that reason.
+- The axis: since corrected, with the bars themselves
+  ([torn-doors-broken-lamps-and-bars.md](torn-doors-broken-lamps-and-bars.md)).
 - Other people's bikes: their bars go by it too, as the original's bone track
   does for any driver. They sit in `Idle` as before.
 

@@ -107,23 +107,18 @@ impl Makeup {
     }
 
     /// What blasts doing `damage` of kind `kind` each (a `DamageKey`'s
-    /// name hash; 0 taken in full) do to template `t`'s objects, all
-    /// told: each as much as its `ModifierKey` row of the damage table
-    /// takes of that kind (none without a row).
+    /// name hash; 0 for none) do to template `t`'s objects, all told: each
+    /// as much as its `ModifierKey` row of the damage table takes of that
+    /// kind, as [`crate::destruct::Destruction::blast`] deals it.
     pub fn blasted(templates: &Templates, t: u32, blasts: &[(f32, u32)]) -> f32 {
-        let row = templates.modifiers.get(&t).copied();
-        blasts
-            .iter()
-            .map(|&(damage, kind)| {
-                let scale = match kind {
-                    0 => 1.0,
-                    _ => row
-                        .zip(templates.damage.as_ref())
-                        .and_then(|(r, d)| d.scale(r, kind))
-                        .unwrap_or(0.0),
-                };
-                damage * scale
-            })
+        let row = templates.modifiers.get(&t).copied().unwrap_or(0);
+        let scale = |kind| match templates.damage.as_ref() {
+            Some(table) => table.cell(row, kind),
+            // No table read: all of a blast of no kind.
+            None => f32::from(u8::from(kind == 0)),
+        };
+        (blasts.iter())
+            .map(|&(damage, kind)| damage * scale(kind))
             .sum()
     }
 
