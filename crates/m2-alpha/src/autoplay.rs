@@ -452,9 +452,16 @@ const RIDE_NEAR: f32 = 40.0;
 /// One of the scripts' vehicles she hasn't driven is taken from this far,
 /// metres: they brought it for her.
 const RIDE_FRESH: f32 = 150.0;
-/// For an outpost or a person further than [`RIDE_FOR`], she sets out for
-/// an empty vehicle no farther than this share of the way there (invented:
-/// 150 m back for a place 160 m off saves nothing).
+/// An outpost no further than this (metres, across the ground; invented) is
+/// walked to. ChiCon050's is 655 m off: on foot she was there in 74 s. In the
+/// client's own truck she ran its soldiers over, who then fought her, or left
+/// it by the flag, where a grenade set it off beside her
+/// (`docs/autoplay-long-walks.md`).
+const OUTPOST_ON_FOOT: f32 = 1000.0;
+/// For an outpost further than [`OUTPOST_ON_FOOT`] or a person further than
+/// [`RIDE_FOR`], she sets out for an empty vehicle no farther than this share
+/// of the way there (invented: 150 m back for a place 160 m off saves
+/// nothing).
 const RIDE_SHARE: f32 = 0.5;
 /// A vehicle coming the other way within this far ahead (metres) and this
 /// far either side of her line (metres) has her swerve this far to the
@@ -3147,7 +3154,7 @@ impl Autoplay {
             }
             // Far off, driven there (PirCon052 on the 12-28 nightly: on foot
             // for 23 minutes, an empty jeep 27 m from where she set out).
-            if let Some(i) = self.ride_for(game, here, m.at, &live) {
+            if let Some(i) = self.ride_for(game, here, m.at, OUTPOST_ON_FOOT, &live) {
                 return Some(board_for(i, &vehicles[i].spec.label, &m.name, d));
             }
             return Some((
@@ -3460,7 +3467,7 @@ impl Autoplay {
                 // Far off, driven there; from the vehicle she gets out
                 // close to them ([`Self::at_target_driving`]).
                 let at = npcs[i].character.position;
-                if let Some(j) = self.ride_for(game, here, at, &live) {
+                if let Some(j) = self.ride_for(game, here, at, RIDE_FOR, &live) {
                     let d = at.distance(here);
                     return Some(board_for(j, &vehicles[j].spec.label, &m.name, d));
                 }
@@ -3922,7 +3929,7 @@ impl Autoplay {
     fn to_nobody_yet(&self, game: &Game, here: Vec3, m: &Mark, live: &[&Mark]) -> (Goal, String) {
         let vehicles = &game.scene.vehicles;
         let d = m.at.distance(here);
-        if let Some(i) = self.ride_for(game, here, m.at, live) {
+        if let Some(i) = self.ride_for(game, here, m.at, RIDE_FOR, live) {
             return board_for(i, &vehicles[i].spec.label, &m.name, d);
         }
         (
@@ -4003,20 +4010,27 @@ impl Autoplay {
     }
 
     /// On foot, the vehicle to take to an outpost or a person at `at`:
-    /// farther than [`RIDE_FOR`], the nearest empty one she may ride within
+    /// farther than `beyond`, the nearest empty one she may ride within
     /// [`RIDE_FRESH`] of her and [`RIDE_SHARE`] of the way there; the one
     /// she has set out for while it stays close. Only an empty one: these
     /// goals took none before, and running after each car that passes on a
     /// long way would keep her from it. Not from inside the scripts'
     /// bounds to outside them.
-    fn ride_for(&self, game: &Game, here: Vec3, at: Vec3, live: &[&Mark]) -> Option<usize> {
+    fn ride_for(
+        &self,
+        game: &Game,
+        here: Vec3,
+        at: Vec3,
+        beyond: f32,
+        live: &[&Mark],
+    ) -> Option<usize> {
         let p = game.scene.player.as_ref()?;
         // Across the ground, as she drives: got out below someone on a
         // rooftop she doesn't get in again.
         let far = at.with_y(0.0).distance(here.with_y(0.0));
         if p.driving.is_some()
             || game.combat.manned.is_some()
-            || far <= RIDE_FOR
+            || far <= beyond
             || !within(&self.keep, at)
         {
             return None;
@@ -11156,10 +11170,14 @@ mod tests {
         // Kept to, once she has set out for it.
         let set_out: With<'_> = &|_, a| a.goal = Some(Goal::Board(0));
         assert_eq!(goal(1600.0, &[90.0, 27.0], set_out), Some(Goal::Board(0)));
-        // A short walk stays one, and so does one that going back for the
-        // vehicle would hardly shorten.
-        assert!(walks(&goal(RIDE_FOR - 5.0, &[10.0], as_is)));
-        assert!(walks(&goal(RIDE_FOR + 40.0, &[100.0], as_is)));
+        assert_eq!(
+            goal(OUTPOST_ON_FOOT + 5.0, &[27.0], as_is),
+            Some(Goal::Board(0))
+        );
+        // Up to that far it stays a walk, a car right by her or not
+        // (ChiCon050 on the 12-30 and 12-31 nightlies: 655 m).
+        assert!(walks(&goal(OUTPOST_ON_FOOT - 5.0, &[10.0], as_is)));
+        assert!(walks(&goal(655.0, &[45.0], as_is)));
         // None to be had: too far off, crewed, wrecked, a boat, or one that
         // got her nowhere before.
         assert!(walks(&goal(1600.0, &[], as_is)));
@@ -11227,6 +11245,14 @@ mod tests {
         };
         assert_eq!(shot(3000.0), Some(Goal::Board(0)));
         assert_eq!(shot(RIDE_FOR - 5.0), Some(Goal::Shoot(0)));
+        // An outpost's longer walk is not a person's.
+        assert_eq!(shot(655.0), Some(Goal::Board(0)));
+        // Going back for the vehicle would hardly shorten this one.
+        let mut game = game_with(RIDE_FOR + 40.0);
+        game.scene.vehicles[0] = an_empty_car(0x82, Vec3::X * 100.0);
+        let (mut auto, marks) = (Autoplay::default(), [a_mark("destroy", RIDE_FOR + 40.0)]);
+        auto.step(&mut game, &marks, &[], &[], 1.0 / 60.0);
+        assert_eq!(auto.goal, Some(Goal::Shoot(0)));
 
         // Nobody there yet: the same.
         let nobody = |off: f32| {
