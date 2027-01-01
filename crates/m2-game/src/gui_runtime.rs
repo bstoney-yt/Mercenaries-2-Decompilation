@@ -898,6 +898,8 @@ impl Screen {
                 push(out, &format!("[{key}]"));
             } else if let Some(glyph) = button_glyph(id).filter(|_| parts.len() == 1) {
                 push(out, glyph.encode_utf8(&mut [0; 4]));
+            } else if let Some(icon) = font_icon(id).filter(|_| parts.len() == 1) {
+                push(out, icon.encode_utf8(&mut [0; 4]));
             } else if let Some(key) = self
                 .key_names
                 .get(&id.to_ascii_lowercase())
@@ -1209,6 +1211,20 @@ pub struct TextSpan {
     pub icon: Option<String>,
 }
 
+impl TextSpan {
+    /// The span's colour and alpha in a widget whose own are `own`. Its
+    /// colour leaves the widget's alpha as it is, but for [`NEUTRAL`]'s,
+    /// which is no more opaque than its shade.
+    pub fn rgba(&self, own: [f32; 4]) -> [f32; 4] {
+        let alpha = match self.colour {
+            Some(NEUTRAL) => own[3].min(NEUTRAL[0]),
+            _ => own[3],
+        };
+        let [r, g, b] = self.colour.unwrap_or([own[0], own[1], own[2]]);
+        [r, g, b, alpha]
+    }
+}
+
 /// Wrapped spans cut at their new lines: each line's spans, each keeping
 /// the colour it had (an empty line has none).
 fn span_lines(spans: Vec<TextSpan>) -> Vec<Vec<TextSpan>> {
@@ -1375,9 +1391,19 @@ fn colour_name(word: &str) -> Option<[f32; 3]> {
         // gives them in hex beside the words (FFC800, 33CC99).
         "objt" => rgb(0xff, 0xc8, 0x00),
         "2ndobjt" => rgb(0x33, 0xcc, 0x99),
+        "neut" => NEUTRAL,
         _ => return None,
     })
 }
+
+/// `[neut]`, the colour of a prompt that cannot be taken yet (the oil
+/// tank's with no pilot to fetch it): red, green and blue, and the most
+/// opaque it is drawn ([`TextSpan::rgba`]). From the 360 code: the parser
+/// (0x8238D2B8) gives the word its own colour token, the glyph builder
+/// (0x8238C358) makes that the draw's fifth colour, and the draw
+/// (0x8238DE68) gives it 0.6 (0x82B7D82C) for each of the three and for
+/// the alpha, or the widget's own alpha where that is less.
+const NEUTRAL: [f32; 3] = [0.6; 3];
 
 /// The button page's glyphs below U+E01C that [`button_glyph`] gives no
 /// word: U+E00C is an empty black disc and U+E00F is not on the page (the
@@ -1452,6 +1478,35 @@ pub fn button_glyph(word: &str) -> Option<char> {
     })
 }
 
+/// The character of the HUD fonts' symbol page a word stands for, one
+/// inline icon of the text (`[cash] $25.0 K`, a contract's reward line).
+///
+/// From the 360 code: the text code reads a bracketed word by its name
+/// hash (0x8238D2B8, against which all fifteen here were checked) and
+/// swaps it for one character (0x8238EA80, called by 0x8238B390), these
+/// for U+F100 to U+F10E. Not checked: that the PC's fonts draw the same
+/// pictures there. They have symbols at U+F1xx (`m2_assets::font`).
+fn font_icon(word: &str) -> Option<char> {
+    Some(match word.to_ascii_lowercase().as_str() {
+        "vehboat" => '\u{f100}',
+        "vehmheavy" => '\u{f101}',
+        "vehheli" => '\u{f102}',
+        "supply" => '\u{f103}',
+        "vehmlight" => '\u{f104}',
+        "indent" => '\u{f105}',
+        "cash" => '\u{f106}',
+        "contract" => '\u{f107}',
+        "airstrike" => '\u{f108}',
+        "vehcivilian" => '\u{f109}',
+        "fuel" => '\u{f10a}',
+        "fuelsilo" => '\u{f10b}',
+        "check0" => '\u{f10c}',
+        "check1" => '\u{f10d}',
+        "shop" => '\u{f10e}',
+        _ => return None,
+    })
+}
+
 /// The pad picture a control word stands for while an Xbox pad plays
 /// ([`Screen::set_pad`]): one of the console's button textures vz.wad
 /// keeps (`button_a`, `button_trigger_r`...), drawn inline as the
@@ -1508,14 +1563,15 @@ pub fn pad_picture(word: &str) -> Option<&'static str> {
 }
 
 /// Whether `word` is a token the text draw shows as a picture: a flag, an
-/// objective icon or a button.
+/// objective icon, a symbol or a button.
 pub(crate) fn is_picture(word: &str) -> bool {
     is_plain_picture(word) || pad_picture(word).is_some() || button_glyph(word).is_some()
 }
 
-/// Whether `word` is a flag or an objective icon, which stand for no key.
+/// Whether `word` is a flag, an objective icon or a symbol, which stand
+/// for no key.
 pub(crate) fn is_plain_picture(word: &str) -> bool {
-    inline_icon(word).is_some()
+    inline_icon(word).is_some() || font_icon(word).is_some()
 }
 
 /// The texture an inline icon word stands for (`MrxUtil.tInlineIcons`:
@@ -3829,6 +3885,57 @@ mod tests {
             "{spans:?}"
         );
         assert_eq!(s.display_text("Faction: [flagpmc] PMC"), "Faction:  PMC");
+    }
+
+    /// Playtest item 23: the reward line read `[cash] $25.0 K`.
+    #[test]
+    fn symbol_words_are_the_fonts_symbols() {
+        let s = Screen::default();
+        assert_eq!(s.display_text("[cash] $25.0 K"), "\u{f106} $25.0 K");
+        assert_eq!(s.display_text("[fuel] 50"), "\u{f10a} 50");
+        assert_eq!(s.display_text("[Cash]"), "\u{f106}");
+        // Each a symbol of its own, U+F100 to U+F10E.
+        let words = [
+            "vehboat",
+            "vehmheavy",
+            "vehheli",
+            "supply",
+            "vehmlight",
+            "indent",
+            "cash",
+            "contract",
+            "airstrike",
+            "vehcivilian",
+            "fuel",
+            "fuelsilo",
+            "check0",
+            "check1",
+            "shop",
+        ];
+        for (word, code) in words.into_iter().zip(0xf100..) {
+            assert_eq!(font_icon(word).map(u32::from), Some(code), "{word}");
+        }
+        // It keeps the colour it stands in.
+        let spans = s.spans("[green][cash] 5");
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(spans[0].colour, colour_name("green"));
+    }
+
+    /// The prompt at an oil tank with no pilot to fetch it.
+    #[test]
+    fn a_neutral_text_is_grey_and_no_more_than_so_opaque() {
+        let s = Screen::default();
+        let spans = s.spans("[neut]Tag Fuel");
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(spans[0].text, "Tag Fuel");
+        assert_eq!(spans[0].rgba([1.0; 4]), [0.6; 4]);
+        // Fading out with its widget all the same.
+        assert_eq!(spans[0].rgba([1.0, 1.0, 1.0, 0.25]), [0.6, 0.6, 0.6, 0.25]);
+        // The others' alpha is the widget's.
+        let green = &s.spans("[green]+")[0];
+        assert_eq!(green.rgba([1.0; 4]), [0.5, 1.0, 0.5, 1.0]);
+        let plain = &s.spans("+")[0];
+        assert_eq!(plain.rgba([0.1, 0.2, 0.3, 0.4]), [0.1, 0.2, 0.3, 0.4]);
     }
 
     /// Issue 1748: a flag given as a text's argument was dropped with

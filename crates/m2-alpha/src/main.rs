@@ -166,6 +166,7 @@ mod route;
 mod save;
 mod scene;
 mod scenes;
+mod scripted_prop_check;
 mod sea_check;
 mod shell;
 mod shopcheck;
@@ -932,6 +933,9 @@ struct Options {
     /// by an RPG and, should it stand, run into by a jeep; logs
     /// `mine-check:` lines ([`mines::MineCheck`]).
     mine_check: bool,
+    /// `--scripted-prop-check`: an intercom the scripts spawn, turn and
+    /// offer an action on ([`scripted_prop_check`]).
+    scripted_prop_check: bool,
     /// `--object-sound-check`: her C4 put down in the mission, its
     /// object-attached beep logged ([`mission::ObjectSoundCheck`]).
     object_sound_check: bool,
@@ -1528,6 +1532,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--mine-check" => {
                 o.mine_check = true;
+                o.mission = true;
+            }
+            "--scripted-prop-check" => {
+                o.scripted_prop_check = true;
                 o.mission = true;
             }
             "--credits-check" => {
@@ -6984,6 +6992,7 @@ fn mission_for_screenshot(
         .with_skip_to(options.skip_to.clone())
         .with_job_near(options.job_near)
         .with_mine_check(options.mine_check)
+        .with_scripted_prop_check(options.scripted_prop_check)
         .with_object_sound_check(options.object_sound_check)
         .with_paradrop_check(options.paradrop_check);
     link.check_node_damage = options.check_node_damage;

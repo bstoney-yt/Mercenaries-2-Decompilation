@@ -425,6 +425,9 @@ m2-alpha [options]
                          car's 3.2 m from her, standing and walking: her
                          body plays the stagger to its end while it moves
                          her; PASS/FAIL
+  --scripted-prop-check  check: (runs the mission) an intercom spawned beside
+                         her as the outposts' scripts do is turned as they
+                         ask, and its action is offered beside it; PASS/FAIL
   --low-roof-check       check: (on foot, --spawn 1918.5,1567.5) swum in under
                          GurCon005's quay, she can get out again; PASS/FAIL
   --walk-check           check: (on foot) the stick held 10 s walking, running

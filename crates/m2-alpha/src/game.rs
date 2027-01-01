@@ -421,6 +421,9 @@ pub struct Game {
     /// an HQ exit, a starter's talk), its object and prompt, as the
     /// mission last found it; the use key takes it before anything else.
     pub context: Option<(u32, String)>,
+    /// That action's text as the scripts gave it (`[neut]` and text ids in
+    /// it), for the game's HUD; `None` for the port's own.
+    pub context_script: Option<String>,
     /// The context action she took with the use key, for the mission to
     /// tell the scripts.
     pub context_taken: Option<u32>,
@@ -814,6 +817,7 @@ impl Game {
             support_hp: 0.0,
             lens: (60.0, 16.0 / 9.0),
             context: None,
+            context_script: None,
             context_taken: None,
             aboard: None,
             aboard_seat: None,
@@ -4916,7 +4920,7 @@ impl Game {
                 .as_ref()
                 .filter(|_| self.on_foot && !self.input_locked && !self.cinematic)
                 .filter(|_| !self.support.busy())
-                .map(|(_, text)| text.clone()),
+                .map(|(_, text)| self.context_script.as_ref().unwrap_or(text).clone()),
             hijack_keys: None,
             driving,
             crosshair: crosshair.filter(|_| self.support.looking().is_none()),
