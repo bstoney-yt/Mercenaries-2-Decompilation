@@ -72,6 +72,10 @@ const CIRCLE_AFTER: f32 = 4.0;
 /// nothing happening, she gets out (invented).
 const DELIVER_AFTER: f32 = 5.0;
 const CIRCLE: f32 = 6.0;
+/// Once there, she is still going round it within this far of it, metres
+/// (invented: [`CIRCLE`] and half as much again); farther out she has been
+/// taken off it, and getting back counts as any walk does ([`WANDER`]).
+const CIRCLE_OUT: f32 = 9.0;
 /// At a place this long (seconds) with nothing happening, she takes one
 /// of the scripts' vehicles standing within this far of it (metres): a
 /// vehicle they brought her.
@@ -429,10 +433,10 @@ const HEADWAY_MOVE: f32 = 4.0;
 /// A hop along her way goes at least this far, metres; a way ending
 /// nearer than that is passed over for the place itself.
 const HOP_LEAST: f32 = 8.0;
-/// On foot this long (seconds) without coming [`WANDER_NEARER`] metres
-/// nearer where she walks to, as the crow flies, she hops on, however much
-/// she walks meanwhile; a place that moves less than [`WANDER_SAME`] is
-/// the same place (invented).
+/// Walking this long (seconds) without coming [`WANDER_NEARER`] metres
+/// nearer where she walks to, as the crow flies or by her way there, she
+/// hops on, however much she walks meanwhile; a place that moves less than
+/// [`WANDER_SAME`] is the same place (invented).
 const WANDER: f32 = 20.0;
 const WANDER_NEARER: f32 = 3.0;
 const WANDER_SAME: f32 = 5.0;
@@ -1289,6 +1293,49 @@ impl BrokenOff {
     }
 }
 
+/// A walk to a place, for the hop after [`WANDER`]. Bot tuning, not
+/// behaviour of the game.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Wander {
+    /// Where she walks to.
+    at: Vec3,
+    /// The nearest she had been to it when the count last began, flat.
+    flat: f32,
+    /// The least she had left by her way then, metres; infinite till a way
+    /// that gets there is known.
+    left: f32,
+    /// Seconds walked since without coming nearer by either.
+    spent: f32,
+}
+
+impl Wander {
+    /// The walk `was`, `dt` seconds on: to `at`, `flat` metres off and
+    /// `left` by her way, if known. Only time spent walking is counted. The
+    /// least left is never raised: a new way found longer is no headway,
+    /// nor is walking along it till less is left than ever before.
+    fn on(was: Option<Self>, at: Vec3, flat: f32, left: Option<f32>, dt: f32) -> Self {
+        let left = left.unwrap_or(f32::INFINITY);
+        match was.filter(|w| w.at.distance(at) < WANDER_SAME) {
+            None => Self {
+                at,
+                flat,
+                left,
+                spent: 0.0,
+            },
+            Some(w) if flat < w.flat - WANDER_NEARER || left < w.left - WANDER_NEARER => Self {
+                at,
+                flat: flat.min(w.flat),
+                left: left.min(w.left),
+                spent: 0.0,
+            },
+            Some(w) => Self {
+                spent: w.spent + dt,
+                ..w
+            },
+        }
+    }
+}
+
 /// The player playing herself.
 #[derive(Debug, Default)]
 pub struct Autoplay {
@@ -1378,9 +1425,9 @@ pub struct Autoplay {
     /// [`HEADWAY_MOVE`] from the time before, and when: the hop waits on
     /// this.
     moved: Option<(Vec3, f32)>,
-    /// On foot: where she walks to, the nearest she has been to it (flat),
-    /// and when she came that near ([`WANDER`]).
-    wander: Option<(Vec3, f32, f32)>,
+    /// Her walk, counted towards the hop after [`WANDER`]; none once she is
+    /// there and goes round the place.
+    wander: Option<Wander>,
     /// The target the guns by her were last logged for.
     gun_logged: Option<u32>,
     /// Where the emplaced guns stand she fired dry (they are passed over).
@@ -2048,7 +2095,13 @@ impl Autoplay {
         if let (Some((new, _)), Some(old)) = (&chosen, &self.goal)
             && new.elsewhere(old)
         {
-            self.arrived = None;
+            // Her headway is measured anew from the place she was at: while
+            // she was there it stood still, and she was hopped to the new
+            // one as soon as she had it. Not if she hadn't got to the old
+            // one either: a place that keeps changing is no headway.
+            if self.arrived.take().is_some() {
+                self.fresh_headway();
+            }
         }
         self.goal = chosen.map(|c| c.0);
         // Got out to deliver; back into a vehicle while the delivery still
@@ -2739,6 +2792,8 @@ impl Autoplay {
     /// The contract she is on changed: to another (`on`), or to none.
     pub fn contract_changed(&mut self, on: bool) {
         self.contract_since = on.then_some(self.clock);
+        // Put back at its start by a Retry, she walks there anew.
+        self.wander = None;
         self.led.clear();
         self.lost.clear();
         self.not_coming.clear();
@@ -4318,9 +4373,6 @@ impl Autoplay {
         if let Some((_, at)) = &mut self.moved {
             *at += dt;
         }
-        if let Some((_, _, since)) = &mut self.wander {
-            *since += dt;
-        }
         if let Some((_, since)) = &mut self.boarding {
             *since += dt;
         }
@@ -4345,18 +4397,13 @@ impl Autoplay {
         // Walking all the while and no nearer it as the crow flies, her
         // ways replanned round and round (PmcCon031 round 25: 200 s in the
         // MG range's yard, 95 m from the car range's point): hopped on.
-        let wander = match self.wander {
-            Some((was, best, since)) if was.distance(at) < WANDER_SAME => {
-                if d < best - WANDER_NEARER {
-                    (at, d, self.clock)
-                } else {
-                    (was, best, since)
-                }
-            }
-            _ => (at, d, self.clock),
-        };
-        self.wander = Some(wander);
-        if d >= arrive.max(ARRIVE) * 2.0 && self.clock - wander.2 > WANDER {
+        // Her way may lead away from it for longer than that, though, and
+        // going round it once there is no walk to it.
+        let circling = self.arrived.is_some() && d <= CIRCLE_OUT;
+        let wander =
+            (!circling).then(|| Wander::on(self.wander, at, d, self.left_by_way(here, at), dt));
+        self.wander = wander;
+        if d >= arrive.max(ARRIVE) * 2.0 && wander.is_some_and(|w| w.spent > WANDER) {
             let to = self
                 .way
                 .as_mut()
@@ -7149,6 +7196,32 @@ impl Autoplay {
         )
     }
 
+    /// How far she has still to walk from `here` to `at`, metres, by the way
+    /// she is going: along the ground's way to where she heads for, and on by
+    /// road from there if that is a road point. `None` while no way that gets
+    /// there is known.
+    fn left_by_way(&self, here: Vec3, at: Vec3) -> Option<f32> {
+        let flat = |a: Vec3, b: Vec3| (a - b).with_y(0.0).length();
+        let road = self
+            .road_way
+            .as_ref()
+            .and_then(|r| r.points.get(r.head?..))
+            .filter(|on| !on.is_empty());
+        let (next, beyond) = match road {
+            Some(on) => (
+                on[0],
+                on.windows(2).map(|w| flat(w[0], w[1])).sum::<f32>() + flat(on[on.len() - 1], at),
+            ),
+            None => (at, 0.0),
+        };
+        let to_next = match &self.way {
+            Some(w) => (w.route.reaches && w.route.goal.distance(next) <= REPLAN_MOVED)
+                .then(|| w.route.remaining(here))?,
+            None => Some(flat(here, next)).filter(|&d| straight_at_it(d, false))?,
+        };
+        Some(to_next + beyond)
+    }
+
     /// Measures headway afresh: a new goal, after a hop.
     fn fresh_headway(&mut self) {
         self.best = (f32::INFINITY, self.clock);
@@ -7349,6 +7422,8 @@ impl Autoplay {
     }
 
     pub fn hop(&mut self, game: &mut Game, at: Vec3, stuck: f32) {
+        // Whichever clock ran out, the walk counts anew from here.
+        self.wander = None;
         let from = game.focus();
         // Not back where the last hop started from where it ended: the
         // way she heads for can't be got to from here, so the next road
@@ -11483,6 +11558,283 @@ mod tests {
         // Got somewhere between them: counted anew each time.
         let (longest, fights) = played(14.0, 1.0, true, HEADWAY_MOVE + 1.0, 60.0);
         assert!(longest < 14.1 && fights == 4, "{longest} {fights}");
+    }
+
+    /// Her on foot at `at` in a made-up world with nothing in it, so that a
+    /// hop has somewhere to go.
+    fn on_foot_in_the_open(at: Vec3) -> Game {
+        let mut game = on_foot_among(Vec::new());
+        let index = m2_engine::WorldIndex::default();
+        game.scene.world = Some(m2_engine::World::by_hand(index).unwrap());
+        stand_at(&mut game, at);
+        game
+    }
+
+    /// The bot's seconds a test step takes. The clock is the steps', so none
+    /// of these tests takes the time it plays.
+    const STEP: f32 = 1.0 / 30.0;
+
+    /// Walks her to `to` for `seconds`, put each step where `place` has her
+    /// after that many: when she was hopped, in seconds of this walk.
+    fn walked(
+        auto: &mut Autoplay,
+        game: &mut Game,
+        to: Vec3,
+        seconds: f32,
+        mut place: impl FnMut(&mut Autoplay, f32) -> Vec3,
+    ) -> Vec<f32> {
+        // As `step` does for a new goal, once.
+        if auto.best == (0.0, 0.0) {
+            auto.fresh_headway();
+        }
+        let mut hopped = Vec::new();
+        for k in 0..(seconds / STEP) as usize {
+            let t = k as f32 * STEP;
+            auto.clock += STEP;
+            let at = place(auto, t);
+            stand_at(game, at);
+            let hops = auto.hops.len();
+            auto.walk(game, to, ARRIVE - 1.0, STEP);
+            if auto.hops.len() > hops {
+                hopped.push(t);
+            }
+        }
+        hopped
+    }
+
+    /// The point `gone` metres along `points`.
+    fn along(points: &[Vec3], mut gone: f32) -> Vec3 {
+        for w in points.windows(2) {
+            let d = w[0].distance(w[1]);
+            if gone < d {
+                return w[0].lerp(w[1], gone / d);
+            }
+            gone -= d;
+        }
+        points[points.len() - 1]
+    }
+
+    /// Outposts on the 12-28 nightly: going round a flag at 6 m she was
+    /// hopped every 20 s (GurCon052: 11 times in one capture). Going round
+    /// it is no walk to it; taken off it and held there, she is hopped.
+    /// Bot tuning, not behaviour of the game.
+    #[test]
+    fn going_round_a_place_she_is_at_is_not_being_stuck() {
+        let flag = Vec3::new(0.0, 10.0, 0.0);
+        let mut game = on_foot_in_the_open(flag);
+        let mut auto = Autoplay::default();
+        let round = |_: &mut Autoplay, t: f32| {
+            let a = t * 0.6;
+            flag + Vec3::new(a.sin(), 0.0, a.cos()) * if t < 1.0 { 0.0 } else { CIRCLE }
+        };
+        assert_eq!(walked(&mut auto, &mut game, flag, 60.0, round), []);
+        assert!(auto.arrived.is_some());
+        let off = flag + Vec3::X * 20.0;
+        let hopped = walked(&mut auto, &mut game, flag, WANDER + 2.0, |_, _| off);
+        assert_eq!(hopped.len(), 1, "{hopped:?}");
+        assert!(hopped[0] >= WANDER - 0.1, "{hopped:?}");
+    }
+
+    /// AllCon052 on the 12-28 nightly: one clock hopped her, and the other
+    /// 0.1 to 3 s later. Held where she is, she is hopped again and again,
+    /// but each time only after the shorter wait in full.
+    #[test]
+    fn a_hop_by_one_clock_is_not_followed_at_once_by_the_others() {
+        let (held, to) = (Vec3::new(0.0, 10.0, 0.0), Vec3::new(30.0, 10.0, 0.0));
+        let mut game = on_foot_in_the_open(held);
+        let mut auto = Autoplay {
+            goal: Some(Goal::Reach {
+                target: 0x51,
+                at: to,
+            }),
+            ..Autoplay::default()
+        };
+        let hopped = walked(&mut auto, &mut game, to, 60.0, |_, _| held);
+        assert!(hopped.len() >= 6, "{hopped:?}");
+        for w in hopped.windows(2) {
+            assert!(w[1] - w[0] >= HOP_AFTER_BOAT - 0.1, "{hopped:?}");
+        }
+    }
+
+    /// PirCon004 on the 12-28 nightly: after a Retry the walk before it still
+    /// counted, and she was hopped as she set out again. Nor does time count
+    /// that she doesn't walk (a fight on the way).
+    #[test]
+    fn a_retry_or_a_pause_does_not_count_as_walking() {
+        let (held, to) = (Vec3::new(0.0, 10.0, 0.0), Vec3::new(139.0, 10.0, 0.0));
+        let played = |between: &dyn Fn(&mut Autoplay), then: f32| {
+            let mut game = on_foot_in_the_open(held);
+            let mut auto = Autoplay::default();
+            assert_eq!(walked(&mut auto, &mut game, to, 12.0, |_, _| held), []);
+            between(&mut auto);
+            // The goal changed meanwhile, as in both it does.
+            auto.fresh_headway();
+            walked(&mut auto, &mut game, to, then, |_, _| held)
+        };
+        let retry = |auto: &mut Autoplay| {
+            auto.contract_changed(false);
+            auto.contract_changed(true);
+        };
+        assert_eq!(played(&retry, WANDER - 1.0), []);
+        // Held on after it, she is hopped.
+        assert_eq!(played(&retry, WANDER + 1.0).len(), 1);
+        // A pause of a minute: the 12 s before it still count, it doesn't.
+        let pause = |auto: &mut Autoplay| auto.clock += 60.0;
+        assert_eq!(played(&pause, WANDER - 13.0), []);
+        assert_eq!(played(&pause, WANDER - 11.0).len(), 1);
+    }
+
+    /// PmcCon003 and OilCon050 on the 12-28 nightly: 33 and 191 m walked in
+    /// the 20 s, on a way that led away first, and hopped. Coming nearer by
+    /// the way counts, over the ground and by road.
+    #[test]
+    fn a_way_that_first_leads_away_is_walked() {
+        let at = |x: f32, z: f32| Vec3::new(x, 10.0, z);
+        let to = at(90.0, 0.0);
+        let points = vec![
+            at(0.0, 0.0),
+            at(-80.0, 0.0),
+            at(-80.0, 60.0),
+            at(90.0, 60.0),
+            to,
+        ];
+        let mut game = on_foot_in_the_open(points[0]);
+        let mut auto = Autoplay::default();
+        let way = |points: &[Vec3], planned| Way {
+            route: Route::along(points.to_vec()),
+            planned,
+            driving: false,
+            standing: Vec::new(),
+        };
+        auto.way = Some(way(&points, 0.0));
+        let hopped = walked(&mut auto, &mut game, to, 60.0, |auto, t| {
+            // Never old enough to be planned again over the empty ground.
+            if let Some(way) = &mut auto.way {
+                way.planned = auto.clock;
+            }
+            along(&points, t * RUN)
+        });
+        assert_eq!(hopped, []);
+
+        // By road, 1 km on: away from it for 40 s, and no nearer than at the
+        // start for another minute. It turns back wide of where it came, or
+        // she would cut across.
+        let to = at(1000.0, 0.0);
+        let mut points: Vec<Vec3> = (0..=12).map(|k| at(-20.0 * k as f32, 0.0)).collect();
+        points.extend((1..=10).map(|k| at(-240.0, 20.0 * k as f32)));
+        points.extend((1..=60).map(|k| at(-240.0 + 20.0 * k as f32, 200.0)));
+        let mut game = on_foot_in_the_open(points[0]);
+        let mut auto = Autoplay {
+            road_way: Some(RoadWay {
+                goal: to,
+                points: points.clone(),
+                head: None,
+                planned_at: points[0],
+            }),
+            ..Autoplay::default()
+        };
+        let hopped = walked(&mut auto, &mut game, to, 100.0, |_, t| {
+            along(&points, t * RUN)
+        });
+        assert_eq!(hopped, []);
+        assert!(auto.wandered_at.is_none(), "no road point passed over");
+    }
+
+    /// PmcCon031 round 25, what the 20 s clock is for: round and round a
+    /// yard, a new way planned every few seconds, now longer, now shorter.
+    /// Walking is not headway, and neither is a new way.
+    #[test]
+    fn going_round_and_round_a_yard_is_still_hopped_out_of() {
+        let yard = Vec3::new(0.0, 10.0, 0.0);
+        let to = Vec3::new(95.0, 10.0, 0.0);
+        let mut game = on_foot_in_the_open(yard);
+        let mut auto = Autoplay::default();
+        let hopped = walked(&mut auto, &mut game, to, 60.0, |auto, t| {
+            let here = yard + Vec3::new((t * 0.5).sin(), 0.0, (t * 0.5).cos()) * 12.0;
+            let round = if ((t / 3.0) as u32).is_multiple_of(2) {
+                40.0
+            } else {
+                70.0
+            };
+            if auto.way.is_none() || t % 3.0 < STEP {
+                let route = Route::along(vec![here, here + Vec3::Z * round, to]);
+                // As a new plan does: the other clock is measured along it
+                // from here on, so that one never runs out here.
+                auto.best.0 = auto.best.0.max(route.length());
+                auto.way = Some(Way {
+                    route,
+                    planned: auto.clock,
+                    driving: false,
+                    standing: Vec::new(),
+                });
+            }
+            here
+        });
+        assert!(!hopped.is_empty());
+    }
+
+    /// Nearer as the crow flies with a longer way found meanwhile: the count
+    /// begins again, but the least she had left stays, so walking the longer
+    /// way down to it is no headway.
+    #[test]
+    fn coming_nearer_does_not_forget_the_least_left_by_her_way() {
+        let to = Vec3::X * 95.0;
+        let on = |was, flat, left| Some(Wander::on(was, to, flat, Some(left), 1.0));
+        let was = on(None, 95.0, 100.0);
+        let nearer = on(was, 90.0, 150.0);
+        assert_eq!(nearer.map(|w| (w.left, w.spent)), Some((100.0, 0.0)));
+        let along = on(nearer, 90.0, 120.0);
+        assert_eq!(along.map(|w| w.spent), Some(1.0));
+        let past = on(along, 90.0, 96.0);
+        assert_eq!(past.map(|w| (w.left, w.spent)), Some((96.0, 0.0)));
+    }
+
+    /// Outposts on the 12-28 nightly: as the next call for soldiers came due
+    /// she got a spot to throw from, and was hopped to it at once, 13 times.
+    /// From the place she was at, she has the whole wait to walk there. A
+    /// place that keeps changing without her getting to any is no headway.
+    #[test]
+    fn a_new_place_to_stand_gives_her_the_whole_wait_to_get_there() {
+        let flag = Vec3::new(0.0, 10.0, 0.0);
+        let played = |at_it: bool| {
+            let mut game = on_foot_in_the_open(flag);
+            let mut auto = Autoplay::default();
+            let mut mark = a_mark("objective", 0.0);
+            mark.at = if at_it { flag } else { flag + Vec3::X * 20.0 };
+            let (mut moved_at, mut hopped) = (0.0, None);
+            for k in 0..(40.0 / STEP) as usize {
+                let t = k as f32 * STEP;
+                if at_it {
+                    // Round it for 22 s, then the new spot.
+                    if t >= 22.0 && moved_at == 0.0 {
+                        (moved_at, mark.at) = (t, flag + Vec3::X * 20.0);
+                    }
+                } else {
+                    // By turns between two spots she never gets to.
+                    mark.at = flag
+                        + Vec3::X
+                            * if ((t / 3.0) as u32).is_multiple_of(2) {
+                                20.0
+                            } else {
+                                24.0
+                            };
+                }
+                stand_at(&mut game, flag);
+                auto.step(&mut game, &[mark.clone()], &[], &[], STEP);
+                if !auto.hops.is_empty() {
+                    hopped = Some(t - moved_at);
+                    break;
+                }
+            }
+            hopped.expect("held there, she is hopped")
+        };
+        let after = played(true);
+        assert!(
+            (HOP_AFTER_BOAT..HOP_AFTER_BOAT + 1.0).contains(&after),
+            "{after}"
+        );
+        let after = played(false);
+        assert!(after < HOP_AFTER_BOAT + 1.0, "{after}");
     }
 
     /// A broken-off fight goes on only with the same soldier and spot.
