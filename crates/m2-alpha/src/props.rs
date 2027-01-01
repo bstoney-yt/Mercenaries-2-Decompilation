@@ -27,8 +27,8 @@ use m2_engine::model::MODEL_TEXTURE_WIDTH;
 use m2_engine::stream::PROP_SIZES;
 use m2_engine::world::ObjectPlacement;
 use m2_engine::{
-    AssetSource, Breakup, CollisionShape, CpuModel, DebrisId, Frustum, GpuModel, Install, Loose,
-    MaterialCache, Physics, StaticKey, Templates, WorldIndex,
+    AssetSource, Breakup, Casters, CollisionShape, CpuModel, DebrisId, Frustum, GpuModel, Install,
+    Loose, MaterialCache, Physics, StaticKey, Templates, WorldIndex,
 };
 use m2_math::glam::{Mat4, Quat, Vec3};
 use m2_render::{DrawQueue, RenderBackend};
@@ -4665,7 +4665,8 @@ impl Props {
         std::mem::take(&mut self.collapsed)
     }
 
-    /// Draws those `frustum` may see within their reach of `eye`, as the
+    /// Draws those `frustum` may see, or whose shadows fall into it
+    /// (`casters`), within their reach of `eye`, as the
     /// island's props are drawn: each no further than [`PROP_SIZES`] times
     /// its size, nor than `limit`; those knocked loose or broken apart with
     /// their pieces where `physics` has them.
@@ -4675,7 +4676,7 @@ impl Props {
         queue: &mut DrawQueue,
         physics: &Physics,
         eye: Vec3,
-        frustum: &Frustum,
+        (frustum, casters): (&Frustum, &Casters),
         limit: f32,
     ) -> Result<(), m2_render::BackendError> {
         for (e, p) in &self.shown {
@@ -4729,7 +4730,10 @@ impl Props {
             let size = (hi - lo).length();
             let reach = (size * PROP_SIZES).min(limit);
             let centre = p.position + p.rotation * ((lo + hi) * 0.5);
-            if centre.distance_squared(eye) > reach * reach || !frustum.sees(centre, size * 0.5) {
+            let radius = size * 0.5;
+            if centre.distance_squared(eye) > reach * reach
+                || !(frustum.sees(centre, radius) || casters.reach(centre, radius))
+            {
                 continue;
             }
             let at = Mat4::from_rotation_translation(p.rotation, p.position);
@@ -4821,8 +4825,9 @@ impl Props {
     /// The weapon models the shown props carry at their hardpoints (the
     /// receiver and barrel on an emplaced gun's tripod, manned or not):
     /// each one's prop, its place among that prop's, its model and where it
-    /// stands (world). Those of props `frustum` may see within their reach
-    /// of `eye`, as [`draw`](Self::draw) draws them.
+    /// stands (world). Those of props `frustum` may see, or whose shadows
+    /// fall into it (`casters`), within their reach of `eye`, as
+    /// [`draw`](Self::draw) draws them.
     ///
     /// From the template data: an emplaced gun's own model is its mount
     /// alone; the weapon it `PhysicalLink`s has a model of its own (the
@@ -4840,7 +4845,7 @@ impl Props {
         physics: &Physics,
         arms: &m2_engine::weapons::Arms,
         eye: Vec3,
-        frustum: &Frustum,
+        (frustum, casters): (&Frustum, &Casters),
         limit: f32,
     ) -> Vec<(u32, usize, u32, Mat4)> {
         let mut out = Vec::new();
@@ -4871,7 +4876,8 @@ impl Props {
             let size = (hi - lo).length();
             let centre = at.transform_point3((lo + hi) * 0.5);
             // Its weapon stands out of its box: seen by twice its radius.
-            if centre.distance(eye) > (size * PROP_SIZES).min(limit) || !frustum.sees(centre, size)
+            if centre.distance(eye) > (size * PROP_SIZES).min(limit)
+                || !(frustum.sees(centre, size) || casters.reach(centre, size))
             {
                 continue;
             }
@@ -5351,8 +5357,8 @@ mod tests {
             props.show_mount_for_test(&mut physics, e, at, t, (HARDPOINT, up));
         }
         let seen = |props: &Props, physics: &Physics| {
-            let all = Frustum::everything();
-            props.linked_weapons(physics, &arms, at, &all, 200.0)
+            let all = (&Frustum::everything(), &Casters::none());
+            props.linked_weapons(physics, &arms, at, all, 200.0)
         };
         // Nobody at it; the crate has none, the far one is out of reach.
         let place = Mat4::from_translation(at);
@@ -5723,9 +5729,9 @@ mod tests {
         );
         let mut drawn = |props: &Props| -> Vec<Mat4> {
             let mut queue = DrawQueue::new();
-            let (eye, all) = (Vec3::ZERO, Frustum::everything());
+            let (eye, all) = (Vec3::ZERO, (&Frustum::everything(), &Casters::none()));
             props
-                .draw(&mut backend, &mut queue, &Physics::new(), eye, &all, 1e3)
+                .draw(&mut backend, &mut queue, &Physics::new(), eye, all, 1e3)
                 .unwrap();
             let view = m2_render::View::default();
             backend.take_commands();
