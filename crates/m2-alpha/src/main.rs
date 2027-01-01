@@ -93,6 +93,7 @@ mod fence_sight_check;
 mod flicker;
 mod flights;
 mod flow;
+mod flyby_sound_check;
 mod frametimes;
 mod game;
 mod game_icon;
@@ -935,6 +936,9 @@ struct Options {
     /// `--object-sound-check`: her C4 put down in the mission, its
     /// object-attached beep logged ([`mission::ObjectSoundCheck`]).
     object_sound_check: bool,
+    /// `--flyby-sound-check`: planes flown over her, by whether their sound
+    /// lasts as long as they do ([`flyby_sound_check`]).
+    flyby_sound_check: bool,
     /// `--credits-check`: in the mission, the scripts' end credits started
     /// and followed to the front end ([`mission::CreditsCheck`]).
     credits_check: bool,
@@ -1511,6 +1515,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--roof-check" => {
                 o.roof_check = true;
+                o.drive = true;
+            }
+            "--flyby-sound-check" => {
+                o.flyby_sound_check = true;
                 o.drive = true;
             }
             "--slung-tank-check" => {
@@ -10864,6 +10872,10 @@ fn drive_for_screenshot(
     }
     if options.roof_check {
         roof_check(game, tick);
+        return Ok(());
+    }
+    if options.flyby_sound_check {
+        flyby_sound_check::run(game, install, tick);
         return Ok(());
     }
     if options.slung_tank_check {
