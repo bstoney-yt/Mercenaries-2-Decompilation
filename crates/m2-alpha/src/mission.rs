@@ -4097,54 +4097,8 @@ impl MissionLink {
         let riding = game.scene.player.as_ref().and_then(|p| p.driving);
         let faction = riding.and_then(|_| vehicle_faction(mission));
         self.vehicle_faction = faction;
-        let her = game.scene.player.as_ref().map(|p| p.character.position);
-        let car = riding.and_then(|i| game.scene.vehicles.get(i));
-        let scale = car.and_then(|v| v.spec.tuning.disguise);
-        // Shots from her vehicle since the last tick (0x822FA410).
-        let shots = car.map(|v| v.fired + v.mg_fired);
-        let fired = match (riding, shots, game.disguise_shots) {
-            (Some(i), Some(n), Some((j, before))) => i == j && n > before,
-            _ => false,
-        };
-        game.disguise_shots = riding.zip(shots);
-        // Soldiers whose fresh, seen record of her is within the radius
-        // (0x822DF988), by their spawn's guid.
-        let radius = scale.unwrap_or_default().radius;
-        let watchers: Vec<(u32, f32)> = match (faction, her) {
-            (Some(_), Some(_)) => game
-                .scene
-                .people
-                .npcs
-                .iter()
-                .filter(|n| n.alive)
-                .filter_map(|n| {
-                    let rec = n.senses.get(crate::npc::HER)?;
-                    m2_engine::ai_sense::feeds_disguise(rec, &n.disguise_gate(), radius)
-                        .then_some((n.spawn?, rec.distance))
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
         let enabled = mission.world().borrow().vehicle_disguise;
-        // The vehicle she rides hit someone, anyone, for at least 1: the
-        // 360 gives away the disguise of every player riding it
-        // (0x824203F0 → 0x82445938 → 0x824457F8).
-        let ran_over = riding.is_some_and(|i| game.vehicles_hit_someone.contains(&i));
-        game.vehicles_hit_someone.clear();
-        let (state, events) = game.disguise.update(
-            crate::disguise::Tick {
-                enabled,
-                vehicle: riding,
-                faction,
-                scale,
-                honks,
-                ai_rider: !game.scene.people.aboard().is_empty(),
-                hit: ran_over,
-                fired,
-                watchers,
-            },
-            dt,
-        );
+        let (state, events) = game.step_disguise(enabled, faction, honks, dt);
         mission.world().borrow_mut().disguise = state;
         let player = mission.world().borrow().player;
         for e in events {
@@ -4156,13 +4110,14 @@ impl MissionLink {
                 m2_engine::vehicle_disguise::DisguiseEvent::Watcher { who, came } => {
                     m2_game::api::investigator(mission.lua(), player, who, came)
                 }
+                // Nothing the port keeps: who takes her for a target and
+                // who remarks on her go by the disguise itself.
                 m2_engine::vehicle_disguise::DisguiseEvent::LookAgain => Ok(()),
             };
             if let Err(e) = told {
                 eprintln!("disguise: script callback failed: {e}");
             }
         }
-        game.scene.people.set_disguise(game.disguise.holds());
         // Reporters: each gets through (state 1) at the next planner pass
         // after his report goal starts (`AiState_Report_Begin` 0x822C5078;
         // inferred: the next tick); the faction manager's own timer
