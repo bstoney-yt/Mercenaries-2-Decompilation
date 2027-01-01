@@ -324,7 +324,7 @@ const LAND_REACH: f32 = 60.0;
 
 /// The height of what she would stand on put down at `at`: a boat's deck,
 /// not its outer hull over it ([`Physics::cast_ray_footing`]).
-fn footing(physics: &Physics, at: Vec3) -> Option<f32> {
+pub(crate) fn footing(physics: &Physics, at: Vec3) -> Option<f32> {
     let from = at + Vec3::Y * LAND_ABOVE;
     physics
         .cast_ray_footing(from, -Vec3::Y, LAND_REACH)

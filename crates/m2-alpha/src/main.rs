@@ -19644,6 +19644,53 @@ mod tests {
         assert!(slow_push_ok(true, 0.6, 0.2));
     }
 
+    /// The soldier's part of `--roof-edge-check` in a world made by hand: it
+    /// passes on the platform alone, and fails with him penned in short of
+    /// the edge (he stays up there, but not for the ledge) or with another
+    /// roof 1 m under the edge (he goes on).
+    #[test]
+    fn the_roof_edge_check_wants_the_ledge_to_hold_him() {
+        use m2_math::glam::{Quat, Vec3};
+        let top = Vec3::Y * 8.0;
+        for (what, passes) in [("free", true), ("penned in", false), ("no drop", false)] {
+            let mut index = m2_engine::WorldIndex::default();
+            index.template_db.names.insert(1, "VZ Soldier".to_owned());
+            let mut world = m2_engine::World::by_hand(index).unwrap();
+            world.physics = npc::tests::ground();
+            roof_edge_check::add_platform(&mut world.physics, top);
+            let mut add = |k: u32, half: Vec3, at: Vec3| {
+                let shape = m2_engine::CollisionShape::cuboid(half);
+                let key = m2_engine::StaticKey::Entity(k);
+                world.physics.add_static(key, &shape, at, Quat::IDENTITY);
+            };
+            match what {
+                "penned in" => {
+                    for (k, way) in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z]
+                        .iter()
+                        .enumerate()
+                    {
+                        let half = Vec3::new(1.0, 2.0, 1.0) - way.abs() * 0.9;
+                        add(k as u32, half, top + way * 1.0 + Vec3::Y * 2.0);
+                    }
+                }
+                "no drop" => add(9, Vec3::new(5.0, 3.5, 10.0), Vec3::new(0.0, 3.5, 15.0)),
+                _ => {}
+            }
+            world.physics.step(1.0 / 60.0);
+            let mut backend = m2_render::NullBackend::new();
+            let scene = scene::Scene::new(&mut backend).unwrap();
+            let camera = camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+            let mut game = Game::new(scene, camera);
+            let mut her = player::Player::new(20.0, 0.0, 0.0, None);
+            her.landed = true;
+            game.scene.player = Some(her);
+            game.scene.world = Some(world);
+            (game.scene.people).add_kind(npc::tests::kind("vz_hum_soldier", false));
+            let stays = roof_edge_check::soldier_stays(&mut game, 1.0 / 60.0, top);
+            assert_eq!(stays, passes, "{what}");
+        }
+    }
+
     /// The use press that takes the support menu's item starts no hijack as
     /// well, though the menu is shut by the time the hijack is asked.
     #[test]
