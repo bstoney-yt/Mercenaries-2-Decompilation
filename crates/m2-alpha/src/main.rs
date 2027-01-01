@@ -193,6 +193,7 @@ mod traffic;
 mod traffic_log;
 mod ui;
 mod unload;
+mod used_spawner_check;
 mod vehicle_lines;
 mod vehicle_round_check;
 mod vehicle_sounds_check;
@@ -917,6 +918,9 @@ struct Options {
     sink_check: bool,
     /// `--walk-over-check`: pickups walked over ([`walk_over_check`]).
     walk_over_check: bool,
+    /// `--used-spawner-check`: a spawner that sends once has its vehicle
+    /// destroyed ([`used_spawner_check`]).
+    used_spawner_check: bool,
     /// `--roof-check`: a car is laid on its roof near her and left
     /// ([`roof_check`]).
     roof_check: bool,
@@ -1507,6 +1511,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--sink-check" => {
                 o.sink_check = true;
+                o.drive = true;
+            }
+            "--used-spawner-check" => {
+                o.used_spawner_check = true;
                 o.drive = true;
             }
             "--walk-over-check" => {
@@ -10866,6 +10874,11 @@ fn drive_for_screenshot(
     if options.sink_check {
         sink_check(game, tick, options.sink_jennifer);
         return Ok(());
+    }
+    if options.used_spawner_check {
+        return used_spawner_check::run(game, tick, |game| {
+            render(backend, game, fov, aspect, None)
+        });
     }
     if options.walk_over_check {
         walk_over_check::run(game, tick);
