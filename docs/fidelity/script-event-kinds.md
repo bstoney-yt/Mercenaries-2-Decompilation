@@ -34,7 +34,7 @@ on these kinds.
   kinds (channel 7) test a state each frame.
 - Traced: `ObjectProximity` with a comparison starting `>` fires when an
   object that was inside **leaves**. Otherwise it fires every frame for
-  everything inside. Matching objects are passed as separate values.
+  everything inside. Matching objects are passed in one table.
 - Traced: `ObjectInSeat` tells seats apart (driver, passenger, gunner,
   cargo) and has a third move, **transfer** between seats. It passes five
   values.
@@ -167,8 +167,12 @@ uses 1.42 × the depth as its scale).
     that does (`Script_VehicleOrRidersMatch` 0x82353030), are added to
     the list.
   - So it fires only for objects it saw inside first.
-- **Fires** when anything was pushed. The pushed guids are the callback's
-  values, one value each (0x82309A70 moves them into place).
+- **Fires** when anything was pushed. The callback gets **one table**, a
+  list of the pushed guids, also when there is only one: 0x82309A70 makes a
+  table (0x827DFCC8), sets each value into it by its number (0x827DFFC8)
+  and leaves it in their place. `Pg.GetAllGuidsByName` (0x82334448) builds
+  its answer with the same helper. Corrected 2026-12-31: this note said
+  "one value each".
 
 **Boundary** (channel 7; `EvBoundary_Parse` 0x82354400, `_Test`
 0x823546E0, `_Fire` 0x823548D0). Traced:
@@ -520,9 +524,6 @@ Measured by reading `m2-game` `events.rs` (`check`) and `hijack.rs`
   - The port treats `>` as "while beyond", not as "left after being
     inside".
   - It does not follow `still`.
-  - It passes a filter's matches as one list, not as separate values.
-    The scripts read a list (see the comment there), so check how the
-    script-side wrapper packs them before changing it.
 - **Boundary:** it holds while a state is true. On the 360 it fires on a
   change.
 - **Other kinds:**
