@@ -3518,6 +3518,13 @@ impl Game {
             .as_ref()
             .and_then(|p| p.driving)
             .map(|i| crate::npc::VEHICLES + i as u32);
+        self.scene.people.her_body = self
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| self.scene.vehicles.get(i))
+            .and_then(|v| v.id);
         self.scene.people.her_arms =
             Some(driven.unwrap_or(crate::npc::Arms::Person(self.combat.carried_hints())));
         if let Some(world) = &mut self.scene.world
@@ -9246,10 +9253,64 @@ fn take_seat(v: &mut ParkedVehicle) -> Vec<String> {
     out
 }
 
+impl Game {
+    /// Her vehicle disguise ([`crate::disguise`]) for `dt` seconds, after
+    /// the people's [`step`](Self::step): `faction`, the one of the vehicle
+    /// she drives, and `enabled`, whether disguises are on, as the scripts
+    /// have it, and her `honks` since the last. What is left of it and
+    /// whether it holds, and what the scripts are to hear.
+    pub fn step_disguise(
+        &mut self,
+        enabled: bool,
+        faction: Option<&'static str>,
+        honks: u32,
+        dt: f32,
+    ) -> (
+        Option<(f32, bool)>,
+        Vec<m2_engine::vehicle_disguise::DisguiseEvent>,
+    ) {
+        let riding = self.scene.player.as_ref().and_then(|p| p.driving);
+        let car = riding.and_then(|i| self.scene.vehicles.get(i));
+        let scale = car.and_then(|v| v.spec.tuning.disguise);
+        // Shots from her vehicle since the last tick (0x822FA410).
+        let shots = car.map(|v| v.fired + v.mg_fired);
+        let fired = match (riding, shots, self.disguise_shots) {
+            (Some(i), Some(n), Some((j, before))) => i == j && n > before,
+            _ => false,
+        };
+        self.disguise_shots = riding.zip(shots);
+        let words = car.map(|v| vehicle_words(&v.spec.kind, v.spec.mass));
+        // The vehicle she rides hit someone, anyone, for at least 1: the
+        // 360 gives away the disguise of every player riding it
+        // (0x824203F0 → 0x82445938 → 0x824457F8).
+        let ran_over = riding.is_some_and(|i| self.vehicles_hit_someone.contains(&i));
+        self.vehicles_hit_someone.clear();
+        let mut tick = crate::disguise::Tick {
+            enabled,
+            vehicle: riding,
+            faction,
+            scale,
+            honks,
+            ai_rider: !self.scene.people.aboard().is_empty(),
+            hit: ran_over,
+            fired,
+            ..Default::default()
+        };
+        self.disguise.watch(
+            &mut self.scene.people,
+            &mut tick,
+            &words.unwrap_or_default(),
+        );
+        let out = self.disguise.update(tick, dt);
+        self.scene.people.set_disguise(self.disguise.holds());
+        out
+    }
+}
+
 /// The chatter words true of a vehicle of catalogue kind `kind` and mass
 /// `mass` (`Chatter_TargetMatches` by its class, [`m2_engine::chatter_lines`]):
 /// `Vehicle` and its class's word; `Truck` for a car over 3,000 kg.
-fn vehicle_words(kind: &str, mass: f32) -> Vec<u32> {
+pub(crate) fn vehicle_words(kind: &str, mass: f32) -> Vec<u32> {
     use m2_engine::chatter_lines::TargetWord;
     let class = match kind {
         "tank" => Some(TargetWord::Tank),

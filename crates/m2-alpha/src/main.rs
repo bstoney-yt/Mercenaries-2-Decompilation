@@ -203,6 +203,7 @@ mod vehicle_sounds_check;
 mod walk_check;
 mod walk_over_check;
 mod warmup;
+mod watched_disguise_check;
 mod winch_check;
 mod winch_lift;
 mod winches;
@@ -573,6 +574,9 @@ struct Options {
     /// `--provoked-disguise-check`: soldiers she provoked, and her disguise
     /// as their faction ([`provoked_disguise_check`]).
     provoked_disguise_check: bool,
+    /// `--watched-disguise-check`: who wears her disguise down by seeing
+    /// her, and what they say ([`watched_disguise_check`]).
+    watched_disguise_check: bool,
     /// With `--screenshot` on foot: hits she takes just before the
     /// picture, from these directions (degrees clockwise from where the
     /// camera looks), to see the HUD's hit arcs.
@@ -1801,6 +1805,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--stumble-check" => o.stumble_check = true,
             "--disguise-check" => o.disguise_check = true,
             "--provoked-disguise-check" => o.provoked_disguise_check = true,
+            "--watched-disguise-check" => o.watched_disguise_check = true,
             "--look-pickup" => {
                 o.look_pickup = Some(value()?.parse().context("--look-pickup expects metres")?)
             }
@@ -2764,6 +2769,18 @@ fn run(
             anyhow::bail!("--gunner-wander-check needs the game (--install)");
         };
         let pass = gunner_wander_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.watched_disguise_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--watched-disguise-check needs the game (--install)");
+        };
+        let pass = watched_disguise_check::run(install)?;
+        if pass {
+            println!("watched-disguise-check: PASS");
+        } else {
+            println!("watched-disguise-check: FAIL");
+        }
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.coupled_guns_check {

@@ -310,6 +310,8 @@ pub struct GameAudio {
     talkers: m2_engine::chatter::Talkers<Option<crate::npc::LineTag>>,
     /// Chatter lines whose hold ran out, for [`GameAudio::take_lines_ended`].
     lines_ended: Vec<crate::npc::LineTag>,
+    /// Whose remarks on her disguise the log has told of, with the event.
+    picks_told: std::collections::HashSet<(usize, u32)>,
     /// Who the player is: whose voice set their remarks come from.
     pub hero: Hero,
     /// Her own chatter table ([`GameAudio::set_hero_chatter`]).
@@ -2068,6 +2070,7 @@ impl GameAudio {
             line_waits: Default::default(),
             talkers: Default::default(),
             lines_ended: Vec::new(),
+            picks_told: Default::default(),
             hero: Hero::default(),
             hero_chatter: None,
             hero_waits: HashMap::new(),
@@ -2888,16 +2891,23 @@ impl GameAudio {
                 Bark::Line(post) => {
                     // The manager's pick, whether a voice then plays it
                     // or not (no voice banks loaded: an offscreen check).
-                    eprintln!(
-                        "chatter: {} is picked for event {:08x}{}",
-                        post.tag.speaker,
-                        post.tag.event,
-                        if self.voices.is_some() {
-                            ""
-                        } else {
-                            " (no voices loaded)"
-                        }
-                    );
+                    // Those who watch her disguised post each update: told
+                    // once each.
+                    use m2_engine::ai_sense::{SEEN_THROUGH_DISGUISE, SEEN_UNDISGUISED};
+                    let (speaker, event) = (post.tag.speaker, post.tag.event);
+                    let often = [SEEN_THROUGH_DISGUISE, SEEN_UNDISGUISED].contains(&event);
+                    if !often || self.picks_told.insert((speaker, event)) {
+                        eprintln!(
+                            "chatter: {} is picked for event {:08x}{}",
+                            speaker,
+                            event,
+                            if self.voices.is_some() {
+                                ""
+                            } else {
+                                " (no voices loaded)"
+                            }
+                        );
+                    }
                     self.play_line(&post).then_some(Some(post.tag))
                 }
             };
@@ -2921,8 +2931,8 @@ impl GameAudio {
     /// over for the next.
     fn play_line(&mut self, post: &crate::npc::LinePost) -> bool {
         let mut tried: Vec<u32> = Vec::new();
+        let waits = self.line_waits.clone();
         loop {
-            let waits = self.line_waits.clone();
             let mut rolls = [0.0f32; 64];
             for r in &mut rolls {
                 *r = self.random();

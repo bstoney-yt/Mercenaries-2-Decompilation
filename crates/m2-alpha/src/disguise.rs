@@ -16,8 +16,9 @@
 //! - Getting in starts the gauge at 0, free to fill (0x82446568); it
 //!   fills over the vehicle's `VehicleDisguiseScale` fill time (10 s)
 //!   with nobody watching, and drains over its drain time (40 s) while
-//!   anyone is ([`Tick::watchers`]: soldiers whose fresh, seen record of
-//!   her is within its radius, 30 m; 0x822DF988).
+//!   anyone is ([`Tick::watchers`]: those, civilians apart, whose fresh,
+//!   seen record of her is within its radius, 30 m; 0x822DF988). Each of
+//!   them remarks on her as they watch ([`Disguise::remarked`]).
 //! - It drops getting out, or in a vehicle with no `VehicleDisguiseScale`
 //!   (0x824463F0); with a rider aboard who is not a player (0x82446330);
 //!   at one press of the horn (player update 0x8242E7A0, the press at
@@ -51,6 +52,8 @@ pub struct Disguise {
     pub block: VehicleDisguise,
     /// The vehicle the disguise is of (scene index).
     vehicle: Option<usize>,
+    /// Those on the block's list the scripts have no guid for.
+    nameless: std::collections::HashSet<u32>,
 }
 
 /// What the disguise hears of a tick.
@@ -76,6 +79,23 @@ pub struct Tick {
     /// Those who see her this tick: each one's guid and how far off,
     /// metres.
     pub watchers: Vec<(u32, f32)>,
+    /// Those of them who go by another number, having no guid
+    /// ([`Watching::named`]).
+    pub nameless: Vec<u32>,
+}
+
+/// One who sees her ([`crate::npc::People::watchers`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Watching {
+    /// Their place among the people.
+    pub person: usize,
+    /// Their guid, or, for one no spawn of the world holds any more (past
+    /// their leash, a pursuit's), their own number: the scripts'
+    /// `InvestigatorCallback` is not told of those.
+    pub who: u32,
+    pub named: bool,
+    /// How far off, metres.
+    pub distance: f32,
 }
 
 impl Disguise {
@@ -93,6 +113,7 @@ impl Disguise {
             self.vehicle = Some(vehicle);
             out.extend(self.block.enter(t.scale, false));
         }
+        self.nameless.extend(&t.nameless);
         for &(who, distance) in &t.watchers {
             if distance <= self.block.scale.radius {
                 out.extend(self.block.sighted(who, distance));
@@ -104,6 +125,9 @@ impl Disguise {
         }
         let disguise_vehicle = t.scale.is_some() && !t.ai_rider;
         out.extend(self.block.tick(dt, disguise_vehicle));
+        out.retain(
+            |e| !matches!(e, DisguiseEvent::Watcher { who, .. } if self.nameless.contains(who)),
+        );
         if blown {
             eprintln!(
                 "disguise: given away ({faction}: horn {}, hit {}, shot {})",
@@ -111,6 +135,41 @@ impl Disguise {
             );
         }
         (Some((self.block.level, self.block.disguised)), out)
+    }
+
+    /// Who of `people` watches her this tick, put down in `t`; each
+    /// remarks on her, `vehicle` the words true of what she drives
+    /// (0x822DF988). Nobody does out of a faction's vehicle. To be called
+    /// before this tick's [`update`](Self::update): the 360 steps the minds
+    /// before the gauge.
+    pub fn watch(&self, people: &mut crate::npc::People, t: &mut Tick, vehicle: &[u32]) {
+        if t.vehicle.is_none() || t.faction.is_none() {
+            return;
+        }
+        let watchers = people.watchers(t.scale.unwrap_or_default().radius);
+        if let Some(seen) = self.remarked(t.enabled, t.vehicle, t.faction) {
+            people.remark_watched(&watchers, seen, vehicle);
+        }
+        t.watchers = watchers.iter().map(|w| (w.who, w.distance)).collect();
+        t.nameless = (watchers.iter())
+            .filter(|w| !w.named)
+            .map(|w| w.who)
+            .collect();
+    }
+
+    /// What those who watch her in `vehicle` of `faction` remark on, as the
+    /// gauge stood when they last looked
+    /// ([`m2_engine::ai_sense::outcome`], 0x822DF988).
+    fn remarked(
+        &self,
+        enabled: bool,
+        vehicle: Option<usize>,
+        faction: Option<&'static str>,
+    ) -> Option<m2_engine::ai_sense::SeenOutcome> {
+        let same = vehicle.is_some() && (vehicle, faction) == (self.vehicle, self.faction);
+        // The list takes whoever offers themselves, full or not
+        // (0x82445EC8 never says no).
+        m2_engine::ai_sense::outcome(same, enabled, self.block.disguised, self.block.since_ended)
     }
 
     /// The faction she passes for now, if the disguise holds.
@@ -131,6 +190,70 @@ mod tests {
             scale: Some(DisguiseScale::default()),
             ..Tick::default()
         }
+    }
+
+    // One the scripts have no guid for wears it down like the rest, and
+    // their callback hears of the others only.
+    #[test]
+    fn one_without_a_guid_wears_it_down_untold() {
+        for named in [true, false] {
+            let mut d = Disguise::default();
+            run(&mut d, &tick(Some("Vza")), 10.5);
+            let near = Tick {
+                watchers: vec![(7, 20.0)],
+                nameless: if named { Vec::new() } else { vec![7] },
+                ..tick(Some("Vza"))
+            };
+            let (_, came) = d.update(near.clone(), 1.0 / 60.0);
+            let told = |events: &[DisguiseEvent]| {
+                (events.iter()).any(|e| matches!(e, DisguiseEvent::Watcher { .. }))
+            };
+            assert_eq!(told(&came), named);
+            run(&mut d, &near, 4.0);
+            assert!(d.block.level < 91.0, "{}", d.block.level);
+            let mut went = Vec::new();
+            for _ in 0..240 {
+                went.extend(d.update(tick(Some("Vza")), 1.0 / 60.0).1);
+            }
+            assert_eq!(told(&went), named);
+        }
+    }
+
+    // 0x822DF988: while she is disguised those who watch ask who she is;
+    // for 5 s after it wore off they remark on that; not before she was
+    // ever disguised, nor after her horn gave her away, nor with the
+    // scripts' switch off.
+    #[test]
+    fn what_a_watcher_remarks_on_goes_by_how_the_disguise_stands() {
+        use m2_engine::ai_sense::SeenOutcome::{SeenThroughDisguise, SeenUndisguised};
+        let vza = Some("Vza");
+        let said = |d: &Disguise| d.remarked(true, Some(3), vza);
+        let mut d = Disguise::default();
+        assert_eq!(said(&d), None, "not in it yet");
+        run(&mut d, &tick(vza), 5.0);
+        assert_eq!(said(&d), None, "the gauge still filling");
+        run(&mut d, &tick(vza), 5.5);
+        assert_eq!(said(&d), Some(SeenThroughDisguise));
+        assert_eq!(d.remarked(true, Some(4), vza), None, "another vehicle");
+        let mut horn = d.clone();
+        let honk = Tick {
+            honks: 1,
+            ..tick(vza)
+        };
+        horn.update(honk, 1.0 / 60.0);
+        assert_eq!(said(&horn), None, "her horn gave her away");
+        let near = Tick {
+            watchers: vec![(7, 20.0)],
+            ..tick(vza)
+        };
+        while d.holds().is_some() {
+            d.update(near.clone(), 1.0 / 60.0);
+        }
+        assert_eq!(said(&d), Some(SeenUndisguised));
+        run(&mut d, &near, 4.8);
+        assert_eq!(said(&d), Some(SeenUndisguised));
+        run(&mut d, &near, 0.4);
+        assert_eq!(said(&d), None, "over 5 s on");
     }
 
     fn run(d: &mut Disguise, t: &Tick, seconds: f32) -> Option<(f32, bool)> {

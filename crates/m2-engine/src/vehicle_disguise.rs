@@ -14,8 +14,8 @@
 //!   entry, with its sensing record's +0x5C (her distance, 3D) and 3 s
 //!   on its timer (0x820C7A20); a full list gives up the entry farthest
 //!   off, or, every entry at 0, doesn't take the newcomer. The AI side
-//!   (0x822DF988) offers only a person's record sensed within 0.5 s
-//!   (+0x8C), seen (+0x70 above 0), within block [1] (+0x39C), and not a
+//!   (0x822DF988) offers only the record of a vehicle a player drives,
+//!   sensed within 0.5 s (+0x8C), seen (+0x70 above 0), within block [1] (+0x39C), and not a
 //!   civilian (+0x17DC bit 0, a `Civ` mind) or one gated by +0xFF0/+0xFF4;
 //!   after the offer it raises event 0x4E1A2D0D at 50 (and sets the
 //!   mind's +0x17DD bit 0x20) while she is disguised with disguises on,
@@ -36,9 +36,13 @@
 //!     a second. At 100 she is disguised (flag 0x40); at 0 she isn't and
 //!     can't fill. Kept to 0..100.
 //!   - Block [6] (player +0x3B0) counts up to 5 s each tick and back to
-//!     0 as the disguise ends: seconds since it last ended.
+//!     0 as the disguise ends within a tick (drained, or no longer in a
+//!     disguise vehicle): seconds since it last ended so. A drop from
+//!     outside the tick (a horn press, a hit, a shot) leaves it alone. It
+//!     is 5 from the reset (0x82445648: the player made, or getting in).
 //!   - A change of disguise calls the `Player.VehicleDisguise` callback
-//!     (0x824466A8) and has every AI look at her afresh.
+//!     (0x824466A8) and has every AI go over its feelings again
+//!     ([`DisguiseEvent::LookAgain`]).
 //! - **Getting in** (0x824461D8 -> 0x82446568): the gauge starts from 0,
 //!   free to fill, unless the player is marked in the table at
 //!   0x831342A8 +0x3CE4 (its entry's +0x4C), when she starts undisguised.
@@ -56,6 +60,9 @@ pub const MAX_WATCHERS: usize = 8;
 pub const CLOSE: f32 = 30.0;
 /// The grace timer's length, s (0x820C77A4).
 pub const GRACE: f32 = 2.0;
+/// Where the seconds since a disguise ended start and stop (0x82445648,
+/// 0x82445C38).
+pub const LONG_ENDED: f32 = 5.0;
 /// The gauge's top.
 pub const FULL: f32 = 100.0;
 
@@ -95,19 +102,22 @@ pub enum DisguiseEvent {
     Changed(bool),
     /// An AI came onto the list, or left it (the 0x83134548 callback).
     Watcher { who: u32, came: bool },
-    /// Every AI looks at her afresh (0x822F87C0, +0x17DD bit 0x40).
+    /// Every AI goes over what it feels for whom it knows once more
+    /// (+0x17DD bit 0x40, 0x822DDF50), and those who have her for a target
+    /// let go of the events they put down to her (0x822F87C0). Nobody loses
+    /// their record of her.
     LookAgain,
 }
 
 /// The disguise block.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VehicleDisguise {
     pub scale: DisguiseScale,
     pub grace: f32,
     /// The gauge, 0..=100 (block [5]).
     pub level: f32,
-    /// Seconds since the disguise last ended, up to 5 (block [6], player
-    /// +0x3B0): counts up each tick, back to 0 as it ends.
+    /// Seconds since the disguise last ended in a tick, up to
+    /// [`LONG_ENDED`] (block [6], player +0x3B0).
     pub since_ended: f32,
     pub watchers: Vec<Watcher>,
     /// Flag 0x20: the gauge may fill.
@@ -116,13 +126,28 @@ pub struct VehicleDisguise {
     pub disguised: bool,
 }
 
+impl Default for VehicleDisguise {
+    /// As the player is made (0x82445648).
+    fn default() -> Self {
+        Self {
+            scale: DisguiseScale::default(),
+            grace: 0.0,
+            level: 0.0,
+            since_ended: LONG_ENDED,
+            watchers: Vec::new(),
+            may_fill: false,
+            disguised: false,
+        }
+    }
+}
+
 impl VehicleDisguise {
     /// 0x824461D8: she gets into a vehicle with `scale` (`None`: the
     /// defaults); `marked`, the player's entry in 0x831342A8 +0x3CE4.
     ///
     /// The block is reset first (0x82445648: flags 0x80, 0x40 and 0x20
     /// cleared, the list emptied, the gauge 0, the grace 2 s, the
-    /// callback's latch cleared), so getting in never fires the callback.
+    /// seconds since a disguise ended 5, the callback's latch cleared), so getting in never fires the callback.
     pub fn enter(&mut self, scale: Option<DisguiseScale>, marked: bool) -> Vec<DisguiseEvent> {
         self.scale = scale.unwrap_or_default();
         self.watchers.clear();
@@ -130,6 +155,7 @@ impl VehicleDisguise {
         self.may_fill = false;
         self.level = 0.0;
         self.grace = GRACE;
+        self.since_ended = LONG_ENDED;
         let mut out = Vec::new();
         if marked {
             self.drop_disguise(&mut out);
@@ -210,13 +236,13 @@ impl VehicleDisguise {
 
     /// 0x824457F8 called from outside the tick: a horn press (0x8242F010),
     /// a hit of 1.0 or more on her vehicle (0x82445938), a shot from it
-    /// (0x822FA410). Its end is told at once, as the tick tells its own.
+    /// (0x822FA410). Its end is told at once, as the tick tells its own;
+    /// [`since_ended`](Self::since_ended) is the tick's alone to restart.
     pub fn drop_now(&mut self) -> Vec<DisguiseEvent> {
         let mut out = Vec::new();
         let was = self.disguised;
         self.drop_disguise(&mut out);
         if was {
-            self.since_ended = 0.0;
             out.push(DisguiseEvent::Changed(false));
         }
         out
@@ -278,7 +304,7 @@ impl VehicleDisguise {
                 i += 1;
             }
         }
-        if self.since_ended < 5.0 {
+        if self.since_ended < LONG_ENDED {
             self.since_ended += dt;
         }
         if self.disguised != was {
@@ -342,6 +368,34 @@ mod tests {
         assert!(!d.may_fill);
         run(&mut d, 2.1, true);
         assert!(d.may_fill);
+    }
+
+    // 0x82445648, 0x82445C38, 0x824457F8: 5 from the start and from getting
+    // in; 0 as the gauge runs out in a tick, and counting from there; left
+    // alone by a drop from outside (a horn press, a hit, a shot).
+    #[test]
+    fn only_a_disguise_that_ends_in_a_tick_ended_just_now() {
+        assert_eq!(VehicleDisguise::default().since_ended, LONG_ENDED);
+        let mut d = VehicleDisguise::default();
+        d.enter(None, false);
+        run(&mut d, 11.0, true);
+        assert!(d.disguised);
+        assert!(d.drop_now().contains(&DisguiseEvent::Changed(false)));
+        run(&mut d, 0.1, true);
+        assert!(d.since_ended >= LONG_ENDED, "a horn: {}", d.since_ended);
+        // Drained by someone watching.
+        run(&mut d, 13.0, true);
+        assert!(d.disguised);
+        while d.disguised {
+            d.sighted(7, 10.0);
+            d.tick(0.1, true);
+        }
+        assert_eq!(d.since_ended, 0.0);
+        run(&mut d, 2.0, true);
+        assert!((d.since_ended - 2.0).abs() < 1e-3, "{}", d.since_ended);
+        // Into another vehicle: as at the start.
+        d.enter(None, false);
+        assert_eq!(d.since_ended, LONG_ENDED);
     }
 
     #[test]

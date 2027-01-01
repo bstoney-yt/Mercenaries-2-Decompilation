@@ -10,7 +10,7 @@
 //!
 //! One of those per-think steps (0x822DF988, entry 4, mask bit 0x10, of the table at
 //! 0x82B77DE8) is where the disguise meter is fed: a mind fresh on a
-//! player in sight and within her range ([`feeds_disguise`]) offers itself
+//! vehicle a player drives, in sight and within her range ([`feeds_disguise`]) offers itself
 //! to her watchers (0x82445EC8, ported in `vehicle_disguise`),
 //! and if it was taken raises one of two events ([`SeenOutcome`]).
 //!
@@ -48,15 +48,17 @@ pub const FRESH: f32 = 0.5;
 /// Strength of the two disguise events.
 pub const EVENT_STRENGTH: f32 = 50.0;
 
-/// The event a mind raises on seeing through her disguise.
+/// The chatter event of a mind that sees her while she is disguised: it
+/// asks who that is, her vehicle the line's third object.
 pub const SEEN_THROUGH_DISGUISE: u32 = 0x4E1A_2D0D;
 
-/// The event a mind raises on seeing her undisguised and near.
+/// The chatter event of a mind that sees her just after her disguise wore
+/// off. It has no third object.
 pub const SEEN_UNDISGUISED: u32 = 0x2E16_ACCD;
 
 /// Within this many seconds of her disguise ending (the player's +0x3B0,
-/// her disguise block's [6]: 5 at the start, 0x82445648; counting up to 5
-/// each tick, back to 0 when a disguise ends, 0x82445C38) an undisguised
+/// her disguise block's [6],
+/// [`since_ended`](crate::vehicle_disguise::VehicleDisguise::since_ended)) an undisguised
 /// sighting raises [`SEEN_UNDISGUISED`].
 pub const UNDISGUISED_BELOW: f32 = 5.0;
 
@@ -85,7 +87,7 @@ pub struct Subject {
     pub position: Vec3,
     pub visibility: f32,
     pub audibility: f32,
-    /// A person (record kind 4), as against a vehicle or other object.
+    /// A person, as against a vehicle or other object.
     pub person: bool,
     /// A plain object (flags bit 0), as against a person or vehicle.
     pub object: bool,
@@ -110,7 +112,7 @@ pub struct SenseRecord {
     pub perceived: bool,
     /// Seconds since last merged (+0x8C).
     pub since_update: f32,
-    /// A person (kind 4).
+    /// A person, as against a vehicle or other object.
     pub person: bool,
     /// Its lifetime after an update ([`RECORD_LIFETIME`] or
     /// [`OBJECT_RECORD_LIFETIME`]).
@@ -302,8 +304,8 @@ pub struct DisguiseGate {
     /// A civilian: its entity has the label `Civ` (0xDCC8B14D), the
     /// mind's +0x17DC bit 0, set at its start (0x822D7D50).
     pub civilian: bool,
-    /// Its task has an object (+0xFF4: inferred, its vehicle) and it is
-    /// aboard it (+0xFF0: inferred).
+    /// It has a seat's vehicle (+0xFF4) and that vehicle's driver's seat
+    /// (+0xFF0): one at a wheel.
     pub task_object: bool,
     pub aboard: bool,
 }
@@ -316,8 +318,10 @@ impl DisguiseGate {
 }
 
 /// Whether a mind's record `rec` of a player feeds her disguise meter
-/// (0x822DF988): a person, fresh, in sight, the gate open and within her
-/// range (the player's +0x39C).
+/// (0x822DF988): fresh, in sight, the gate open and within her range (the
+/// player's +0x39C). There it is the record of the **vehicle** she drives
+/// (kind 4, its driver +0x48 a player); the port keeps one record for her
+/// and her vehicle, a person's.
 pub fn feeds_disguise(rec: &SenseRecord, gate: &DisguiseGate, her_range: f32) -> bool {
     rec.person
         && rec.since_update < FRESH
@@ -329,17 +333,16 @@ pub fn feeds_disguise(rec: &SenseRecord, gate: &DisguiseGate, her_range: f32) ->
 /// What a mind does once it offered itself to her watchers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeenOutcome {
-    /// It saw through her disguise ([`SEEN_THROUGH_DISGUISE`]).
+    /// It watches her disguised ([`SEEN_THROUGH_DISGUISE`]).
     SeenThroughDisguise,
-    /// It saw her undisguised and near ([`SEEN_UNDISGUISED`]).
+    /// It watches her, her disguise just worn off ([`SEEN_UNDISGUISED`]).
     SeenUndisguised,
 }
 
 /// The event after an offer `taken` by her watchers: with vehicle
 /// disguises on and her disguised, [`SeenOutcome::SeenThroughDisguise`];
-/// undisguised with her +0x3B0 (`her_3b0`, not traced) under
-/// [`UNDISGUISED_BELOW`] (seconds since her disguise ended),
-/// [`SeenOutcome::SeenUndisguised`].
+/// undisguised with her +0x3B0 (`her_3b0`, seconds since her disguise
+/// ended) under [`UNDISGUISED_BELOW`], [`SeenOutcome::SeenUndisguised`].
 pub fn outcome(
     taken: bool,
     disguises_on: bool,

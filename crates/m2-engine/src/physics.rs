@@ -12517,6 +12517,19 @@ impl Physics {
     /// the bridges' AI shapes (30) stop this line, and would not the 360's
     /// (`docs/fidelity/gaps/soldiers-sight-lines.md`).
     pub fn mind_sight_hit(&self, from: Vec3, to: Vec3) -> Option<(f32, Option<StaticKey>)> {
+        self.mind_sight_hit_past(from, to, None)
+    }
+
+    /// [`mind_sight_hit`](Self::mind_sight_hit) at vehicle `subject`, whose
+    /// own bodies do not stop it. From the 360 code: the request names its
+    /// subject (+0x24, 0x822E8DF8), and a line whose first hit is that
+    /// subject counts as clear (0x822FAEC8).
+    pub fn mind_sight_hit_past(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        subject: Option<VehicleId>,
+    ) -> Option<(f32, Option<StaticKey>)> {
         let d = to - from;
         let len = d.length();
         if len < 1e-4 {
@@ -12528,7 +12541,7 @@ impl Physics {
         // without it.
         let mut past = Vec::new();
         let mut best: Option<(r::ColliderHandle, f32)> = None;
-        while let Some((handle, toi)) = self.skipping_past(None, true, &past, |filter| {
+        while let Some((handle, toi)) = self.skipping_past(subject, true, &past, |filter| {
             self.world
                 .query_pipeline_with_filter(filter)
                 .cast_ray(&ray, len, true)
