@@ -435,6 +435,9 @@ struct Options {
     /// `--coupled-guns-check`: how many rounds real vehicles' coupled guns
     /// and pods fire at a shot and a second ([`coupled_guns_check`]).
     coupled_guns_check: bool,
+    /// `--starter-talk-check`: the HQ's starter through a talk and back to
+    /// her seat ([`mission::starter_check`]).
+    starter_talk_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -1324,6 +1327,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--vehicle-sounds-check" => o.vehicle_sounds_check = true,
             "--gunner-wander-check" => o.gunner_wander_check = true,
             "--coupled-guns-check" => o.coupled_guns_check = true,
+            "--starter-talk-check" => o.starter_talk_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--papers-check" => o.papers_check = true,
@@ -2762,6 +2766,13 @@ fn run(
             anyhow::bail!("--coupled-guns-check needs the game (--install)");
         };
         let pass = coupled_guns_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.starter_talk_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--starter-talk-check needs the game (--install)");
+        };
+        let pass = mission::starter_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.fanfare_check {
@@ -19076,7 +19087,8 @@ fn world_sounds(
             npc::Shout::Flee => sound::CIVILIANS,
         };
         // The kinds' priorities (table 0x831335C0) are not mapped: 0.
-        audio.shout(sets[i % sets.len()], at, ear, 0);
+        let who = game.scene.people.speaker(i);
+        audio.shout(sets[i % sets.len()], at, ear, 0, who);
     }
     audio.flush_barks(dt);
     for tag in audio.take_lines_ended() {
