@@ -8696,7 +8696,7 @@ fn mission_for_screenshot(
                     .count(),
                 (tick_ms - autoplay_ms).max(0.0),
                 autoplay_ms,
-                spans::describe(&spent, ticks_a_minute as f32, 40)
+                spent_line(&spent, ticks_a_minute as f32, 40)
             );
             eprintln!("{}", vehicle_kinds(&game.scene.vehicles));
             // What the physics holds (`physics census:`): the dead bodies
@@ -16456,6 +16456,55 @@ fn untimed(ms: f32, spent: &[(&'static str, Duration)]) -> f32 {
     (ms - timed).max(0.0)
 }
 
+/// What a `hitch:` line says of a frame of `took` ms (they `usual`ly take
+/// so many) before the GPU's share: what its time went on.
+fn hitch_line(took: f32, usual: f32, ticks: u32, spent: &[(&'static str, Duration)]) -> String {
+    format!(
+        "hitch: {took:.0} ms frame, usually {usual:.0}, {ticks} ticks; ms: {}, untimed {:.0}{}",
+        spans::describe(spent, 1.0, 14),
+        untimed(took, spent),
+        scripts_parts(spent, 1.0),
+    )
+}
+
+/// `spent` over `span` for the `pace:` lines: the longest `most`, then
+/// the scripts step's parts ([`scripts_parts`]).
+fn spent_line(spent: &[(&'static str, Duration)], span: f32, most: usize) -> String {
+    spans::describe(spent, span, most) + &scripts_parts(spent, span)
+}
+
+/// Where the `scripts` span's time went, as a log line's tail: every
+/// `scripts: ...` part but those that would read 0.00, those together, and
+/// what of the step is in none (`no name`). None of these parts is within
+/// another ([`mission::MissionLink::tick`]), so they add up to the step;
+/// the `lua: ...` spans are within `scripts: lua` and are left out. Empty
+/// when the scripts didn't run. The log's own.
+fn scripts_parts(spent: &[(&'static str, Duration)], span: f32) -> String {
+    let Some((_, step)) = spent.iter().find(|(name, _)| *name == "scripts") else {
+        return String::new();
+    };
+    let ms = |t: Duration| t.as_secs_f32() * 1000.0 / span.max(1e-3);
+    let (mut named, mut small) = (Duration::ZERO, Duration::ZERO);
+    let mut line = String::from("; scripts parts: ");
+    for (name, t) in spent {
+        let Some(part) = name.strip_prefix("scripts: ") else {
+            continue;
+        };
+        named += *t;
+        if ms(*t) < 0.005 {
+            small += *t;
+        } else {
+            line += &format!("{part} {:.2}, ", ms(*t));
+        }
+    }
+    line + &format!(
+        "smaller ones {:.2}, no name {:.2} of {:.2}",
+        ms(small),
+        ms(step.saturating_sub(named)),
+        ms(*step)
+    )
+}
+
 /// The vehicles there are, for the log: all, those with a body in the
 /// world, wrecks, and the road traffic out against the most its zone
 /// wants (0x82266090).
@@ -17805,9 +17854,8 @@ impl Running {
                 None => "not timed".to_owned(),
             };
             eprintln!(
-                "hitch: {took:.0} ms frame, usually {usual:.0}, {ticks} ticks; ms: {}, untimed {:.0}; gpu {gpu}; {}; {}, {} people, {} chunks",
-                spans::describe(&parts, 1.0, 14),
-                untimed(took, &parts),
+                "{}; gpu {gpu}; {}; {}, {} people, {} chunks",
+                hitch_line(took, usual, ticks, &parts),
                 self.backend.last_draw_work().line(),
                 vehicle_line(&s.vehicles, self.game.roads.tally()),
                 s.people.npcs.len(),
@@ -17842,7 +17890,7 @@ impl Running {
                 s.people.npcs.len(),
                 s.riders.len(),
                 spans::take_draws(),
-                spans::describe(&spans::take(), span, 16)
+                spent_line(&spans::take(), span, 16)
             );
         }
         Ok(())
@@ -20401,6 +20449,38 @@ mod tests {
         ];
         assert!((untimed(100.0, &spent) - 20.0).abs() < 1e-3);
         assert_eq!(untimed(70.0, &spent), 0.0);
+    }
+
+    /// #1759: a part of the scripts step that is far from the longest spans
+    /// is on each line all the same, and what no part has is told.
+    #[test]
+    fn the_logs_list_the_scripts_step_s_parts_past_the_longest_spans() {
+        let ms = Duration::from_millis;
+        let mut spent = vec![("ticks", ms(60)), ("game", ms(31)), ("scripts", ms(30))];
+        // Within `scripts: lua`, so no part of their own.
+        spent.extend([("lua: events", ms(9)); 40]);
+        spent.extend([
+            ("scripts: lua", ms(9)),
+            ("scripts: commands", ms(3)),
+            ("scripts: jobs", Duration::from_micros(4)),
+        ]);
+        let tail = "; scripts parts: lua 9.00, commands 3.00, smaller ones 0.00, no name 18.00 of \
+                    30.00";
+        let hitch = hitch_line(80.0, 16.0, 5, &spent);
+        assert!(
+            hitch.starts_with("hitch: 80 ms frame, usually 16, 5 ticks; ms: ticks 60, game 31, "),
+            "{hitch}"
+        );
+        assert!(hitch.ends_with(&format!(", untimed 20{tail}")), "{hitch}");
+        // The window's `pace:` line and the headless one.
+        for most in [16, 40] {
+            let pace = spent_line(&spent, 1.0, most);
+            assert!(pace.starts_with("ticks 60, game 31, "), "{pace}");
+            assert!(pace.ends_with(tail), "{pace}");
+        }
+        assert!(spent_line(&spent, 10.0, 16).contains("; scripts parts: lua 0.90, commands 0.30"));
+        // No scripts, nothing said of them.
+        assert_eq!(spent_line(&spent[..1], 1.0, 16), "ticks 60");
     }
 
     #[test]

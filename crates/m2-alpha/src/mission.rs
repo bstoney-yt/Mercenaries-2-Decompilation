@@ -3125,7 +3125,13 @@ impl MissionLink {
     /// With the PDA open the world stands ([`Game::pda_pauses`]): what goes
     /// by its time gets none here, and the scripts' own clocks see to
     /// theirs ([`Mission::set_pda_paused`]).
+    ///
+    /// Its time goes to the `scripts: ...` parts
+    /// (docs/fidelity/gaps/scripts-step-names.md), none within another:
+    /// where a part is timed by itself, the lap ends before it and starts
+    /// again after it.
     pub fn tick(&mut self, game: &mut Game, dt: f32) {
+        let mut lap = crate::spans::Lap::new();
         let refused = match &self.state {
             State::Running(m) if game.support.pda => pda_refused(m.lua(), game.pda_paused),
             _ => false,
@@ -3430,7 +3436,7 @@ impl MissionLink {
             }
         }
         let focus = game.focus();
-        let mut lap = crate::spans::Lap::new();
+        lap.mark("scripts: before music");
         // The music region she is in: the free-play score follows it.
         if let Some(world) = &game.scene.world {
             let region =
@@ -4932,6 +4938,7 @@ impl MissionLink {
         self.lag += real_dt;
         mission.set_pda_paused(game.pda_paused);
         let mut lines = Vec::new();
+        lap.mark("scripts: minimap");
         while self.lag >= STEP {
             self.lag -= STEP;
             // Driving, she is where her vehicle is.
@@ -4977,6 +4984,7 @@ impl MissionLink {
                         .post(t, m2_game::alarm::ON);
                 }
             }
+            lap.mark("scripts: props told");
             // The scripts' vehicles' load beds, where they count the goods
             // on them (`Object.GetHardpointPosition(truck, "HP_Truckbed")`),
             // their mass (`Object.GetMass`, the jump and boost scripts')
@@ -5034,6 +5042,7 @@ impl MissionLink {
                     mission.set_winched(g, hung);
                 }
             }
+            lap.mark("scripts: vehicles told");
             // What rides on a vehicle is where it rides, for the scripts
             // that count it there (`Pg.GetObjectsInArea`).
             // She took a placed pickup (the munitions laptop): as the
@@ -5113,6 +5122,7 @@ impl MissionLink {
             for owner in std::mem::take(&mut game.scene.people.spawned_by) {
                 mission.spawner_sent(owner);
             }
+            lap.mark("scripts: props told");
             for (g, at, yaw) in game.scene.flights.places(&game.scene.vehicles) {
                 mission.place(g, at.to_array(), yaw);
             }
@@ -5129,6 +5139,7 @@ impl MissionLink {
                 &mut self.out_for,
                 world_step,
             );
+            lap.mark("scripts: vehicles told");
             // Those she killed die by her hand: a job's hero-only bounty
             // counts them.
             let hero = mission.world().borrow().player;
@@ -5185,6 +5196,7 @@ impl MissionLink {
                     .filter_map(|n| Some((n.spawn?, n.character.velocity)));
                 report_speeds(mission, vehicles.chain(people));
             }
+            lap.mark("scripts: people told");
             // These count play time: a step is `STEP` of it (the frame's
             // `dt` is a sixth of that; counting it ran them at a sixth of
             // the speed).
@@ -5354,6 +5366,7 @@ impl MissionLink {
                     mission.kill(e);
                 }
             }
+            lap.mark("scripts: targets");
             // Placed mines run into or blasted, her mines armed.
             crate::mines::report(game, mission);
             if let Some(check) = &mut self.mine_check {
@@ -5501,7 +5514,9 @@ impl MissionLink {
             }
             // Her stock, cash and fuel as the scripts hold them.
             if self.stock_look == 0 {
+                lap.mark("scripts: support");
                 let stock = crate::spans::time("scripts: stock", || stocked(mission));
+                lap = crate::spans::Lap::new();
                 game.support.set_stock(stock);
                 // A mark the scripts turned down once it lay there.
                 let (denials, silent) = support_denials(mission.lua());
@@ -5521,8 +5536,10 @@ impl MissionLink {
                 self.stock_look = STOCK_LOOK;
             }
             self.stock_look -= 1;
+            lap.mark("scripts: support");
             let (flown, burst) =
                 crate::spans::time("scripts: strikes", || report_strikes(game, mission));
+            lap = crate::spans::Lap::new();
             report_charges(game, mission);
             // The `Distance`s the scripts gave the people they hold awake
             // further off (those still in play).
@@ -5539,7 +5556,9 @@ impl MissionLink {
             self.counts.flown += flown;
             self.counts.burst += burst;
             mission.set_player_weapons(&game.combat.held_weapons());
+            lap.mark("scripts: support");
             crate::spans::time("scripts: look", || look(game, mission, &mut self.sighted));
+            lap = crate::spans::Lap::new();
             // The score's action level, from those hostile and aware of
             // her, grouped as the 360 does by the seat they are in: the
             // soldiers on foot who are hostile and still have a strong
@@ -5576,7 +5595,9 @@ impl MissionLink {
             mission.set_hostile_aware(aware);
             mission.set_streaming(game.scene.updates, game.place_loading());
             homing_to_scripts(game, mission, &mut self.homing_rounds);
+            lap.mark("scripts: awareness");
             crate::spans::time("scripts: lua", || mission.tick(f64::from(STEP)));
+            lap = crate::spans::Lap::new();
             game.stopped = mission.world_stopped();
             let waking = mission.world().borrow().wake_queue.len();
             if let Some(line) = self.stream_wait.step(game, waking, STEP) {
@@ -5635,6 +5656,7 @@ impl MissionLink {
                     eprintln!("outposts census: {outposts}");
                 }
             }
+            lap.mark("scripts: censuses");
             // The scripts' own interface runs too: its animations finish
             // and their callbacks run (`MrxGuiCinematic.ShowMovie` plays
             // a cutscene's movie only once its fade-in animation is done,
@@ -5642,6 +5664,7 @@ impl MissionLink {
             // 10_BRV_J and PmcCon003's 12_CAR_J never ended, rounds 23
             // and 28).
             m2_game::gui_runtime::tick(mission.lua(), f64::from(STEP));
+            lap.mark("scripts: interface");
             (self.cover).step(m2_game::gui_runtime::player_cover(mission.lua()));
             lines.extend(mission.take_log());
             // The parts' states applied last step: what they hid no
@@ -6037,9 +6060,11 @@ impl MissionLink {
                     }
                 }
             }
+            lap.mark("scripts: commands");
             if let Some(line) = tutorial(mission) {
                 self.tutorial = line;
             }
+            lap.mark("scripts: tutorial");
             crate::spans::time("scripts: markers", || {
                 follow_markers(game, mission, &mut self.marked, &mut self.markers_logged);
                 let w = mission.world().borrow();
@@ -6069,21 +6094,26 @@ impl MissionLink {
                     eprintln!("{line}");
                 }
             });
+            lap = crate::spans::Lap::new();
             if let Some(job) = &mut self.job {
                 for line in job.update(mission, game.focus(), STEP) {
                     eprintln!("{line}");
                     lines.push(line);
                 }
             }
+            lap.mark("scripts: jobs");
             crate::spans::time("scripts: props", || break_props(game, mission));
+            lap = crate::spans::Lap::new();
             let w = mission.world().borrow();
             if let Some(m) = w.hud.messages.last() {
                 self.message = Some((m.clone(), mission.text(&m.text), 0.0));
             }
             drop(w);
             mission.world().borrow_mut().hud.messages.clear();
+            lap.mark("scripts: messages");
         }
         self.write(lines);
+        lap.mark("scripts: messages");
     }
 
     /// Whether the scripts' "player joined" callback is called for her
@@ -16303,6 +16333,98 @@ mod tests {
         };
         assert!(mission.player_joined());
         link
+    }
+
+    /// Runs `link` for one 0.1 s step of the scripts: the `hitch:` line of
+    /// a frame that held it.
+    fn step_logged(link: &mut super::MissionLink, game: &mut crate::game::Game) -> String {
+        let _ = crate::spans::take_frame();
+        crate::spans::time("scripts", || link.tick(game, super::STEP));
+        crate::hitch_line(500.0, 16.0, 1, &crate::spans::take_frame())
+    }
+
+    // Slow work in a part of the step that had no name (#1759, here the
+    // scripts' interface): its time reaches the line under the part's own
+    // name, and no other's.
+    #[test]
+    fn a_slow_part_of_the_scripts_step_is_named_in_the_hitch_line() {
+        use crate::spans::FakeClock;
+        use std::time::Duration;
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        {
+            let super::State::Running(mission) = &link.state else {
+                panic!("the scripts run");
+            };
+            let lua = mission.lua();
+            let slow = lua.create_function(|_, ()| {
+                FakeClock::pass(Duration::from_millis(400));
+                Ok(())
+            });
+            let gui = lua.create_table().unwrap();
+            gui.set("Run", slow.unwrap()).unwrap();
+            lua.globals().set("MrxGuiBase", gui).unwrap();
+        }
+        let _clock = FakeClock::stop(Duration::ZERO);
+        let line = step_logged(&mut link, &mut game);
+        assert!(
+            line.ends_with(
+                "; scripts parts: interface 400.00, smaller ones 0.00, no name 0.00 of 400.00"
+            ),
+            "{line}"
+        );
+    }
+
+    // Each part is there, with the time that passed in it, and the parts
+    // are none within another: they and the rest make up the step.
+    #[test]
+    fn every_part_of_the_scripts_step_has_its_name_in_the_hitch_line() {
+        use crate::spans::FakeClock;
+        use std::time::Duration;
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        // A millisecond passes at each reading, so no part takes none.
+        let _clock = FakeClock::stop(Duration::from_millis(1));
+        let line = step_logged(&mut link, &mut game);
+        let (_, parts) = line.split_once("; scripts parts: ").expect("the parts");
+        for name in [
+            "before music",
+            "minimap",
+            "props told",
+            "vehicles told",
+            "people told",
+            "targets",
+            "support",
+            "awareness",
+            "censuses",
+            "interface",
+            "commands",
+            "tutorial",
+            "jobs",
+            "messages",
+            // Those named before.
+            "music",
+            "deliveries",
+            "context offer",
+            "stock",
+            "strikes",
+            "look",
+            "lua",
+            "markers",
+            "props",
+        ] {
+            assert!(
+                parts.split(", ").any(|p| {
+                    p.strip_prefix(name)
+                        .is_some_and(|ms| ms.trim_start().parse::<f32>().is_ok_and(|ms| ms >= 1.0))
+                }),
+                "{name}: {line}"
+            );
+        }
+        // Unnamed are only the moments between a part timed by itself and
+        // the lap round it: one each side of the six, and the step's own
+        // two ends.
+        assert!(parts.contains("no name 14.00 of "), "{line}");
     }
 
     // The scripts load the pilots' voice banks as they start, before the
