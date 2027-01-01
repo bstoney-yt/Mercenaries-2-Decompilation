@@ -3770,12 +3770,34 @@ impl Npc {
     /// 360's use task ends when its seat is no longer usable
     /// (0x822B22E0).
     pub fn drop_use(&mut self) {
-        if let Some((job, phase)) = self.using.take() {
-            self.gave_up = Some("the thing is gone");
-            if !matches!(phase, UsePhase::Walk(_)) {
-                self.character.position = job.entrance;
-            }
+        self.give_up("the thing is gone");
+        if let Some((job, phase)) = self.using.take()
+            && !matches!(phase, UsePhase::Walk(_))
+        {
+            self.character.position = job.entrance;
         }
+    }
+
+    /// Something other than the scripts makes them give up what they use:
+    /// `why` is kept, and logged for one in a seat they were ordered to (the
+    /// order is done by then, so its own line does not say). To be called
+    /// while they still use it.
+    fn give_up(&mut self, why: &'static str) {
+        if self.using.is_none() {
+            return;
+        }
+        self.gave_up = Some(why);
+        if let Some(line) = self.left_seat(why) {
+            eprintln!("{line}");
+        }
+    }
+
+    /// The log's line for one leaving a seat they were ordered to; `None`:
+    /// they are in none.
+    fn left_seat(&self, why: &str) -> Option<String> {
+        let who = self.spawn.unwrap_or(0);
+        self.seated_by_order()
+            .then(|| format!("people: {who:08x} leaves the seat they were ordered to: {why}"))
     }
 
     /// Why they last gave up a thing they used or were on their way to.
@@ -3788,8 +3810,12 @@ impl Npc {
         self.seated_at_use() && self.using.is_some_and(|(j, _)| j.ordered)
     }
 
-    /// Told to leave what they use: on the way there, they give it up;
-    /// seated, they get off. Whether they are still in the seat.
+    /// Told to leave what they use: seated, they get off; on the way there,
+    /// they give it up. For one the scripts sent there that is inferred: an
+    /// `Exit` waits behind the order to sit (0x822CEF18), unless its `Force`
+    /// has emptied the queue (0x822CEE48), and then that order is gone. For
+    /// one the thing itself called over it is invented. Whether they are
+    /// still in the seat.
     pub fn leave_use(&mut self) -> bool {
         match self.using {
             Some((_, UsePhase::Walk(_))) => self.using = None,
@@ -3863,11 +3889,7 @@ impl Npc {
                 Some((job, UsePhase::Sit))
             }
             UsePhase::Sit if self.use_over(&job) || self.use_disturbed().is_some() => {
-                if job.ordered {
-                    let why = self.use_disturbed().unwrap_or("their time is up");
-                    let who = self.spawn.unwrap_or(0);
-                    eprintln!("people: {who:08x} leaves the seat they were ordered to: {why}");
-                }
+                self.give_up(self.use_disturbed().unwrap_or("their time is up"));
                 self.get_off(job)
             }
             UsePhase::Exit(c) if over(&self.rig, c) => {
@@ -3899,8 +3921,8 @@ impl Npc {
         };
         let late = (t > USE_GIVE_UP).then_some("they did not get to its entrance in time");
         if let Some(why) = self.use_disturbed().or(late) {
+            self.give_up(why);
             self.using = None;
-            self.gave_up = Some(why);
             return None;
         }
         let to = (job.entrance - self.character.position).with_y(0.0);
@@ -6607,9 +6629,8 @@ impl Npc {
         }
         if self.down.is_some() {
             self.stagger = None;
-            if self.using.take().is_some() {
-                self.gave_up = Some("they were knocked down");
-            }
+            self.give_up("they were knocked down");
+            self.using = None;
             self.update_down(dt);
             return;
         }
@@ -19291,6 +19312,61 @@ pub(crate) mod tests {
         n.drop_use();
         assert_eq!(n.using(), None);
         assert_eq!(n.character.position, job.entrance);
+    }
+
+    /// However one leaves a seat they were ordered to, but by the scripts'
+    /// word, the log says why.
+    #[test]
+    fn one_put_out_of_an_ordered_seat_says_why() {
+        let physics = ground();
+        let mut rng = Rng::default();
+        let mut job = UseJob {
+            object: StaticKey::Entity(1),
+            seat: 2,
+            entrance: Vec3::new(1.0, 0.0, 0.0),
+            reach: USE_REACH,
+            seat_at: Vec3::new(1.0, 0.4, 0.0),
+            seat_yaw: 0.0,
+            duration: 30.0,
+            enter: None,
+            idle: 0,
+            exit: None,
+            ordered: true,
+        };
+        let seated = |job| {
+            let post = Brain::Post { facing: 0.0 };
+            let mut n = Npc::new(0, &rig(), Vec3::ZERO, 0.0, post, Some(7));
+            n.landed = true;
+            n.start_use(job);
+            assert_eq!(n.left_seat("x"), None, "only on the way");
+            n.using = Some((job, UsePhase::Sit));
+            n
+        };
+        let mut n = seated(job);
+        let line = n.left_seat("they were hit").unwrap();
+        assert!(line.contains("00000007") && line.ends_with("they were hit"));
+        n.hit = true;
+        assert!(!n.update_use(0.1));
+        assert_eq!(n.gave_up(), Some("they were hit"));
+
+        let mut n = seated(job);
+        n.down = Some(Down::Subduing(1.0));
+        n.update(&physics, &mut rng, None, 0.1);
+        assert_eq!(
+            (n.using(), n.gave_up()),
+            (None, Some("they were knocked down"))
+        );
+
+        let mut n = seated(job);
+        n.drop_use();
+        assert_eq!((n.using(), n.gave_up()), (None, Some("the thing is gone")));
+
+        // The scripts' word is no mishap; a bench's own guest is not logged.
+        let mut n = seated(job);
+        n.leave_use();
+        assert_eq!((n.using(), n.gave_up()), (None, None));
+        job.ordered = false;
+        assert_eq!(seated(job).left_seat("x"), None);
     }
 
     /// Everyone blinks from the start; a knockdown shows Angry for its
