@@ -624,6 +624,11 @@ impl ParticleDraw {
     /// other type not at all. Of the 69 slots the records set, 68 are
     /// type 1 and one type 0 (PC data, 2026-11-12). Returns how many
     /// effects started.
+    ///
+    /// The drifting papers (`global_particle_flotsum_papers`) are a model
+    /// in the game, never squares ([`Particles::as_models`]); that model
+    /// is not drawn yet, so they show nothing
+    /// (docs/fidelity/gaps/white-particles-round-the-camera.md).
     pub fn set_ambient(
         &mut self,
         effects: &[m2_engine::atmosphere::AmbientEffect],
@@ -646,6 +651,9 @@ impl ParticleDraw {
                 };
                 if ok {
                     started += 1;
+                    if let Some(names) = templates.model_emitters.get(&id) {
+                        self.sim.as_models(names);
+                    }
                 }
             }
         }
@@ -978,6 +986,7 @@ impl ParticleDraw {
         };
         let none = Spread::default();
         let emitter = EmitterSpec {
+            name: 1,
             offset: Vec3::ZERO,
             pose: Quat::IDENTITY,
             axis: Vec3::Y,
@@ -1110,6 +1119,46 @@ pub fn back_blast_check(install: &m2_engine::Install) -> anyhow::Result<bool> {
         if ok { "PASS" } else { "FAIL" }
     );
     Ok(ok)
+}
+
+/// `--papers-check`: the ambient effect of drifting papers
+/// (`global_particle_flotsum_papers`) kept about the camera from the
+/// install's records for 20 s over flat ground, without a world or a
+/// window. The game draws its particles as a model (0x821DD0D8), never as
+/// squares (0x826F57A8), so it must give some off and none may be a square
+/// to draw. Prints `papers-check: PASS ...` or `FAIL ...`; whether it
+/// passed.
+pub fn papers_check(install: &m2_engine::Install) -> anyhow::Result<bool> {
+    let mut source = install.open_world()?;
+    let (templates, _) = Templates::read(&mut source, &Default::default());
+    let mut draw = ParticleDraw::load(
+        &mut m2_render::NullBackend::new(),
+        &mut MaterialCache::default(),
+        &mut source,
+        &templates,
+    )?;
+    let papers = m2_engine::atmosphere::AmbientEffect {
+        kind: 1,
+        template: m2_assets::name_hash("global_particle_flotsum_papers"),
+        radius: 25.0,
+        height: 0.5,
+        variance: 0.25,
+    };
+    let started = draw.set_ambient(&[papers], &templates);
+    for _ in 0..20 * 60 {
+        draw.sim.update_terrain(&|_, _| Some((0.0, Vec3::Y)));
+        draw.sim.step(&draw.lib, 1.0 / 60.0);
+    }
+    let mut squares = Vec::new();
+    draw.sim.sprites(&draw.lib, &mut squares);
+    let pass = started > 0 && draw.live() > 0 && squares.is_empty();
+    eprintln!(
+        "papers-check: {} {started} effects started, {} papers in the air, {} drawn as squares (the game: none)",
+        if pass { "PASS" } else { "FAIL" },
+        draw.live(),
+        squares.len(),
+    );
+    Ok(pass)
 }
 
 /// Template `id` and everything its links set off, each with its place and
@@ -1694,5 +1743,66 @@ mod tests {
             vec![(0, 2, false), (2, 3, true), (3, 4, false), (4, 6, true)]
         );
         assert!(runs(&[]).is_empty());
+    }
+
+    /// In the picture: an ambient effect whose emitter the game draws as a
+    /// model leaves the middle of the view as it was, where its white
+    /// squares stood; one without such a record still shows there.
+    #[test]
+    fn ambient_papers_draw_no_white_squares_round_the_camera() {
+        use m2_engine::atmosphere::AmbientEffect;
+        use m2_render::gpu::WgpuBackend;
+        const SIDE: u32 = 64;
+        let mut backend = match WgpuBackend::headless(SIDE, SIDE) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping: no GPU adapter ({e})");
+                return;
+            }
+        };
+        let mut middle = |shown: bool, model_emitters: HashMap<u32, Vec<u32>>| {
+            let (id, effect) = (0x8000_0001, 9);
+            let mut draw = ParticleDraw::endless(&mut backend, id, effect);
+            let e = &mut draw.lib.effects.get_mut(&effect).unwrap().emitters[0];
+            e.colour = vec![m2_assets::effect::ColourKey {
+                bgra: [255; 4],
+                intensity: 1.0,
+                unknown_6: 0.0,
+            }];
+            let templates = Templates {
+                names: HashMap::from([(id, "papers".to_owned())]),
+                model_emitters,
+                ..Templates::default()
+            };
+            // All of it in a point 5 m in front of the camera.
+            let papers = AmbientEffect {
+                kind: 0,
+                template: m2_assets::name_hash("papers"),
+                radius: 0.0,
+                height: 0.0,
+                variance: 0.0,
+            };
+            let ahead = Vec3::NEG_Z * 5.0;
+            draw.set_camera(ahead, Vec3::X, Vec3::Y, Vec3::NEG_Z);
+            assert_eq!(draw.set_ambient(&[papers], &templates), 1);
+            draw.step(0.04);
+            assert!(draw.live() > 0);
+            let view = View::perspective(Vec3::ZERO, Vec3::NEG_Z, 0.2, 1.0, 0.1, 100.0);
+            let mut queue = DrawQueue::new();
+            backend.begin_frame(&view).unwrap();
+            if shown {
+                draw.draw(&mut backend, &mut queue, &view).unwrap();
+            }
+            queue.flush(&view, &mut backend).unwrap();
+            backend.end_frame().unwrap();
+            let px = backend.read_pixels().unwrap();
+            let at = ((SIDE / 2 * SIDE + SIDE / 2) * 4) as usize;
+            [px[at], px[at + 1], px[at + 2]]
+        };
+        let empty = middle(false, HashMap::new());
+        let squares = middle(true, HashMap::new());
+        let model = middle(true, HashMap::from([(0x8000_0001, vec![1])]));
+        assert!(squares[0] > empty[0] + 40, "{squares:?} over {empty:?}");
+        assert_eq!(model, empty, "squares: {squares:?}");
     }
 }

@@ -113,6 +113,8 @@ impl Spread {
 /// One emitter's settings, read once.
 #[derive(Debug, Clone)]
 pub struct EmitterSpec {
+    /// Its name's hash (several of an effect's may share one).
+    pub name: u32,
     /// Where it sits in the effect, metres.
     pub offset: Vec3,
     /// Its turn (`TRFM`'s rotation), which its shape and axis follow.
@@ -456,6 +458,7 @@ impl EmitterSpec {
         );
         let frames: Vec<[f32; 4]> = e.textures.iter().filter_map(|&h| atlas.rect(h)).collect();
         Self {
+            name: effect::find(p, setting::NAME).map_or(0, Attr::int),
             offset: Vec3::new(
                 place(setting::POS_X),
                 place(setting::POS_Y),
@@ -1192,6 +1195,8 @@ struct Instance {
     key: Option<u64>,
     at: Vec3,
     scale: f32,
+    /// Its emitters drawn as models, by name ([`Particles::as_models`]).
+    as_models: Vec<u32>,
     age: f32,
     /// Constant-rate emitters give off particles until this age.
     until: f32,
@@ -1552,6 +1557,7 @@ impl Particles {
             key: None,
             at,
             scale,
+            as_models: Vec::new(),
             age: 0.0,
             until,
             stopped: false,
@@ -1843,6 +1849,15 @@ impl Particles {
             i.mesh = Some((source, true));
         }
         true
+    }
+
+    /// The effect started last draws its emitters called one of `names` as
+    /// models ([`crate::vehicle_parts::model_emitters`]): they give off as
+    /// before, but [`sprites`](Self::sprites) has no squares of theirs.
+    pub fn as_models(&mut self, names: &[u32]) {
+        if let Some(i) = self.instances.last_mut() {
+            i.as_models = names.to_vec();
+        }
     }
 
     /// Deletes every effect kept about the camera, its particles with it,
@@ -2321,6 +2336,9 @@ impl Particles {
             };
             for p in &inst.particles {
                 let e = &spec.emitters[usize::from(p.emitter)];
+                if inst.as_models.contains(&e.name) {
+                    continue;
+                }
                 if let Some(s) = sprite(e, p.at, p.age / p.life, p.scale, p.draw, p.turn) {
                     out.push(s);
                 }
@@ -2487,6 +2505,7 @@ mod tests {
     /// [`FRAME`]), then none; particles live 1 s.
     fn burst() -> EmitterSpec {
         EmitterSpec {
+            name: 1,
             offset: Vec3::Y,
             pose: Quat::IDENTITY,
             axis: Vec3::Y,
@@ -3192,6 +3211,33 @@ mod tests {
         // It goes with the light, like the other ambient effects.
         p.clear_about_camera();
         assert_eq!((p.running(), p.live()), (0, 0));
+    }
+
+    /// 0x826F57A8: only a buffer without a model fills the squares. The
+    /// particles are still given off and counted, an emitter of another
+    /// name keeps its squares, and so does the same effect started by a
+    /// template that names no model.
+    #[test]
+    fn an_emitter_drawn_as_a_model_has_no_squares() {
+        let mut e = burst();
+        e.rate = plain(20.0);
+        e.life = plain(10.0);
+        let mut other = e.clone();
+        other.name = 2;
+        let mut lib = library(e);
+        lib.effects.get_mut(&7).unwrap().emitters.push(other);
+        let squares = |names: &[u32]| {
+            let mut p = Particles::default();
+            assert!(p.spawn_about_camera(&lib, 7, 25.0, 3.0));
+            p.as_models(names);
+            p.step(&lib, 1.0);
+            let mut s = Vec::new();
+            p.sprites(&lib, &mut s);
+            (p.live(), s.len())
+        };
+        assert_eq!(squares(&[]), (40, 40));
+        assert_eq!(squares(&[1]), (40, 20));
+        assert_eq!(squares(&[2, 1]), (40, 0));
     }
 
     #[test]

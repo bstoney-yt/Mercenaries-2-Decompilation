@@ -218,9 +218,64 @@ pub fn effect_models(db: &Layer<'_>) -> Vec<(u32, u32, u32, u32)> {
         .collect()
 }
 
+/// The emitters each template draws as models and never as squares, by
+/// template id: every name its `EffectModel` records hold. From the 360
+/// code: the starting effect looks each emitter's name up among them
+/// (0x821D7B10) and its particle buffer takes the model (0x821DABF0);
+/// a buffer with one goes to the model drawing (0x821B6A98, 0x821DD0D8),
+/// and only a buffer without one to the squares (0x826F57A8).
+pub fn model_emitters(db: &Layer<'_>) -> HashMap<u32, Vec<u32>> {
+    let t = Table::new(db, "EffectModel");
+    t.templates()
+        .map(|id| {
+            let names = t.of_template(id).iter();
+            (id, names.filter_map(|r| t.word(r, EMITTER_FIELD)).collect())
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A template with two records (as most of the debris) has both its
+    /// emitters drawn as models, not only its first record's.
+    #[test]
+    fn every_record_names_an_emitter_drawn_as_a_model() {
+        let field = |name_hash, offset| m2_assets::layer::Field {
+            ty: 6,
+            name_hash,
+            unk_0x08: 0,
+            offset,
+            bit_shift: 0,
+            bit_width: 0,
+        };
+        // Per entity: its id, the emitter, the model.
+        let data: Vec<u8> = [7u32, 0xa1, 0xb1, 7, 0xa2, 0xb2, 8, 0xa3, 0xb1]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let db = Layer {
+            header: [0; 2],
+            enums: &[],
+            components: vec![m2_assets::layer::Component {
+                name: "EffectModel",
+                hash: name_hash("EffectModel"),
+                version: 0x51,
+                count: 3,
+                flags: 0,
+                record_size: 8,
+                fields: vec![field(EMITTER_FIELD, 0), field(MODEL_FIELD, 4)],
+                data: &data,
+                grouped: false,
+            }],
+            flgt: 0,
+            flags: &[],
+            uniq: &[],
+        };
+        let want = HashMap::from([(7, vec![0xa1, 0xa2]), (8, vec![0xa3])]);
+        assert_eq!(model_emitters(&db), want);
+    }
 
     fn haze() -> ModelEmitter {
         ModelEmitter {

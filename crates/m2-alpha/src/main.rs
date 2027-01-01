@@ -439,6 +439,9 @@ struct Options {
     /// `--back-blast-check`: which way the RPG's back blast goes
     /// ([`particles::back_blast_check`]).
     back_blast_check: bool,
+    /// `--papers-check`: whether the drifting papers, which the game draws
+    /// as a model, are drawn as squares ([`particles::papers_check`]).
+    papers_check: bool,
     /// `--camera-check <kind>`: the pad's cameras driven by a scripted
     /// stick, offscreen, PASS/FAIL against the 360 ([`camera_check`]).
     camera_check: Option<String>,
@@ -1312,6 +1315,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--coupled-guns-check" => o.coupled_guns_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
+            "--papers-check" => o.papers_check = true,
             "--wreck-blast-check" => {
                 o.wreck_blast_check = true;
                 o.drive = true;
@@ -2796,6 +2800,13 @@ fn run(
             anyhow::bail!("--back-blast-check needs the game (--install)");
         };
         let pass = particles::back_blast_check(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.papers_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--papers-check needs the game (--install)");
+        };
+        let pass = particles::papers_check(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     // No models named: the island (or, without an install, Jennifer's

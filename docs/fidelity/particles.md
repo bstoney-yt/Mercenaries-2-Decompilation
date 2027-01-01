@@ -50,7 +50,10 @@ speed (+0xD4), spread (+0xE8), inherited velocity (+0xFC) and particle
 life (+0x110). +0x1F4 is the emitter's model name, +0x1FC its model and
 +0x207 its face-the-camera flag, filled from the `EffectModel`
 component at start (`PType`, `Model`, `FaceCamera`; table 0x8365529C).
-Traced.
+Traced. An emitter with a model has its particles drawn as that model
+(0x821B6A98, 0x821DD0D8), one without as flat squares (0x826F57A8), never
+both. Traced (2026-12-31); see
+[white-particles-round-the-camera.md](gaps/white-particles-round-the-camera.md).
 
 **A keyed setting** (`EffectKey_Eval` 0x821DF920). Traced:
 
