@@ -58,6 +58,18 @@ pub fn own_rate(monitor: Option<&MonitorHandle>) -> u32 {
         .map_or(60, hz)
 }
 
+/// The refresh rate of the monitor `window` is on, in millihertz, for the
+/// log: none if the system doesn't say, where [`own_rate`] takes 60. On
+/// Windows it comes in whole hertz (59.94 Hz may read 59 or 60).
+pub fn refresh(window: &Window) -> Option<u32> {
+    known(window.current_monitor()?.refresh_rate_millihertz())
+}
+
+/// A rate that is one: Windows gives 0 or 1 Hz for "the hardware's default".
+fn known(millihertz: Option<u32>) -> Option<u32> {
+    millihertz.filter(|&r| r > 1000)
+}
+
 /// The modes `monitor` offers, each size and rate once.
 pub fn modes(monitor: Option<&MonitorHandle>) -> Vec<Mode> {
     let mut modes: Vec<Mode> = monitor
@@ -1021,6 +1033,11 @@ mod tests {
         assert_eq!(hz(164_999), 165);
         assert_eq!(hz(143_856), 144);
         assert_eq!(own_rate(None), 60);
+        // The log says so instead of taking 60.
+        assert_eq!(known(None), None);
+        assert_eq!(known(Some(0)), None);
+        assert_eq!(known(Some(1000)), None);
+        assert_eq!(known(Some(59_940)), Some(59_940));
         assert!(modes(None).is_empty());
     }
 
