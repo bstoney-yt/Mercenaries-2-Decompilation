@@ -22,12 +22,13 @@
 //! the 360 code) that leaves a state when its length has passed and
 //! weighs it against the action level at its interval. What the scripts
 //! ask for (`TransitionMusic`) still plays at once here, where the 360
-//! takes it up on its machine's next run and after the state's delay.
+//! takes it up on its machine's next run and after the state's delay. Only
+//! a state that hands on to the one for the action there is
+//! (`hijack_success`) waits for that run here too.
 //!
-//! Not done: the action level's counts (the game counts nobody yet, so
-//! combat does not raise the score), a piece running out (the game does
-//! not say when), and interrupting states giving back their piece's
-//! place. The first contract turns dynamic music off as it starts.
+//! Not done: a piece running out (the game does not say when), and the
+//! place in a piece an interrupting state (`pause`) took over from: it
+//! starts again. The first contract turns dynamic music off as it starts.
 //!
 //! The radios' playlists are kept here too ([`Music::playlist`]); the game
 //! plays one near its radio (`m2_engine::music_source`).
@@ -244,10 +245,34 @@ impl Music {
     /// changes.
     pub fn transition(&mut self, state: &str) -> Option<Command> {
         // The machine takes it up at its next run (`0x82341570`); what
-        // plays changes at once here.
-        self.machine().ask(state);
+        // plays changes at once here, unless the state may hand on to
+        // another: [`Self::update`] then goes where the machine does.
         self.asks = self.asks.wrapping_add(1);
+        let machine = self.machine();
+        if machine.ask(state) && machine.follows_action(state) {
+            return None;
+        }
         self.go(state)
+    }
+
+    /// A radio begins: the score goes to the radios' own state (`source`,
+    /// by the name hash `Sound.SetSourceMusic` gave), from where it still
+    /// moves to the combat music by itself (0x82362E30). What the state
+    /// itself plays is not heard under the radio. False, and nothing done,
+    /// when the faction has no such state.
+    pub fn enter_source(&mut self, hash: u32) -> bool {
+        let Some(name) = self
+            .machine()
+            .states
+            .iter()
+            .map(|s| s.name.clone())
+            .find(|n| m2_assets::name_hash(n) == hash)
+        else {
+            return false;
+        };
+        self.machine().ask(&name);
+        self.go(&name);
+        true
     }
 
     /// Goes back to `state`, the one kept as a radio began, and returns
@@ -288,13 +313,12 @@ impl Music {
         Some(Command::Music(cue))
     }
 
-    /// Cue `cue` now plays (or nothing does) because other scripts said
-    /// so: the pause menu's own (`MrxSound.EnterPauseState` and
-    /// `ExitPauseState`, run by the HUD's scripts). A later transition
-    /// here starts its state's piece again, not keeping a piece that no
-    /// longer plays.
-    pub fn heard(&mut self, cue: Option<String>) {
-        self.playing = cue;
+    /// The piece of the state it is in, if it has one: what plays again
+    /// when a state that interrupts is left (`pause`, whatever is asked for
+    /// then: 0x82363CE0). The pause menu's music is the HUD's scripts', a
+    /// world of their own, so this score never hears of it.
+    pub fn playing(&self) -> Option<&str> {
+        self.playing.as_deref()
     }
 
     /// The state the scripts last asked for.
@@ -413,19 +437,50 @@ mod tests {
         assert_eq!(m.restore("explore"), Some("mu_explore".into()));
     }
 
-    #[test]
-    fn after_the_pause_menus_silence_the_state_plays_again() {
+    /// A faction as the scripts declare one, as far as its hijacks go.
+    fn with_hijacks() -> Music {
+        use crate::music_machine::{State, flag};
         let mut m = Music::default();
         m.set_faction("pmc");
-        m.bind("mu_fac_pmc_explore_01", "explore");
-        assert!(m.transition("explore").is_some());
-        // The HUD's scripts: `pause` (`mu_shell_01`), then `silence`.
-        m.heard(Some("mu_shell_01".into()));
-        m.heard(None);
-        assert_eq!(
-            m.transition("explore"),
-            Some(Command::Music(Some("mu_fac_pmc_explore_01".into())))
-        );
+        for (name, level, flags) in [
+            ("explore", 0, 0),
+            ("hijack", -1, flag::NO_DELAY),
+            ("hijack_success", 3, flag::FOLLOWS_ACTION),
+        ] {
+            m.machine().add_state(State {
+                name: name.into(),
+                length: 0.0,
+                level,
+                delay: 0.0,
+                interval: 0.0,
+                least: 0.0,
+                flags,
+                thresholds: (0.0, 0.0),
+                transitions: Vec::new(),
+            });
+            m.bind(&format!("mu_{name}"), name);
+        }
+        // Handed on at once (kind 3) where there is no action.
+        let hands_on = m
+            .machine()
+            .add_transition("hijack_success", "explore", 1.0, 0, 3);
+        assert!(hands_on);
+        m
+    }
+
+    #[test]
+    fn a_hijack_done_with_nobody_about_goes_straight_to_exploring() {
+        let cue = |c: &str| Some(Command::Music(Some(c.to_owned())));
+        for (aware, piece) in [(0, "mu_explore"), (1, "mu_hijack_success")] {
+            let mut m = with_hijacks();
+            assert_eq!(m.transition("hijack"), cue("mu_hijack"));
+            m.update(0.1, 1.0, [0, 0, 0, aware], true, false, || 0.5);
+            let asks = m.asks();
+            assert_eq!(m.transition("hijack_success"), None, "not yet");
+            assert_eq!(m.asks(), asks + 1);
+            let next = m.update(0.1, 1.0, [0, 0, 0, aware], true, false, || 0.5);
+            assert_eq!(next, cue(piece), "{aware} aware of her");
+        }
     }
 
     #[test]

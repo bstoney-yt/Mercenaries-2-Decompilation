@@ -138,6 +138,7 @@ impl CarInputs {
             throttle,
             steer: self.steer,
             brake: self.handbrake > 0.0,
+            foot_brake: 0.0,
             parked: false,
         }
     }

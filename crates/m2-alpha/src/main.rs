@@ -57,6 +57,7 @@ mod autoplay_check;
 mod bars;
 mod beam_check;
 mod bench;
+mod bike_bars_check;
 mod bike_log;
 mod binoculars;
 mod blip;
@@ -70,8 +71,10 @@ mod car_pad;
 mod carry_check;
 mod cheats;
 mod combat;
+mod combat_music_check;
 mod config;
 mod coop;
+mod coupled_guns_check;
 mod cover;
 mod crew_gun_check;
 mod death;
@@ -111,6 +114,7 @@ mod homing;
 mod input;
 mod jobs;
 mod jump_check;
+mod jump_fire_check;
 mod keytable;
 mod knockdown_check;
 mod ladders;
@@ -175,6 +179,7 @@ mod spray_check;
 mod stack;
 mod startup;
 mod strikes;
+mod structure_check;
 mod stumble_check;
 mod subtitles;
 mod support;
@@ -374,6 +379,9 @@ struct Options {
     /// `--fanfare-check`: the contract-complete panel closed with Enter
     /// ([`fanfare_check`]).
     fanfare_check: bool,
+    /// `--combat-music-check`: the score by the scripts' own states, with
+    /// soldiers aware of her and without ([`combat_music_check`]).
+    combat_music_check: bool,
     /// `--sea-check`: the sea's foam over a flat bed, offscreen
     /// ([`sea_check`]).
     sea_check: bool,
@@ -401,6 +409,9 @@ struct Options {
     /// `--soldier-round-check`: how fast soldiers' rounds and hers fly
     /// ([`soldier_round_check`]).
     soldier_round_check: bool,
+    /// `--bike-bars-check`: whether motorbikes' handlebars are drawn turning
+    /// ([`bike_bars_check`]).
+    bike_bars_check: bool,
     /// `--crew-gun-check`: which guns of crewed vehicles fire at her
     /// ([`crew_gun_check`]).
     crew_gun_check: bool,
@@ -417,6 +428,9 @@ struct Options {
     /// `--gunner-wander-check`: how far apart a crewed gun truck's rounds
     /// at her go ([`gunner_wander_check`]).
     gunner_wander_check: bool,
+    /// `--coupled-guns-check`: how many rounds real vehicles' coupled guns
+    /// and pods fire at a shot and a second ([`coupled_guns_check`]).
+    coupled_guns_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -545,6 +559,9 @@ struct Options {
     /// `--disguise-check`: her vehicle disguise and a run-over
     /// ([`disguise_check`]).
     disguise_check: bool,
+    /// `--provoked-disguise-check`: soldiers she provoked, and her disguise
+    /// as their faction ([`provoked_disguise_check`]).
+    provoked_disguise_check: bool,
     /// With `--screenshot` on foot: hits she takes just before the
     /// picture, from these directions (degrees clockwise from where the
     /// camera looks), to see the HUD's hit arcs.
@@ -689,6 +706,9 @@ struct Options {
     low_health_check: bool,
     /// `--low-roof-check`: swum in under a quay ([`low_roof_check`]).
     low_roof_check: bool,
+    /// `--structure-check`: what each kind of structure loses to each
+    /// weapon class, against the damage table ([`structure_check`]).
+    structure_check: bool,
     /// `--drown-check` with `--mission --skip-to OilCon020`: who dies in
     /// deep water and who swims ([`drown_check`]).
     drown_check: bool,
@@ -697,6 +717,8 @@ struct Options {
     passers_by_check: bool,
     /// `--walk-check`: steps lost with the stick held ([`walk_check`]).
     walk_check: bool,
+    /// `--jump-fire-check` ([`jump_fire_check`]).
+    jump_fire_check: bool,
     /// `--knock-nearest <s>` with `--screenshot` on foot: that many
     /// seconds in, she is put 1.2 m from the nearest person, facing
     /// them, and bashes them a fifth of a second after; then each second
@@ -1263,6 +1285,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--fuel-check" => o.fuel_check = true,
             "--ragdoll-check" => o.ragdoll_check = true,
             "--fanfare-check" => o.fanfare_check = true,
+            "--combat-music-check" => o.combat_music_check = true,
             "--sea-check" => o.sea_check = true,
             "--pda-check" => o.pda_check = true,
             "--gps-check" => o.gps_check = true,
@@ -1272,11 +1295,13 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--round-check" => o.round_check = true,
             "--spray-check" => o.spray_check = true,
             "--soldier-round-check" => o.soldier_round_check = true,
+            "--bike-bars-check" => o.bike_bars_check = true,
             "--crew-gun-check" => o.crew_gun_check = true,
             "--mounted-gun-check" => o.mounted_gun_check = true,
             "--vehicle-round-check" => o.vehicle_round_check = true,
             "--vehicle-sounds-check" => o.vehicle_sounds_check = true,
             "--gunner-wander-check" => o.gunner_wander_check = true,
+            "--coupled-guns-check" => o.coupled_guns_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
@@ -1731,6 +1756,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--stagger-check" => o.stagger_check = true,
             "--stumble-check" => o.stumble_check = true,
             "--disguise-check" => o.disguise_check = true,
+            "--provoked-disguise-check" => o.provoked_disguise_check = true,
             "--look-pickup" => {
                 o.look_pickup = Some(value()?.parse().context("--look-pickup expects metres")?)
             }
@@ -1763,9 +1789,11 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--jump-check" => o.jump_check = true,
             "--low-health-check" => (o.low_health_check, o.mission) = (true, true),
             "--low-roof-check" => o.low_roof_check = true,
+            "--structure-check" => o.structure_check = true,
             "--drown-check" => o.drown_check = true,
             "--passers-by-check" => o.passers_by_check = true,
             "--walk-check" => o.walk_check = true,
+            "--jump-fire-check" => o.jump_fire_check = true,
             "--walk-seconds" => o.walk_seconds = Some(value()?.parse()?),
             "--part-destroy-check" => {
                 o.part_destroy_check = true;
@@ -2643,6 +2671,13 @@ fn run(
         let pass = soldier_round_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
+    if options.bike_bars_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--bike-bars-check needs the game (--install)");
+        };
+        let pass = bike_bars_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
     if options.crew_gun_check {
         let Some(install) = &install else {
             anyhow::bail!("--crew-gun-check needs the game (--install)");
@@ -2678,11 +2713,28 @@ fn run(
         let pass = gunner_wander_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
+    if options.coupled_guns_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--coupled-guns-check needs the game (--install)");
+        };
+        let pass = coupled_guns_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
     if options.fanfare_check {
         let Some(install) = &install else {
             anyhow::bail!("--fanfare-check needs the game (--install)");
         };
         errlog::exit(if fanfare_check::run(install) { 0 } else { 1 });
+    }
+    if options.combat_music_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--combat-music-check needs the game (--install)");
+        };
+        errlog::exit(if combat_music_check::run(install) {
+            0
+        } else {
+            1
+        });
     }
     if options.sea_check {
         let Some(install) = &install else {
@@ -4663,6 +4715,16 @@ fn screenshot_scene(
             }
             Ok(())
         })?;
+    } else if options.jump_fire_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        jump_fire_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
     } else if options.low_roof_check && game.on_foot && game.scene.player.is_some() {
         let mut i = 0u32;
         low_roof_check::run(&mut game, tick, |game, intent| {
@@ -4679,6 +4741,16 @@ fn screenshot_scene(
             game.step(intent, tick);
             i += 1;
             if i.is_multiple_of(10) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
+    } else if options.structure_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        structure_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
                 render(&mut backend, game, fov, aspect, None)?;
             }
             Ok(())
@@ -4708,6 +4780,8 @@ fn screenshot_scene(
             }
             Ok(())
         })?;
+    } else if options.provoked_disguise_check {
+        provoked_disguise_check();
     } else if options.disguise_check {
         disguise_check();
     } else if options.pda_pause_check && game.on_foot && game.scene.player.is_some() {
@@ -10318,6 +10392,58 @@ fn disguise_check() -> bool {
         );
     }
     eprintln!("disguise-check: {}", if all { "PASS" } else { "FAIL" });
+    all
+}
+
+/// `--provoked-disguise-check`: whether soldiers she provoked let her be
+/// while she is disguised as their faction, on the game's own people code,
+/// offscreen. A VZ soldier she hurt and one who saw nothing of it fight
+/// her; disguised as VZ, neither does (the 360 judges a disguised player
+/// by her vehicle's faction in place of a mind's own feeling, 0x822CED18);
+/// the disguise gone, both do again. Prints a line each and PASS or FAIL.
+fn provoked_disguise_check() -> bool {
+    use crate::npc::{Brain, Npc, People};
+    use m2_math::glam::Vec3;
+    let mut people = People::default();
+    for k in 0..2u32 {
+        let mut n = Npc::new(
+            0,
+            &crate::npc::empty_rig(),
+            Vec3::X * 5.0 * k as f32,
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(9 + k),
+        );
+        n.landed = true;
+        n.soldier = false;
+        n.faction = Some("Vza");
+        people.npcs.push(n);
+    }
+    // VZ at peace with her: only the provocation turns them on her.
+    people.set_hostile(Default::default());
+    people.npcs[0].hurt(1.0, Vec3::ZERO);
+    let mut all = true;
+    for (what, disguise, want) in [
+        ("one hurt, no disguise", None, true),
+        ("then disguised as VZ", Some("Vza"), false),
+        ("then the disguise gone", None, true),
+    ] {
+        people.set_disguise(disguise);
+        people.pursue(1.0 / 60.0);
+        let fight = [people.npcs[0].soldier, people.npcs[1].soldier];
+        let ok = fight == [want; 2];
+        all &= ok;
+        eprintln!(
+            "provoked-disguise-check: {what}: the one she hurt {}, the other {}: {}",
+            if fight[0] { "fights" } else { "lets her be" },
+            if fight[1] { "fights" } else { "lets her be" },
+            if ok { "PASS" } else { "FAIL" }
+        );
+    }
+    eprintln!(
+        "provoked-disguise-check: {}",
+        if all { "PASS" } else { "FAIL" }
+    );
     all
 }
 
@@ -17508,6 +17634,8 @@ impl Running {
         }
         let buttons = std::mem::take(&mut self.buttons);
         let selected = buttons.iter().any(|b| b == "selection");
+        let told = selected && !self.hud.menu;
+        mission::selection(self.mission.as_mut(), &self.game, told);
         if self.hud.game.is_some() {
             let mut state = gamehud::HudState::of(&mut self.game);
             state.buttons = buttons;
@@ -18079,9 +18207,10 @@ impl Running {
             m.medevac();
         }
         if let Some(cue) = news.music {
-            self.audio.music_cue(cue.as_deref());
-            if let Some(m) = &mut self.mission {
-                m.music_heard(cue);
+            let audio = &mut self.audio;
+            match &mut self.mission {
+                Some(m) => m.pause_music(cue, |cue, at| audio.music_cue_at(cue, at)),
+                None => audio.music_cue(cue.as_deref()),
             }
         }
         for unused in &news.unused {
@@ -21233,6 +21362,7 @@ fn gravity_check(game: &Game) {
                 Vec3::new(0.0, ledge + spec.ride_height() + 0.5, -200.0),
                 0.0,
             );
+            p.set_player_aboard(id, true);
             let full = VehicleControls {
                 throttle: 1.0,
                 ..VehicleControls::default()
@@ -22465,6 +22595,12 @@ mod disguise_check_tests {
     #[test]
     fn the_disguise_check_passes() {
         assert!(super::disguise_check());
+    }
+
+    /// The `--provoked-disguise-check` cases pass on the game's own code.
+    #[test]
+    fn the_provoked_disguise_check_passes() {
+        assert!(super::provoked_disguise_check());
     }
 }
 

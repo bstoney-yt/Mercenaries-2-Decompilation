@@ -816,6 +816,7 @@ impl Traffic {
                         throttle: ((want - speed) * 0.1).clamp(-1.0, 1.0),
                         steer: (off * 10.0 / std::f32::consts::PI).clamp(-1.0, 1.0),
                         brake: false,
+                        foot_brake: 0.0,
                         parked: false,
                     },
                 );
@@ -1940,6 +1941,27 @@ pub(crate) mod tests {
         goes(&mut t, &mut p, &v, Some(0), 1.0);
         let far = goes(&mut t, &mut p, &v, None, 5.0);
         assert!(far < 1.0, "hers, went {far:.1} m");
+    }
+
+    // Its engine pushes it as the 360's does a car no player is in
+    // (0x8219C518, 0.025 m/s² a newton-metre), not by its wheels as hers:
+    // five tonnes and all, it is soon at the speed its patrol asks.
+    #[test]
+    fn a_truck_on_its_patrol_gathers_speed_by_its_engines_own_push() {
+        let sped = |aboard: bool| {
+            let (mut t, mut p, v) = truck_on_patrol(7, &["seat_driver"]);
+            t.patrols.get_mut(&7).unwrap().haste = 0.175;
+            let id = v[0].id.unwrap();
+            p.set_player_aboard(id, aboard);
+            goes(&mut t, &mut p, &v, None, 3.0);
+            p.vehicle_speed(id)
+        };
+        let (alone, aboard) = (sped(false), sped(true));
+        assert!(alone > 6.0, "{alone:.2} m/s after 3 s");
+        assert!(
+            alone > aboard * 1.2,
+            "{alone:.2} m/s, {aboard:.2} by its wheels"
+        );
     }
 
     // Its path turns off square, as OilCon002's trucks' do from where they

@@ -1796,6 +1796,7 @@ impl VehicleSpec {
         if records.is_empty() || self.tracked || self.wheels.is_empty() {
             return self;
         }
+        self.hang_on_steering_column(records);
         let wheels: Vec<WheelSpec> = records
             .iter()
             .filter_map(|r| {
@@ -1836,6 +1837,70 @@ impl VehicleSpec {
             self.spring_wheels = Some(wheels.into());
         }
         self
+    }
+
+    /// Has a motorbike's handlebars, and all that hangs on them, turn with
+    /// its front wheel. Its front record's `VisYawBone` is the node the
+    /// original turns by the steering (0x824157E0, 0x82415908): on all seven
+    /// ordinary motorbikes of the 360 data, and the sidecar's, the bars', two
+    /// nodes above the tyre and off its axle, so finding the wheel by its
+    /// shape stops short of it, at the fork.
+    ///
+    /// Only for a vehicle with one such record, whose node holds one wheel: a
+    /// car's front wheels each have their own, on their axle.
+    fn hang_on_steering_column(&mut self, records: &[crate::tuning::CarWheel]) {
+        let mut yaws = (records.iter())
+            .filter(|r| !r.back && r.yaw != 0)
+            .filter_map(|r| self.node_names.iter().position(|&h| h == r.yaw));
+        let (Some(yaw), None) = (yaws.next(), yaws.next()) else {
+            return;
+        };
+        let under: Vec<usize> = (0..self.node_wheel.len())
+            .filter(|&i| self.is_under(i, yaw))
+            .collect();
+        let mut wheels = under.iter().filter_map(|&i| self.node_wheel[i]);
+        let Some(wheel) = wheels.next() else {
+            return;
+        };
+        if wheels.any(|w| w != wheel) || !self.wheels.get(wheel).is_some_and(|w| w.steers) {
+            return;
+        }
+        // A node past the end spins ([`node_rolls`](Self::node_rolls)).
+        self.node_rolls.resize(self.node_wheel.len(), true);
+        for i in under {
+            if self.node_wheel[i].is_none() {
+                self.node_wheel[i] = Some(wheel);
+                self.node_rolls[i] = false;
+            }
+        }
+    }
+
+    /// Whether node `node` is `top` or hangs under it.
+    fn is_under(&self, node: usize, top: usize) -> bool {
+        let up = |i: &usize| Some(usize::from((*self.node_parents.get(*i)?)?));
+        std::iter::successors(Some(node), up)
+            .take(self.node_parents.len() + 1)
+            .any(|i| i == top)
+    }
+
+    /// The node a motorbike's front wheel is steered by, when it is not on
+    /// the wheel's axle: its handlebars, which hold the fork and wheel
+    /// ([`with_car_wheels`](Self::with_car_wheels) hangs them on the wheel).
+    pub fn steering_column(&self) -> Option<usize> {
+        self.steered_nodes().into_iter().find(|&i| {
+            let parent = self.node_parents.get(i).copied().flatten();
+            let (Some(parent), Some(w)) = (parent, self.node_wheel[i]) else {
+                return false;
+            };
+            let off = (self.rest[i].w_axis.truncate() - self.wheels[w].centre).with_x(0.0);
+            // On the axle as the wheels are found (`wheels_from_boxes`).
+            let slack = 0.1 * self.wheels[w].radius + 0.02;
+            !self.spins(i)
+                && self.node_wheel.get(usize::from(parent)) != Some(&Some(w))
+                && off.length() > slack
+                && (0..self.node_wheel.len())
+                    .any(|k| k != i && self.spins(k) && self.is_under(k, i))
+        })
     }
 
     pub fn tuned(mut self, tuning: Option<VehicleTuning>) -> Self {
@@ -1936,12 +2001,14 @@ impl VehicleSpec {
 
     /// Each wheel's steering and spin (`Physics::vehicle_wheels`, in
     /// [`ground_wheels`](Self::ground_wheels)' order) in the order of the
-    /// [`wheels`](Self::wheels) it is drawn with. A bike whose springs are at
+    /// [`wheels`](Self::wheels) it is drawn with. A bike (or a sidecar
+    /// motorcycle, by its [`steering_column`](Self::steering_column)) whose springs are at
     /// its template's own nodes has them in its records' order, so its front
     /// wheel and fork could be given the back wheel's: each takes the
     /// nearest on its own axle. Any other vehicle's are as they come.
     fn drawn_wheels(&self, wheels: &[(f32, f32)]) -> Vec<(f32, f32)> {
-        let Some(springs) = self.spring_wheels.as_deref().filter(|_| self.is_bike()) else {
+        let ordered = || self.is_bike() || self.steering_column().is_some();
+        let Some(springs) = self.spring_wheels.as_deref().filter(|_| ordered()) else {
             return wheels.to_vec();
         };
         (self.wheels.iter())
@@ -2276,6 +2343,7 @@ impl VehicleSpec {
         };
         // Each wheel spun and steered (its round parts), and only steered
         // (the parts beside it: see `node_rolls`).
+        let column = self.steering_column();
         let turns: Vec<(Mat4, Mat4)> = if self.tracked {
             self.road_wheels
                 .iter()
@@ -2285,8 +2353,20 @@ impl VehicleSpec {
             self.wheels
                 .iter()
                 .zip(self.drawn_wheels(wheels))
-                .map(|(w, (steer, spin))| {
+                .enumerate()
+                .map(|(k, (w, (steer, spin)))| {
                     let steer = if w.steers { steer } else { 0.0 };
+                    // Steered by its handlebars: they turn about their own
+                    // y axis where they stand, the fork and wheel with them.
+                    if let Some(c) = column.filter(|&c| self.node_wheel[c] == Some(k)) {
+                        let (at, axis) = (self.rest[c].w_axis, self.rest[c].y_axis);
+                        let at = at.truncate();
+                        let axis = axis.truncate().normalize_or(Vec3::Y);
+                        let turn = Mat4::from_translation(at)
+                            * Mat4::from_axis_angle(axis, steer)
+                            * Mat4::from_translation(-at);
+                        return (turn * about(w.centre, 0.0, spin), turn);
+                    }
                     (about(w.centre, steer, spin), about(w.centre, steer, 0.0))
                 })
                 .collect()
@@ -2327,18 +2407,32 @@ impl VehicleSpec {
             .collect()
     }
 
+    /// Whether node `node`, under the handlebars `column`, is on the branch
+    /// that holds the wheel: the fork, and all under it.
+    fn on_fork(&self, node: usize, column: usize) -> bool {
+        (0..self.node_wheel.len())
+            .filter(|&k| self.node_parents.get(k) == Some(&Some(column as u16)))
+            .filter(|&fork| self.is_under(node, fork))
+            .any(|fork| (0..self.node_wheel.len()).any(|k| self.spins(k) && self.is_under(k, fork)))
+    }
+
     /// Moves each wheel's nodes (from [`posed_nodes`](Self::posed_nodes))
     /// up its spring ([`WheelSpec::up`]) by `lift` metres, in wheel order
     /// (`Physics::vehicle_wheel_lift`), so it follows the ground as the
     /// body rides up and down on its springs. The original's drawn wheel
     /// moves along the same line (`CarWheel_Place`, 0x8219F7C0), a leaning
-    /// one too. A tracked vehicle's
+    /// one too. A motorbike's handlebars stay: the original moves the fork
+    /// under them (`VisPosBone`, 0x82415908). A tracked vehicle's
     /// road wheels stay put: its made-up wheels aren't drawn.
     pub fn lift_wheels(&self, nodes: &mut [Mat4], lift: &[f32]) {
         if self.tracked {
             return;
         }
-        for (n, w) in nodes.iter_mut().zip(&self.node_wheel) {
+        let column = self.steering_column();
+        for (i, (n, w)) in nodes.iter_mut().zip(&self.node_wheel).enumerate() {
+            if column.is_some_and(|c| self.is_under(i, c) && !self.on_fork(i, c)) {
+                continue;
+            }
             if let Some((&by, w)) = w.and_then(|i| lift.get(i).zip(self.wheels.get(i))) {
                 *n = Mat4::from_translation(w.up * by) * *n;
             }
@@ -3111,6 +3205,78 @@ mod tests {
         s.node_wheel[2] = Some(2);
         let posed = s.posed_nodes(&wheels, 0.0, 0.0, 0.0);
         assert!(posed[2].abs_diff_eq(s.rest[2], 1e-5));
+    }
+
+    /// A motorbike as the Scooter is built: raked bars (1) off the axle, a
+    /// lamp (4) and the fork (2) on them, the tyre (3) on the fork, and the
+    /// back tyre (5). Its wheels are found by their shape, which reaches the
+    /// fork; only its front record names the bars. They turn about their own
+    /// leaning axis where they stand, all on them too, and the spring moves
+    /// the fork and tyre but not them.
+    #[test]
+    fn a_motorbikes_bars_turn_as_its_front_record_names_them() {
+        let wheel = |z: f32| WheelSpec {
+            centre: Vec3::new(0.0, 0.29, z),
+            radius: 0.25,
+            width: 0.12,
+            steers: z > 0.0,
+            up: Vec3::Y,
+        };
+        let mut s = spec();
+        s.wheels = vec![wheel(0.8), wheel(-0.6)];
+        s.node_names = vec![0x10, 0x11, 0x12, 0x13, 0x14, 0x15];
+        s.node_parents = vec![None, Some(0), Some(1), Some(2), Some(1), Some(0)];
+        let rake = Mat4::from_rotation_x(-0.55);
+        s.rest = [
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(0.0, 0.61, 0.6)) * rake,
+            Mat4::from_translation(Vec3::new(0.0, 0.29, 0.8)) * rake,
+            Mat4::from_translation(Vec3::new(0.0, 0.29, 0.8)),
+            Mat4::from_translation(Vec3::new(0.0, 0.9, 0.5)),
+            Mat4::from_translation(Vec3::new(0.0, 0.29, -0.6)),
+        ]
+        .to_vec();
+        s.node_wheel = vec![None, None, Some(0), Some(0), None, Some(1)];
+        s.node_rolls = vec![true, true, false, true, true, true];
+        s.turret = vec![false; 6];
+        s.gun = vec![false; 6];
+        let record = |node, yaw, back| crate::tuning::CarWheel { node, yaw, back };
+        let front = record(0x12, 0x11, false);
+        let back = record(0x15, 0x14, true);
+        let s = s.with_car_wheels(&[front, back]);
+        assert_eq!(s.steering_column(), Some(1), "the bars");
+        assert_eq!(s.steered_nodes(), [1, 2, 3, 4]);
+        assert!(s.spins(3) && s.spins(5));
+        assert!(!s.spins(1) && !s.spins(2) && !s.spins(4));
+        let axis = s.rest[1].y_axis.truncate();
+        for steer in [0.6f32, -0.6] {
+            let mut posed = s.posed_nodes(&[(steer, 1.0), (0.0, 1.0)], 0.0, 0.0, 0.0);
+            let turned = |i: usize| posed[i] * s.rest[i].inverse();
+            let want = Mat4::from_axis_angle(axis, steer);
+            for i in [1, 2, 4] {
+                let (_, got, _) = turned(i).to_scale_rotation_translation();
+                assert!(got.angle_between(Quat::from_mat4(&want)) < 1e-3, "{i}");
+            }
+            let at = |m: Mat4| m.w_axis.truncate();
+            assert!(at(posed[1]).distance(at(s.rest[1])) < 1e-5, "in place");
+            // Left positive: the tyre's front goes to the left, +x.
+            assert!(turned(2).transform_vector3(Vec3::Z).x * steer > 0.0);
+            // The tyre stays as far from the bars as it was.
+            let far = |a: Mat4, b: Mat4| at(a).distance(at(b));
+            assert!((far(posed[3], posed[1]) - far(s.rest[3], s.rest[1])).abs() < 1e-5);
+            assert!(posed[5].transform_vector3(Vec3::X).distance(Vec3::X) < 1e-5);
+            // On its springs.
+            let still = posed.clone();
+            s.lift_wheels(&mut posed, &[0.1, 0.0]);
+            for (i, up) in [(1, 0.0), (2, 0.1), (3, 0.1), (4, 0.0)] {
+                assert!((far(posed[i], still[i]) - up).abs() < 1e-5, "{i}");
+            }
+        }
+        // A car's front records name one each, on their own axles.
+        let mut car = s.clone();
+        car.node_wheel = vec![None, None, Some(0), Some(0), None, Some(1)];
+        let two = car.clone().with_car_wheels(&[front, front, back]);
+        assert_eq!(two.node_wheel, car.node_wheel);
     }
 
     /// A bike whose template's records put its springs off its drawn wheels,

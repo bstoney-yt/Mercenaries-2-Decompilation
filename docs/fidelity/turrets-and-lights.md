@@ -119,7 +119,8 @@ Each frame, `VehLights_Update` 0x82276508 does four things:
 
 1. It reads object events (`VehLights_OnObjectGone` 0x82276CC8).
 2. It reads damage changes (`VehLights_ReadDamage` 0x822774A8). These set
-   the lamp state bits, and a broken lamp stays dark.
+   the lamp state bits, and a broken lamp stays dark. Which part breaks which
+   lamp: [gaps/torn-doors-broken-lamps-and-bars.md](gaps/torn-doors-broken-lamps-and-bars.md).
 3. It reads the control inputs (`VehLights_ReadControls` 0x82276E58).
    These are grouped by vehicle and handed to `VehLights_FromInputs`.
 4. It switches lamps on or off by kind (`VehLights_SetKind` 0x82276610,

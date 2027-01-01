@@ -59,10 +59,9 @@
 //! - Its music: entering, the HUD's scripts run `MrxSound.EnterPauseState`
 //!   (`TransitionMusic("pause")`, which `MrxSound`'s bindings tie to
 //!   `mu_shell_01` for every faction); leaving, `ExitPauseState`
-//!   (`TransitionMusic("silence")`). Both reach the score ([`News::music`]);
-//!   the mission's scripts bring their piece back at their next
-//!   transition (from the scripts; the engine's dynamic music, which
-//!   `_RestoreDynamicMusic` turns back on, is not done).
+//!   (`TransitionMusic("silence")`). Both reach play ([`News::music`]);
+//!   as the menu's music ends, what it interrupted plays again
+//!   (0x82363CE0).
 //!
 //! # Provenance
 //!

@@ -46,10 +46,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let phy2 = Ucfx::parse(&d.base)?
         .top_level(*b"PHY2")
         .map(<[u8]>::to_vec);
-    for (node, v, _, ai) in CollisionShape::shape_meshes(&m, phy2.as_deref()) {
+    for ([node, body], v, _, ai) in CollisionShape::shape_meshes(&m, phy2.as_deref()) {
         let lo = v.iter().copied().fold(Vec3::splat(f32::MAX), Vec3::min);
         let hi = v.iter().copied().fold(Vec3::splat(f32::MIN), Vec3::max);
-        println!("shape node {node:3} ai {ai:?} box {lo:.1} .. {hi:.1}");
+        println!("shape node {node:3} body's {body:3} ai {ai:?} box {lo:.1} .. {hi:.1}");
     }
     if let Some(p) = phy2
         .as_deref()

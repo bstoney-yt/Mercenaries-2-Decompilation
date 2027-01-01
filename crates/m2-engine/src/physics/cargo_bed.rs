@@ -663,13 +663,14 @@ mod tests {
         }
     }
 
-    // With no goods the bed changes nothing: driven over a bump, turned, and
+    // With no goods the bed changes nothing: driven by her over a bump, turned, and
     // into a wall, until 1.5 s after it, the truck is where one with no bed
     // is, to 0.1 mm (to the last bit until well after the hit).
     #[test]
     fn an_empty_truck_moves_as_it_does_without_a_bed() {
         let run = |bed: Option<CollisionShape>| {
             let mut t = Truck::new(Load::None);
+            t.p.set_player_aboard(t.id, true);
             if let Some(bed) = bed {
                 assert!(t.p.add_bed(t.id, &bed));
             }
