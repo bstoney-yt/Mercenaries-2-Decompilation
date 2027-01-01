@@ -64,6 +64,7 @@ use crate::support::{self, FALLBACK_AFTER, Kind};
 #[cfg(test)]
 mod pda_pause;
 mod script_buttons;
+pub(crate) mod starter_check;
 pub use script_buttons::{play_tick, selection};
 
 /// The scripts run ten times a second.
