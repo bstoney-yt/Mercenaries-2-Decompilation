@@ -2,7 +2,9 @@
 
 Playtest item 29: the UP soldier of The Devastator (OilCon021) stood by his
 chair. Changed 2026-12-31 from the contract's script, the 360 program's
-decompiled text and the port's code. **Not played**, and not compared with a
+decompiled text and the port's code. A first version (PR 1963) was played with
+`--up-seat-check` and failed: his order ended at once (see "Why he still did not
+sit"). The version here has **not been played**, and nothing was compared with a
 running original.
 
 ## Original
@@ -31,10 +33,43 @@ running original.
 - A sit ordered on one of the island's own benches ended after the bench's
   time.
 
+## Why he still did not sit (PR 1963)
+
+His order failed in the step after it was given. The log did not say why; it
+follows from the log, the code and the archive:
+
+- The chair's seat takes three clips: sitting `4606d921`, getting on
+  `af07fe8d`, getting off `5c48fd01` (recovered data: the template's
+  `SeatLink` and `VehicleAnimationSet` looked up in the stance and action
+  table and the vehicle animation table of the 360 archive).
+- A person whose body has other bones than the people's rig got only their
+  gaits, idles, aim and fight clips (`Rig::for_skeleton`). The log has his body,
+  `0d0b8cf5`, with 80 bones and 47 clips; the people's rig has 92 bones and
+  3903 clips.
+- None of the three is among those 47: they are picked by the on-foot table and
+  by a list in the code, and neither names the chair's.
+- So `Social::job` had no clip for him to sit by, and the order failed. It would
+  have failed on every ride: neither the machine's load nor the rule that the
+  chair must stand decides it. (Whether that rule was met on that ride the log
+  does not say.)
+
+The orders' tests did not show it: their man was on a rig with every clip.
+
+The rest of his way was read in the archive too: the chair stands 1.46 m from
+him, its model has the seat's node (`d5b2c61f`), and its entrance is that same
+node, with a `UseDistance` of 1.0 m.
+
 ## Port now
 
 - `orders.rs` finds the seat among both, and `Exit` gets a person off such a
   seat by the seat's own clip.
+- A kind of person's rig keeps the clips of every usable thing with seats
+  (`social::clips`). **This reaches the benches and chairs that call people over
+  too**: anyone whose body has other bones than the people's rig could not sit
+  there, and now can. That things call people over is recovered code
+  (0x822F96B8, 0x82400440; `m2_engine::social_use`).
+- An order that fails says why in the log, and so does a thing with no seat for
+  the one it calls.
 - A sit the scripts ordered has no end of its own. One a bench called over
   itself ends as before.
 - `Face` and `Speak` fail for one sitting by order, as in a vehicle. They
