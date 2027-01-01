@@ -161,6 +161,7 @@ mod ride;
 mod ridehijack;
 mod right_tank_check;
 mod roads;
+mod roof_edge_check;
 mod round_check;
 mod route;
 mod save;
@@ -355,6 +356,9 @@ struct Options {
     /// `--crawl-exit-check`: she crawls out of her car on its side and on
     /// its roof to a clear spot and gets up ([`crawl_exit_check`]).
     crawl_exit_check: bool,
+    /// `--roof-edge-check`: a soldier keeps to a roof no way leads off, and
+    /// out of her car past its edge she falls ([`roof_edge_check`]).
+    roof_edge_check: bool,
     /// `--pda-pause-check`: the world stands while she has the PDA open
     /// ([`pda_pause_check`]).
     pda_pause_check: bool,
@@ -1268,6 +1272,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--menu-use-check" => {
                 o.menu_use_check = true;
+                o.drive = true;
+            }
+            "--roof-edge-check" => {
+                o.roof_edge_check = true;
                 o.drive = true;
             }
             "--crawl-exit-check" => {
@@ -11359,6 +11367,13 @@ fn drive_for_screenshot(
             anyhow::bail!("--crawl-exit-check needs the game (--install)");
         };
         crawl_exit_check(game, install, tick);
+        return Ok(());
+    }
+    if options.roof_edge_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--roof-edge-check needs the game (--install)");
+        };
+        roof_edge_check::run(game, install, tick);
         return Ok(());
     }
     if options.no_blast_check {

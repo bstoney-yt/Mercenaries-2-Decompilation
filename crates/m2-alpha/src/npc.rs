@@ -12282,6 +12282,19 @@ impl People {
         self.aboard.insert(entity);
     }
 
+    /// Whether the person of spawn `entity`, alive, is still on the way the
+    /// scripts sent them ([`People::walk`]).
+    pub fn is_sent(&self, entity: u32) -> bool {
+        self.one(entity)
+            .is_some_and(|n| matches!(n.brain, Brain::Route { .. }))
+    }
+
+    /// Whether the person of spawn `entity` is stopped before a ledge:
+    /// nobody is yet, their steering doesn't look for one.
+    pub fn held_before_ledge(&self, _entity: u32) -> bool {
+        false
+    }
+
     /// Where the person of spawn `entity` was last put.
     pub fn put_at(&self, entity: u32) -> Option<Vec3> {
         self.moved.get(&entity).copied()
