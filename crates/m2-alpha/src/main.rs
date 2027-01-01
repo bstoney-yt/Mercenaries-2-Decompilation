@@ -167,6 +167,7 @@ mod save;
 mod scene;
 mod scenes;
 mod sea_check;
+mod shadow_check;
 mod shell;
 mod shopcheck;
 mod slung_tank_check;
@@ -709,6 +710,9 @@ struct Options {
     /// `--structure-check`: what each kind of structure loses to each
     /// weapon class, against the damage table ([`structure_check`]).
     structure_check: bool,
+    /// `--unseen-shadow-check`: what is out of view keeps casting into it
+    /// ([`shadow_check`]).
+    unseen_shadow_check: bool,
     /// `--drown-check` with `--mission --skip-to OilCon020`: who dies in
     /// deep water and who swims ([`drown_check`]).
     drown_check: bool,
@@ -1790,6 +1794,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--low-health-check" => (o.low_health_check, o.mission) = (true, true),
             "--low-roof-check" => o.low_roof_check = true,
             "--structure-check" => o.structure_check = true,
+            "--unseen-shadow-check" => {
+                o.unseen_shadow_check = true;
+                o.drive = true;
+            }
             "--drown-check" => o.drown_check = true,
             "--passers-by-check" => o.passers_by_check = true,
             "--walk-check" => o.walk_check = true,
@@ -10861,6 +10869,9 @@ fn drive_for_screenshot(
     if options.walk_over_check {
         walk_over_check::run(game, tick);
         return Ok(());
+    }
+    if options.unseen_shadow_check {
+        return shadow_check::run(backend, game, (fov, aspect), tick);
     }
     if options.roof_check {
         roof_check(game, tick);

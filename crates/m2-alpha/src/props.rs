@@ -27,8 +27,8 @@ use m2_engine::model::MODEL_TEXTURE_WIDTH;
 use m2_engine::stream::PROP_SIZES;
 use m2_engine::world::ObjectPlacement;
 use m2_engine::{
-    AssetSource, Breakup, CollisionShape, CpuModel, DebrisId, Frustum, GpuModel, Install, Loose,
-    MaterialCache, Physics, StaticKey, Templates, WorldIndex,
+    AssetSource, Breakup, Casters, CollisionShape, CpuModel, DebrisId, Frustum, GpuModel, Install,
+    Loose, MaterialCache, Physics, StaticKey, Templates, WorldIndex,
 };
 use m2_math::glam::{Mat4, Quat, Vec3};
 use m2_render::{DrawQueue, RenderBackend};
@@ -1407,6 +1407,26 @@ impl Props {
         };
         m.gpu.bounds = (Vec3::splat(-0.5), Vec3::splat(0.5));
         m.gpu.hardpoints = Arc::new(vec![(1, Mat4::IDENTITY), hardpoint]);
+    }
+
+    /// Tests: `entity` shown at `at` with a model that draws something,
+    /// `bounds` its box.
+    #[cfg(test)]
+    pub(crate) fn show_drawn_for_test(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        entity: u32,
+        at: Vec3,
+        bounds: (Vec3, Vec3),
+    ) {
+        self.show_for_test(entity, at);
+        let model = self.shown[&entity].model;
+        let Some(Some(m)) = self.models.get_mut(&model) else {
+            unreachable!()
+        };
+        let cpu = m2_engine::osprey::model();
+        m.gpu = GpuModel::upload(backend, &mut MaterialCache::new(), &cpu).unwrap();
+        m.gpu.bounds = bounds;
     }
 
     /// Tests: `entity` is one of `template`.
@@ -4665,7 +4685,8 @@ impl Props {
         std::mem::take(&mut self.collapsed)
     }
 
-    /// Draws those `frustum` may see within their reach of `eye`, as the
+    /// Draws those `frustum` may see, or whose shadows fall into it
+    /// (`casters`), within their reach of `eye`, as the
     /// island's props are drawn: each no further than [`PROP_SIZES`] times
     /// its size, nor than `limit`; those knocked loose or broken apart with
     /// their pieces where `physics` has them.
@@ -4675,7 +4696,7 @@ impl Props {
         queue: &mut DrawQueue,
         physics: &Physics,
         eye: Vec3,
-        frustum: &Frustum,
+        (frustum, casters): (&Frustum, &Casters),
         limit: f32,
     ) -> Result<(), m2_render::BackendError> {
         for (e, p) in &self.shown {
@@ -4729,7 +4750,10 @@ impl Props {
             let size = (hi - lo).length();
             let reach = (size * PROP_SIZES).min(limit);
             let centre = p.position + p.rotation * ((lo + hi) * 0.5);
-            if centre.distance_squared(eye) > reach * reach || !frustum.sees(centre, size * 0.5) {
+            let radius = size * 0.5;
+            if centre.distance_squared(eye) > reach * reach
+                || !(frustum.sees(centre, radius) || casters.reach(centre, radius, p.position.y))
+            {
                 continue;
             }
             let at = Mat4::from_rotation_translation(p.rotation, p.position);
@@ -4821,8 +4845,9 @@ impl Props {
     /// The weapon models the shown props carry at their hardpoints (the
     /// receiver and barrel on an emplaced gun's tripod, manned or not):
     /// each one's prop, its place among that prop's, its model and where it
-    /// stands (world). Those of props `frustum` may see within their reach
-    /// of `eye`, as [`draw`](Self::draw) draws them.
+    /// stands (world). Those of props `frustum` may see, or whose shadows
+    /// fall into it (`casters`), within their reach of `eye`, as
+    /// [`draw`](Self::draw) draws them.
     ///
     /// From the template data: an emplaced gun's own model is its mount
     /// alone; the weapon it `PhysicalLink`s has a model of its own (the
@@ -4840,7 +4865,7 @@ impl Props {
         physics: &Physics,
         arms: &m2_engine::weapons::Arms,
         eye: Vec3,
-        frustum: &Frustum,
+        (frustum, casters): (&Frustum, &Casters),
         limit: f32,
     ) -> Vec<(u32, usize, u32, Mat4)> {
         let mut out = Vec::new();
@@ -4871,7 +4896,8 @@ impl Props {
             let size = (hi - lo).length();
             let centre = at.transform_point3((lo + hi) * 0.5);
             // Its weapon stands out of its box: seen by twice its radius.
-            if centre.distance(eye) > (size * PROP_SIZES).min(limit) || !frustum.sees(centre, size)
+            if centre.distance(eye) > (size * PROP_SIZES).min(limit)
+                || !(frustum.sees(centre, size) || casters.reach(centre, size, at.w_axis.y))
             {
                 continue;
             }
@@ -5351,9 +5377,44 @@ mod tests {
             props.show_mount_for_test(&mut physics, e, at, t, (HARDPOINT, up));
         }
         let seen = |props: &Props, physics: &Physics| {
-            let all = Frustum::everything();
-            props.linked_weapons(physics, &arms, at, &all, 200.0)
+            let all = (&Frustum::everything(), &Casters::none());
+            props.linked_weapons(physics, &arms, at, all, 200.0)
         };
+        // Out of view beside it, it is drawn where its shadow falls in.
+        let mut v = m2_render::View::perspective(
+            at + Vec3::new(20.0, 2.0, 10.0),
+            Vec3::NEG_Z,
+            1.0,
+            1.0,
+            0.1,
+            500.0,
+        );
+        for (sun, drawn) in [(1.0, 1), (-1.0, 0)] {
+            v.lighting.sun_direction = Vec3::new(sun, -1.0, 0.0);
+            let look = Frustum::from_view_proj(v.projection * v.view);
+            assert!(!look.sees(at, 2.0));
+            let look = (&look, &Casters::of(&v, at.y));
+            let found = props.linked_weapons(&physics, &arms, v.eye(), look, 200.0);
+            assert_eq!(found.len(), drawn, "the light going {sun} in x");
+        }
+        // Hung 10 m under its origin, by that one's height: 16 m down, not
+        // the 6 its middle would give it.
+        let model = props.shown[&1].model;
+        let boxed = |props: &mut Props, lo: Vec3| {
+            let m = props.models.get_mut(&model).unwrap().as_mut().unwrap();
+            std::mem::replace(&mut m.gpu.bounds, (lo, lo + Vec3::ONE)).0
+        };
+        let lo = boxed(&mut props, Vec3::new(-0.5, -10.5, -0.5));
+        let eye = at + Vec3::new(20.0, -10.0, 10.0);
+        let mut v = m2_render::View::perspective(eye, Vec3::NEG_Z, 1.0, 1.0, 0.1, 500.0);
+        v.lighting.sun_direction = Vec3::new(1.0, -1.0, 0.0);
+        let look = Frustum::from_view_proj(v.projection * v.view);
+        let casters = Casters::of(&v, at.y - 2.5);
+        let (middle, size) = (at - Vec3::Y * 10.0, 3f32.sqrt());
+        assert!(!look.sees(middle, size) && !casters.reach(middle, size, middle.y));
+        let found = props.linked_weapons(&physics, &arms, eye, (&look, &casters), 200.0);
+        assert_eq!(found.len(), 1);
+        boxed(&mut props, lo);
         // Nobody at it; the crate has none, the far one is out of reach.
         let place = Mat4::from_translation(at);
         assert_eq!(seen(&props, &physics), [(1, 0, 0xbb03, place * up)]);
@@ -5723,9 +5784,9 @@ mod tests {
         );
         let mut drawn = |props: &Props| -> Vec<Mat4> {
             let mut queue = DrawQueue::new();
-            let (eye, all) = (Vec3::ZERO, Frustum::everything());
+            let (eye, all) = (Vec3::ZERO, (&Frustum::everything(), &Casters::none()));
             props
-                .draw(&mut backend, &mut queue, &Physics::new(), eye, &all, 1e3)
+                .draw(&mut backend, &mut queue, &Physics::new(), eye, all, 1e3)
                 .unwrap();
             let view = m2_render::View::default();
             backend.take_commands();

@@ -2537,12 +2537,20 @@ impl World {
     /// Queues terrain, scatter, sea and the placed models in range of
     /// `eye`. Call inside the backend's frame: scatter stores its instance
     /// transforms on it.
+    ///
+    /// Placed models out of `frustum` are queued too where their shadows
+    /// fall into it (`casters`, the 360's own second gathering). Grass and
+    /// scrub are not: the 360's cast none at all (the shadow entry of
+    /// `ScrubRend`'s table, 0x820CB9B0, does nothing). Nor are the trees' far
+    /// stand-ins: the 360 draws into its shadow maps those its camera sees
+    /// (`Trees_DrawPrep` 0x821EF1F0, `Trees_DrawShadow` 0x821EF3E8).
     pub fn draw(
         &mut self,
         backend: &mut dyn RenderBackend,
         queue: &mut DrawQueue,
         eye: Vec3,
         frustum: &Frustum,
+        casters: &Casters,
     ) -> Result<(), BackendError> {
         let terrain = |t: &TerrainGpu, queue: &mut DrawQueue| {
             for &(first, count, material, translucent) in &t.ranges {
@@ -2671,10 +2679,12 @@ impl World {
                     if let Some(Slot::Ready(m)) = self.models.get(&o.model)
                         && d <= self.settings.reach(o, m.bounds)
                         && {
-                            // Out of view: not drawn.
+                            // Neither it nor its shadow in view: not drawn.
                             let (lo, hi) = m.bounds;
                             let centre = o.position + o.rotation * ((lo + hi) * 0.5);
-                            frustum.sees(centre, (hi - lo).length() * 0.5)
+                            let radius = (hi - lo).length() * 0.5;
+                            frustum.sees(centre, radius)
+                                || casters.reach(centre, radius, o.position.y)
                         }
                     {
                         let at = Mat4::from_rotation_translation(o.rotation, o.position);
@@ -4049,7 +4059,7 @@ pub fn sea_plane(
     Ok((vb, ib, material))
 }
 
-pub use m2_render::Frustum;
+pub use m2_render::{Casters, Frustum};
 
 /// The placed objects of models `models` (by `by_model`), in object
 /// order whatever order the models come in: a `HashMap`'s iteration
@@ -5320,7 +5330,8 @@ mod tests {
         let mut look = |world: &mut World, eye: Vec3, f: &Frustum| -> Vec<(Kind, String)> {
             backend.begin_frame(&Default::default()).unwrap();
             let mut queue = DrawQueue::default();
-            world.draw(&mut backend, &mut queue, eye, f).unwrap();
+            let none = Casters::none();
+            (world.draw(&mut backend, &mut queue, eye, f, &none)).unwrap();
             backend.end_frame().unwrap();
             (world.close_foliage(&materials, eye, f).into_iter())
                 .map(|c| (c.kind, c.line))
@@ -5397,6 +5408,62 @@ mod tests {
         );
     }
 
+    /// 0x821B6A98, 0x821C57A8 (playtest item 35): a placed object beside the
+    /// view is drawn while its shadow falls into it, and not when the light
+    /// falls the other way.
+    #[test]
+    fn an_object_beside_the_view_is_drawn_for_its_shadow() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        let mut model = model_with(5, 7);
+        model.bounds = (Vec3::new(-3.0, 0.0, -3.0), Vec3::new(3.0, 9.0, 3.0));
+        stand_one(&mut world, &send, &mut backend, &mut materials, model);
+        // It stands at the origin, 20 m to the left and 10 m ahead.
+        let eye = Vec3::new(20.0, 2.0, 10.0);
+        let mut v = m2_render::View::perspective(eye, Vec3::NEG_Z, 1.0, 1.0, 0.1, 500.0);
+        let frustum = Frustum::from_view_proj(v.projection * v.view);
+        assert!(!frustum.sees(Vec3::Y * 4.5, 6.2));
+        let mut drawn = |casters: &Casters| {
+            backend.begin_frame(&Default::default()).unwrap();
+            let mut queue = DrawQueue::default();
+            (world.draw(&mut backend, &mut queue, eye, &frustum, casters)).unwrap();
+            backend.end_frame().unwrap();
+            world.stats.objects_drawn
+        };
+        v.lighting.sun_direction = Vec3::new(1.0, -1.0, 0.0);
+        assert_eq!(drawn(&Casters::of(&v, 0.0)), 1);
+        v.lighting.sun_direction = Vec3::new(-1.0, -1.0, 0.0);
+        assert_eq!(drawn(&Casters::of(&v, 0.0)), 0);
+        assert_eq!(drawn(&Casters::none()), 0);
+    }
+
+    /// 0x821C57A8: how far the light is followed goes by the object's
+    /// origin, for one that hangs from it too.
+    #[test]
+    fn a_hanging_objects_shadow_is_followed_from_its_origin() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        let mut model = model_with(5, 7);
+        model.bounds = (Vec3::new(-3.0, -29.0, -3.0), Vec3::new(3.0, -20.0, 3.0));
+        stand_one(&mut world, &send, &mut backend, &mut materials, model);
+        // Its middle is 24.5 m under its origin, 50 m to the left.
+        let eye = Vec3::new(50.0, -22.0, 10.0);
+        let mut v = m2_render::View::perspective(eye, Vec3::NEG_Z, 1.0, 1.0, 0.1, 500.0);
+        v.lighting.sun_direction = Vec3::new(1.0, -1.0, 0.0);
+        let frustum = Frustum::from_view_proj(v.projection * v.view);
+        let (middle, radius) = (Vec3::Y * -24.5, 6.2);
+        let casters = Casters::of(&v, -30.0);
+        assert!(!frustum.sees(middle, radius));
+        assert!(!casters.reach(middle, radius, middle.y));
+        backend.begin_frame(&Default::default()).unwrap();
+        let mut queue = DrawQueue::default();
+        (world.draw(&mut backend, &mut queue, eye, &frustum, &casters)).unwrap();
+        backend.end_frame().unwrap();
+        assert_eq!(world.stats.objects_drawn, 1);
+    }
+
     /// A world of trees of one species (fade 200 m) at `places`, its model
     /// (5) in, `wind_rest` the nodes of its swaying leaves.
     fn grove(
@@ -5446,7 +5513,8 @@ mod tests {
         backend.begin_frame(&Default::default()).unwrap();
         let mut queue = DrawQueue::default();
         let everything = Frustum::everything();
-        world.draw(backend, &mut queue, eye, &everything).unwrap();
+        let none = Casters::none();
+        (world.draw(backend, &mut queue, eye, &everything, &none)).unwrap();
         backend.end_frame().unwrap();
         (world.stood_in[0].clone(), world.stats.objects_drawn)
     }

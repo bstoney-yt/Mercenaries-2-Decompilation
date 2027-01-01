@@ -48,7 +48,7 @@ pub use buffer::{
     VertexBufferDesc, VertexBufferHandle, VertexElement, VertexFormat, VertexLayout,
     VertexSemantic,
 };
-pub use frustum::Frustum;
+pub use frustum::{Casters, Frustum};
 pub use key::{Layer, MaterialId, SortKey};
 pub use null::{Command, NullBackend, RecordingBackend};
 pub use pipeline_spec::{PipelineBlend, PipelineSpec};
