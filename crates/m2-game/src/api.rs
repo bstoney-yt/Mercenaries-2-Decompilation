@@ -7449,11 +7449,13 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         });
         values([])
     })?;
-    // AddMusicTransition(from, to, weight, sync, kind) (0x823422A0).
+    // AddMusicTransition(from, to, weight, kind, sync): 0x823422A0 hands
+    // its fourth argument on as what 0x82362C78 keeps at +0xC, the kind,
+    // and its fifth as what goes to +8, the sync.
     add(&sound, "AddMusicTransition", |w, _, a| {
         if let (Some(Value::String(from)), Some(Value::String(to)), Some(weight)) =
             (a.first(), a.get(1), num(a.get(2)))
-            && let (Some(sync), Some(kind)) = (num(a.get(3)), num(a.get(4)))
+            && let (Some(kind), Some(sync)) = (num(a.get(3)), num(a.get(4)))
         {
             w.music.machine().add_transition(
                 &from.to_string_lossy(),
@@ -7713,9 +7715,17 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         };
         values([Value::String(lua.create_string(format!("0x{g:08X}"))?)])
     })?;
-    add(&sys, "RequestGameState", |w, _, a| {
+    add(&sys, "RequestGameState", |w, lua, a| {
         if let Some(Value::String(s)) = a.first() {
             let state = s.to_string_lossy();
+            // Only the PDA's closing ends it (`SetPlayerPDAWidget`): the
+            // pause menu over it asks for `ingame` as it shuts, and ours
+            // has the PDA up still (approximated: the 360 has one state).
+            if state.eq_ignore_ascii_case("PDA")
+                && let Some(screen) = crate::gui_runtime::screen(lua)
+            {
+                screen.borrow_mut().pda_state = true;
+            }
             w.enter_state(&state);
             w.commands.push(Command::GameState(state));
         }

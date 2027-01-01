@@ -54,8 +54,9 @@
 //! **Traced**: +0x21 is whether she may move (0x82178630 zeroes her wanted
 //! move otherwise), +0x1d whether a raised gun may stay up (0x824333E0
 //! lowers it otherwise), and +0x1e whether she may use her weapons: the
-//! player control takes their buttons only with it (0x824333E0), and going
-//! into an action without it stops the weapon in use (0x82280FF8).
+//! player control takes their buttons only with it and stops a gun that is
+//! firing without it (0x824333E0), and going into an action without it
+//! stops the weapon in use (0x82280FF8).
 //!
 //! **Not traced**: what the other settings do. They are named by their
 //! offsets. Read from which actions set them (inferred, not from code):

@@ -34,6 +34,7 @@
 use std::collections::HashMap;
 
 use m2_assets::Layer;
+use m2_assets::animation_table::{ANY, AnimationTable};
 use m2_assets::chatter::{ChatterSet, ChatterTable};
 
 /// Each template's chatter table, by its lower-case name: the one word of
@@ -51,6 +52,86 @@ pub fn chatter_sets(db: &Layer<'_>) -> HashMap<String, u32> {
             (w != 0).then(|| names.get(&id).map(|n| (n.to_ascii_lowercase(), w)))?
         })
         .collect()
+}
+
+/// The table that gives a person their voice by their looks (an
+/// `animationtable`, [`m2_assets::animation_table`]).
+pub const VOICES_TABLE: u32 = 0xce6c_6125;
+
+/// Whose voice a person speaks with, by the model they stand in, their
+/// mixer profile and the parts they wear: the rows of [`VOICES_TABLE`].
+///
+/// From the 360 code (0x8222D618, as a person is dressed, from 0x8222D850):
+/// the rows whose `Model` and `Profile` are the person's are walked in
+/// order, and the first whose `Node` is one of the parts picked for them
+/// and whose `ChatterSet` is not [`ANY`] sets their `ChatterSet`
+/// component, over what their template gives. From the data: of the six
+/// armies' soldier templates only `VZ Soldier` names a table itself, so
+/// the others speak by this alone (`OC Soldier`: 0x905EC065 or
+/// 0xFDBB0F5D, by the head they wear). The rows' `SoundSet`, set the same
+/// way, is not read here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VoicesByLook {
+    /// `[Model, Profile, Node, ChatterSet]`.
+    rows: Vec<[u32; 4]>,
+}
+
+impl VoicesByLook {
+    pub fn from_rows(rows: impl IntoIterator<Item = [u32; 4]>) -> Self {
+        Self {
+            rows: rows.into_iter().collect(),
+        }
+    }
+
+    /// From the parsed table; `None` if it lacks one of its columns.
+    pub fn from_table(table: &AnimationTable) -> Option<Self> {
+        let cols = [
+            table.column("Model")?,
+            table.column("Profile")?,
+            table.column("Node")?,
+            table.column("ChatterSet")?,
+        ];
+        // Row 0 is the table's defaults, not a row the search reads.
+        Some(Self::from_rows((1..table.rows()).filter_map(|r| {
+            Some([
+                table.cell(r, cols[0])?,
+                table.cell(r, cols[1])?,
+                table.cell(r, cols[2])?,
+                table.cell(r, cols[3])?,
+            ])
+        })))
+    }
+
+    /// The chatter table of one in model `model` with mixer profile
+    /// `profile`, wearing the parts `worn` says (name hashes).
+    pub fn table(&self, model: u32, profile: u32, worn: impl Fn(u32) -> bool) -> Option<u32> {
+        self.rows
+            .iter()
+            .find(|r| {
+                (r[0] == model || r[0] == ANY)
+                    && (r[1] == profile || r[1] == ANY)
+                    && r[3] != ANY
+                    && r[3] != 0
+                    && worn(r[2])
+            })
+            .map(|r| r[3])
+    }
+
+    /// Every chatter table the rows name.
+    pub fn tables(&self) -> impl Iterator<Item = u32> + '_ {
+        self.rows
+            .iter()
+            .map(|r| r[3])
+            .filter(|&h| h != ANY && h != 0)
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
 }
 
 /// What a bark is about, as the keys test it.
@@ -148,6 +229,66 @@ pub const DAMAGE: u32 = 0xf443_4ade;
 pub const DESTROY: u32 = 0x8ae3_d3bd;
 /// `Hijack`: said by one thrown out of his seat (0x822F2EC8).
 pub const HIJACK: u32 = 0xac89_2801;
+
+/// A player's health falls past 75, 50 or 40 percent of its most: their
+/// own pain line ([`HealthStage`]).
+pub const WORN: u32 = 0x982a_4f1e;
+/// It falls past 15 percent.
+pub const NEARLY_DEAD: u32 = 0x29c1_0c91;
+/// A fire first hurts something near a player who can see it: said by the
+/// nearest player (0x8220D160, whose speaker is what
+/// `ViewProbe_NearestViewerDist` 0x822664F8 answers), once a fire.
+pub const FIRE: u32 = 0xbb42_7635;
+/// How near a player's view a fire is remarked on, m (its square,
+/// 0x820F8C18, is 10,000).
+pub const FIRE_SEEN: f32 = 100.0;
+
+/// How worn a player is, in stages, for their pain lines.
+///
+/// From the 360 code: each frame (`HealthChatter_Step` 0x822528D8, over
+/// the player slots 0x83657FC0, each one's character at +0x14)
+/// `HealthChatter_Update` (0x82252150) takes the stage from the health's
+/// share of its most, and as it drops to a lower one posts that stage's
+/// event with the player as speaker and target. Healing raises the stage
+/// and says nothing. Whatever hurt them counts, a fire too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HealthStage(u8);
+
+impl Default for HealthStage {
+    /// Unhurt, as a new record is.
+    fn default() -> Self {
+        Self(6)
+    }
+}
+
+impl HealthStage {
+    /// The stage at `share` of the most health.
+    pub fn at(share: f32) -> Self {
+        Self(match share {
+            s if s >= 0.99 => 6,
+            s if s >= 0.75 => 5,
+            s if s >= 0.5 => 4,
+            s if s >= 0.4 => 3,
+            s if s >= 0.15 => 2,
+            s if s > 0.0 => 1,
+            _ => 0,
+        })
+    }
+
+    /// Takes the stage `share` gives; the event of a drop to it. A death's
+    /// (`Destroy`) is the caller's.
+    pub fn step(&mut self, share: f32) -> Option<u32> {
+        let was = std::mem::replace(self, Self::at(share));
+        if *self >= was {
+            return None;
+        }
+        match self.0 {
+            2..=4 => Some(WORN),
+            1 => Some(NEARLY_DEAD),
+            _ => None,
+        }
+    }
+}
 
 /// A chatter event's priority (its kind's byte of table 0x831335C0, as
 /// 0x821A9BF8 fills it): those the port posts; 0 for the rest.
@@ -254,6 +395,49 @@ pub fn choose(
 mod tests {
     use super::*;
     use m2_assets::chatter::{ChatterLine, NO_KEY};
+
+    // 0x82252150: an event at each lower stage, none on the way up.
+    #[test]
+    fn a_player_cries_out_as_their_health_falls_past_each_stage() {
+        let mut stage = HealthStage::default();
+        let said = |stage: &mut HealthStage, shares: &[f32]| {
+            shares.iter().map(|&s| stage.step(s)).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            said(&mut stage, &[1.0, 0.8, 0.74, 0.6, 0.45, 0.3, 0.1, 0.05]),
+            [
+                None,
+                None,
+                Some(WORN),
+                None,
+                Some(WORN),
+                Some(WORN),
+                Some(NEARLY_DEAD),
+                None
+            ]
+        );
+        assert_eq!(said(&mut stage, &[0.6, 1.0, 0.0]), [None; 3]);
+        // One hard hit is one line.
+        assert_eq!(said(&mut stage, &[1.0, 0.2]), [None, Some(WORN)]);
+    }
+
+    #[test]
+    fn a_soldiers_looks_give_their_voice() {
+        use m2_assets::animation_table::ANY;
+        let v = VoicesByLook::from_rows([
+            [1, 10, 100, ANY],
+            [1, 10, 101, 7],
+            [1, 10, 102, 8],
+            [1, 11, 101, 9],
+        ]);
+        let of = |model, profile, worn: &[u32]| v.table(model, profile, |n| worn.contains(&n));
+        assert_eq!(of(1, 10, &[100, 101]), Some(7), "a row naming none passes");
+        assert_eq!(of(1, 10, &[102]), Some(8), "by the head they wear");
+        assert_eq!(of(1, 11, &[101]), Some(9), "by their profile");
+        assert_eq!(of(1, 10, &[100]), None);
+        assert_eq!(of(2, 10, &[101]), None);
+        assert_eq!(v.tables().collect::<Vec<_>>(), [7, 8, 9]);
+    }
 
     fn line(id: u32, weight: f32) -> ChatterLine {
         ChatterLine {

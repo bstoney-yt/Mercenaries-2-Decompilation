@@ -59,6 +59,19 @@
 //!   first marked as the start, each end moved by (+35, +40) in x and z;
 //!   a trail of one point is one line from her to it.
 //!
+//! - Laying the trail again (`RoadRoute_BuildPoints` 0x82260330): only
+//!   when what is left of it, from her to its next point and on to its end
+//!   (`|dx| + |dz|`, `GpsTrail_DistanceToEnd` 0x823889F8, cut to whole
+//!   metres), is at least the new route's cost: its roads' costs together,
+//!   before the end roads are swapped (0x82260F70). An empty trail counts
+//!   as 1e10 long (0x820F8CF0). So while the trail she is on is the shorter
+//!   one it stays.
+//! - Her way along it (`MinimapWidget_DrawTrail` 0x82388DC0, each time the
+//!   minimap draws it): the first point goes once the second is nearer her
+//!   than it is to the first; and every point up to the last one less than
+//!   30 m from her goes (squared, on the ground, against 900, 0x820F8C14).
+//!   With the last point gone she has arrived.
+//!
 //! **Inferred:** a full trail shifting by eight and so dropping the eight
 //! points at the destination end (the oldest), to be checked in Xenia;
 //! the heap's pop (the last entry to the root, sifted down); the route of
@@ -67,10 +80,9 @@
 //!
 //! **Not ported:** the slot's GPS area volumes (slot +0x250, count
 //! +0x2D8, 0x8243E500), which give the straight line when the start
-//! junction is in none of them (no such volumes are read yet); the
-//! rebuild gate on the trail's length against the route's cost. The
-//! minimap draws the trail too (0x82388DC0); how it looks there is not
-//! traced.
+//! junction is in none of them (no such volumes are read yet); at
+//! each end, the first junction of the nearest road in place of the
+//! nearest junction when that road passes nearer (0x822607B0, 0x8225F400).
 //!
 //! [road-routes.md]: ../../../docs/fidelity/road-routes.md
 //! [front-end-gui-and-shell.md]: ../../../docs/fidelity/front-end-gui-and-shell.md
@@ -426,6 +438,14 @@ impl RoadGraph {
         way
     }
 
+    /// What `way` (its nodes) costs: the cheapest road between each pair
+    /// (0x82260F70, the route's +0x2C).
+    pub fn cost(&self, way: &[usize]) -> u32 {
+        way.windows(2)
+            .filter_map(|w| self.joins(self.cheapest(w[0], w[1])?, w[0], w[1]))
+            .sum()
+    }
+
     /// The cheapest road from node `a` to node `b` among `a`'s road slots
     /// (0x82260F70 looks at the slots of each node's parent).
     fn cheapest(&self, a: usize, b: usize) -> Option<usize> {
@@ -580,6 +600,36 @@ impl Trail {
         t
     }
 
+    /// How far it is from `her` (x, z) to its next point and on along it to
+    /// its end, by `|dx| + |dz|` (0x823889F8); 1e10 when it is empty.
+    pub fn left(&self, her: [f32; 2]) -> f32 {
+        let flat = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() + (a[1] - b[1]).abs();
+        let Some(&next) = self.points.first() else {
+            return 1e10;
+        };
+        self.points
+            .windows(2)
+            .fold(flat(her, next), |d, w| d + flat(w[0], w[1]))
+    }
+
+    /// Drops the points she has passed, now at `her` (x, z); whether she
+    /// has arrived, the last of them gone (0x82388DC0).
+    pub fn pass(&mut self, her: [f32; 2]) -> bool {
+        let square = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
+        if let [first, second, ..] = self.points[..]
+            && square(second, her) < square(second, first)
+        {
+            self.points.remove(0);
+        }
+        // The last one near her, wherever the trail goes before it.
+        let near = |p: &[f32; 2]| square(*p, her) < TRAIL_GAP * TRAIL_GAP;
+        let Some(last) = self.points.iter().rposition(near) else {
+            return false;
+        };
+        self.points.drain(..=last);
+        self.points.is_empty()
+    }
+
     /// The map movie's `GPSsystem` calls (0x82388870): per neighbouring
     /// pair, newest (her end) first, whether it is the first, and its ends
     /// moved by [`MAP_OFFSET`]; a trail of one point is one line from her
@@ -609,11 +659,15 @@ impl Trail {
 }
 
 /// A kept route: its ends and its trail, searched again only when an end
-/// moves [`MOVED`] or more (0x822607B0).
+/// moves [`MOVED`] or more (0x822607B0), and laid only when it is no longer
+/// than what is left of the trail ([`GpsRoute::lay`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GpsRoute {
     pub ends: Option<(Vec3, Vec3)>,
     pub trail: Trail,
+    /// The route last searched: its points and what it costs, metres.
+    points: Vec<Vec3>,
+    cost: u32,
 }
 
 impl GpsRoute {
@@ -625,16 +679,31 @@ impl GpsRoute {
             && f.distance_squared(from) < MOVED * MOVED
             && t.distance_squared(to) < MOVED * MOVED
         {
-            return false;
+            return self.lay([from.x, from.z]);
         }
         self.ends = Some((from, to));
-        let points = match (graph.nearest(from), graph.nearest(to)) {
-            (Some(a), Some(b)) => graph.points(&graph.search(a, b), from, to),
-            _ => Vec::new(),
+        (self.points, self.cost) = match (graph.nearest(from), graph.nearest(to)) {
+            (Some(a), Some(b)) => {
+                let way = graph.search(a, b);
+                (graph.points(&way, from, to), graph.cost(&way))
+            }
+            _ => (Vec::new(), 0),
         };
-        // No way at all: the destination alone, a straight line from her.
-        let points = if points.is_empty() { vec![to] } else { points };
-        let trail = Trail::of(&points);
+        if self.points.is_empty() {
+            // No way at all: the destination alone, a straight line from her.
+            self.points = vec![to];
+        }
+        self.lay([from.x, from.z])
+    }
+
+    /// Lays the trail along the route last searched, unless what is left of
+    /// the one there, from `her` (x, z), is shorter (0x82260330); whether
+    /// the trail is new.
+    pub fn lay(&mut self, her: [f32; 2]) -> bool {
+        if self.ends.is_none() || (self.trail.left(her) as u32) < self.cost {
+            return false;
+        }
+        let trail = Trail::of(&self.points);
         let new = trail != self.trail;
         self.trail = trail;
         new
@@ -878,6 +947,73 @@ mod tests {
         let to = Vec3::new(50.0, 0.0, 60.0);
         r.update(&RoadGraph::default(), Vec3::ZERO, to);
         assert_eq!(r.trail.points, [[50.0, 60.0]]);
+    }
+
+    /// The points behind her go: up to the last one under 30 m from her, and
+    /// the first once the second is nearer her than it. With the last point
+    /// gone she has arrived.
+    #[test]
+    fn the_points_she_has_passed_go() {
+        let of = |points: &[[f32; 2]]| Trail {
+            points: points.to_vec(),
+        };
+        let row = [[0.0, 0.0], [50.0, 0.0], [100.0, 0.0], [200.0, 0.0]];
+        let mut t = of(&row);
+        assert!(!t.pass([-40.0, 0.0]));
+        assert_eq!(t.points, row, "none of it behind her");
+        // 30 m from the second point: not under 30, but nearer than the 50
+        // from it to the first.
+        assert!(!t.pass([50.0, 30.0]));
+        assert_eq!(t.points, row[1..]);
+        // Under 30 m from the third.
+        assert!(!t.pass([100.0, 29.0]));
+        assert_eq!(t.points, row[3..]);
+        assert!(!t.pass([200.0, 30.0]));
+        assert!(t.pass([200.0, 29.0]), "arrived");
+        assert!(t.points.is_empty());
+        assert!(!t.pass([200.0, 29.0]), "once");
+    }
+
+    /// The trail there stays while what is left of it is shorter than the
+    /// new route, and gives way once it is not.
+    #[test]
+    fn a_new_route_is_laid_only_when_the_old_ones_rest_is_no_shorter() {
+        // East 300 m, then north 300 m; 700 m the other way round, by the
+        // west.
+        let roads = [
+            road(
+                1,
+                [10, 11],
+                &[[0.0, 0.0], [100.0, 0.0], [200.0, 0.0], [300.0, 0.0]],
+            ),
+            road(
+                2,
+                [11, 12],
+                &[[300.0, 0.0], [300.0, 100.0], [300.0, 200.0], [300.0, 300.0]],
+            ),
+            road(3, [10, 13], &[[0.0, 0.0], [0.0, -100.0], [0.0, -200.0]]),
+        ];
+        let junctions = [
+            junction(10, [0.0, 0.0], &[1, 3]),
+            junction(11, [300.0, 0.0], &[1, 2]),
+            junction(12, [300.0, 300.0], &[2]),
+            junction(13, [0.0, -200.0], &[3]),
+        ];
+        let g = RoadGraph::build(&roads, &junctions, &[]);
+        let to = Vec3::new(300.0, 0.0, 300.0);
+        let mut r = GpsRoute::default();
+        assert!(r.update(&g, Vec3::ZERO, to));
+        assert_eq!(r.trail.left([0.0, 0.0]), 600.0);
+        // On along it: from the nearest junction, behind her, the route is
+        // 600 m, and 520 m of the old one are left.
+        assert!(!r.trail.pass([80.0, 0.0]));
+        assert!(!r.update(&g, Vec3::new(80.0, 0.0, 0.0), to));
+        assert_eq!(r.trail.points[0], [200.0, 0.0], "not back to the junction");
+        // Down the third road instead: 710 m left by way of the old trail,
+        // 800 m by the new route. Then the end of it: 900 against 800.
+        assert!(!r.update(&g, Vec3::new(0.0, 0.0, -110.0), to));
+        assert!(r.update(&g, Vec3::new(-100.0, 0.0, -200.0), to));
+        assert_eq!(r.trail.points[0], [0.0, -200.0]);
     }
 
     /// A route is searched again only once an end moves 1 m.

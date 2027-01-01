@@ -228,6 +228,16 @@ pub struct Game {
     /// The world stands still while the scripts wait for the streaming
     /// ([`m2_game::mission::Mission::world_stopped`]).
     pub stopped: bool,
+    /// The PDA held the world still in the last step ([`Self::pda_pauses`]).
+    pub pda_paused: bool,
+    /// A co-op session is on ([`crate::coop::Coop::tick`]).
+    pub online: bool,
+    /// Whether the HUD's scripts have the PDA open, once they run
+    /// ([`crate::gamehud::GameHud::pda_open`]).
+    pub pda_open: Option<bool>,
+    /// The mission's scripts would not have the PDA open now
+    /// ([`crate::mission`], `pda_refused`).
+    pub pda_refused: bool,
     /// How many times the scripts (or the start) have put her somewhere,
     /// for the new game's cover ([`crate::cover`]) and the loading screen's
     /// wipe back ([`crate::loading`]).
@@ -402,6 +412,11 @@ pub struct Game {
     /// The scripts seated her in the vehicle she is in (the start's boat), rather
     /// than she getting in herself: no remark on it ([`car_remark`]).
     pub scripts_seated: bool,
+    /// The vehicle she got into last by taking the seat from its rider
+    /// through a door ([`crate::ride::taken_through_door`]): her remark on
+    /// it is due ([`Game::car_remark_due`]). `None` for one whose seat was
+    /// empty.
+    pub robbed: Option<usize>,
     /// The scripts' context action she stands at (`Pg.AddContextAction`:
     /// an HQ exit, a starter's talk), its object and prompt, as the
     /// mission last found it; the use key takes it before anything else.
@@ -766,6 +781,10 @@ impl Game {
             placed: crate::placed::Placed::default(),
             input_locked: false,
             stopped: false,
+            pda_paused: false,
+            online: false,
+            pda_open: None,
+            pda_refused: false,
             dialog_up: false,
             in_hq: false,
             cinematic: false,
@@ -826,6 +845,7 @@ impl Game {
             actions: Vec::new(),
             action_clip: None,
             scripts_seated: false,
+            robbed: None,
         }
     }
 
@@ -1087,8 +1107,59 @@ impl Game {
         }
     }
 
+    /// Whether the open PDA stops the game's time.
+    ///
+    /// From the 360 code: `SetPlayerPDAWidget` (0x82321D40) asks for the
+    /// `PDA` game state, whose enter (0x82213070) sets 0x83133EEB; while it
+    /// is set the frame clock (0x82217EB0, 0x82258F98) gives the game no
+    /// time. It does all the same with 0x82DE698D set, the flag
+    /// `Net.IsActive` (0x823283B8) answers with: online the PDA stops
+    /// nothing. That our co-op, hosted or joined, is such a session is
+    /// inferred.
+    ///
+    /// The PDA's script makes that call as it opens, which it may refuse,
+    /// so its key alone stops nothing where scripts run: not until the
+    /// HUD's have made the call, nor while the mission's refuse. With no
+    /// such HUD the key decides (invented).
+    pub fn pda_pauses(&self) -> bool {
+        self.support.pda && !self.online && self.pda_open != Some(false) && !self.pda_refused
+    }
+
+    /// The part of a tick that runs while the PDA has the world stand: its
+    /// key, which closes it. What is pressed here is lost; what is still held
+    /// as it closes is hers at once, but for the support's menu, which wants
+    /// a new press.
+    ///
+    /// From the 360 code: the pad's words are kept whichever layer has the
+    /// pad, a press being a bit new in them (0x8225D188), and a gun starts
+    /// on the held trigger (0x824352F8, 0x824354D0). So a trigger pulled
+    /// here is no new pull after, for a gun that fires once a pull
+    /// (inferred).
+    fn pda_step(&mut self, close: bool, fire: bool) {
+        let her = self.focus();
+        self.support.step(
+            support::Call {
+                pda: close,
+                ..support::Call::default()
+            },
+            her,
+            0.0,
+        );
+        self.support.controls_withheld();
+        // One let go here is seen after, where a vehicle's gun is stopped.
+        self.combat.fire_held |= fire;
+    }
+
     /// One fixed tick from the keyboard and mouse.
     pub fn tick(&mut self, input: &mut Input, config: &CameraConfig, mouse_look: bool, dt: f32) {
+        if self.pda_pauses() {
+            let mut intent = Intent::default();
+            let asked = Intent::from_input(input, config, mouse_look).trigger;
+            (intent.trigger.pda, intent.trigger.fire) = (asked.pda, asked.fire);
+            input.clear_pressed();
+            self.step(intent, dt);
+            return;
+        }
         if input.take_pressed(Action::ToggleFly) {
             self.toggle_fly();
         }
@@ -1469,8 +1540,14 @@ impl Game {
             crate::spans::add(name, lap.elapsed());
             lap = std::time::Instant::now();
         };
-        // No game time while the scripts wait for the streaming.
-        let game_dt = if self.stopped { 0.0 } else { dt };
+        // No game time while the scripts wait for the streaming, or with
+        // the PDA open.
+        self.pda_paused = self.pda_pauses();
+        let game_dt = if self.stopped || self.pda_paused {
+            0.0
+        } else {
+            dt
+        };
         self.update_sky(game_dt);
         let focus = self.focus();
         self.moving.update(&mut self.scene, focus, game_dt);
@@ -1499,6 +1576,12 @@ impl Game {
         // (0x83133EEB), for her or anyone.
         if self.stopped {
             self.support.controls_withheld();
+            return;
+        }
+        if self.pda_paused {
+            // Not from under a dialog box, which has the keys.
+            let close = intent.trigger.pda && !self.dialog_up;
+            self.pda_step(close, intent.trigger.fire);
             return;
         }
         // What she is asked before anything takes it from her, for the log
@@ -2111,9 +2194,15 @@ impl Game {
                             // Seated: she no longer waits to land (people
                             // wait on that, and she may have hopped out and
                             // back in before the ground streamed).
-                            if let Some((i, b, _)) = boarding {
+                            if let Some((i, b, boarded_by)) = boarding {
                                 player.landed = true;
                                 let v = &mut scene.vehicles[i];
+                                let door = crate::ride::taken_through_door(
+                                    crate::ride::Ride::of(v),
+                                    boarded_by,
+                                    &b,
+                                );
+                                self.robbed = door.then_some(i);
                                 let (ours, scripts) = crate::ride::split_script_seats(
                                     crate::ride::Ride::of(v),
                                     v.guid,
@@ -2219,6 +2308,7 @@ impl Game {
                             // Wheels turned the positive way steer left.
                             steer,
                             brake: intent.hold_jump,
+                            foot_brake: 0.0,
                             parked: false,
                         },
                     );
@@ -2818,6 +2908,7 @@ impl Game {
                 }
                 let mut seed = self.gunships.random();
                 let hers = p.driving.and_then(|i| self.scene.vehicles.get(i)?.id);
+                self.gunships.disguised_as = self.scene.people.disguised_as;
                 self.gunships.fly(
                     &mut world.physics,
                     &mut self.scene.vehicles,
@@ -2848,6 +2939,7 @@ impl Game {
                 };
                 self.pursuers.people =
                     query_people(&self.scene.people, &self.scene.riders, &self.scene.vehicles);
+                self.pursuers.disguised_as = self.scene.people.disguised_as;
                 self.pursuers.drive(
                     &mut world.physics,
                     &mut self.scene.vehicles,
@@ -2907,7 +2999,7 @@ impl Game {
                 .player
                 .as_ref()
                 .map_or(self.camera.position, |p| p.character.position);
-            let knocked = knock_loose(
+            let (knocked, met_loose) = knock_loose(
                 world,
                 &mut self.scene.props,
                 &self.scene.vehicles,
@@ -3125,6 +3217,8 @@ impl Game {
                         .and_then(|(p, _)| index.template_db.modifiers.get(&p.template).copied()),
                 };
                 self.combat
+                    .met_loose(&self.scene.vehicles, key_of, met_loose);
+                self.combat
                     .world_crashes(&mut world.physics, &mut self.scene.vehicles, key_of)
             };
             for (i, key, closing, damage) in crashes {
@@ -3157,6 +3251,27 @@ impl Game {
                 hits,
             ) {
                 self.combat.contact(at, cue, 1.0, cell, true);
+            }
+            for b in std::mem::take(&mut self.combat.blows) {
+                let key = struck_sound_key(
+                    &world.index,
+                    &self.scene.props,
+                    &self.scene.vehicles,
+                    &self.scene.people,
+                    &hero,
+                    b.struck,
+                );
+                // The bare ground is no object of the bash's query as far
+                // as known: no sound is made up for it.
+                if let combat::Struck::Static(Some(StaticKey::Cell(_)) | None, _) = b.struck {
+                    eprintln!("bash: the blow met {:?}, no object: not heard", b.struck);
+                    continue;
+                }
+                self.combat.cue_sound(combat::Sound::Blow {
+                    at: b.at,
+                    set: b.set,
+                    key,
+                });
             }
             let contacts = std::mem::take(&mut self.combat.contacts);
             for (at, cue, level, vehicle, mass) in contact_cues(
@@ -3642,7 +3757,7 @@ impl Game {
             for s in &self.combat.struck {
                 scene.people.stimuli.impact(s.at, None);
             }
-            for i in std::mem::take(&mut self.combat.wrecked_now) {
+            for (i, by_her) in std::mem::take(&mut self.combat.wrecked_now) {
                 let Some(v) = scene.vehicles.get(i) else {
                     continue;
                 };
@@ -3653,12 +3768,13 @@ impl Game {
                 let side = v.crew.iter().find_map(|(a, b)| {
                     crate::npc::faction_of(a).or_else(|| crate::npc::faction_of(b))
                 });
-                scene.people.vehicle_destroyed(
-                    at.transform_point3(Vec3::ZERO),
-                    vehicle_words(&v.spec.kind, v.spec.mass),
-                    hers,
-                    side,
-                );
+                let words = vehicle_words(&v.spec.kind, v.spec.mass);
+                let hostile = side.is_some_and(|f| scene.people.hostile_to_pmc(f));
+                self.combat
+                    .remark_wreck(&v.spec.label, by_her, words.clone(), hostile);
+                scene
+                    .people
+                    .vehicle_destroyed(at.transform_point3(Vec3::ZERO), words, hers, side);
                 let near = at
                     .transform_point3(Vec3::ZERO)
                     .distance(player.character.position)
@@ -4523,6 +4639,8 @@ impl Game {
         // The scripts that put it up are gone with the load.
         self.arrival = None;
         self.stopped = false;
+        self.pda_paused = false;
+        self.pda_refused = false;
         let chased = self.scene.people.pursuit.len();
         self.scene.people.pursuit.clear();
         self.support.shake.reset();
@@ -4624,7 +4742,7 @@ impl Game {
                     &w.physics,
                     &self.scene.people,
                     &self.scene.vehicles,
-                    p,
+                    (p, self.combat.seat),
                     self.on_foot,
                     self.combat.manned.as_ref(),
                 )
@@ -4656,7 +4774,7 @@ impl Game {
                         &self.scene.people,
                         v,
                         entrance,
-                    ))
+                    )?)
                 };
                 let key = db.localized_keys(&spec.label, spec.model).first().copied();
                 Some((
@@ -4880,7 +4998,11 @@ impl Game {
             return;
         };
         let db = &world.index.template_db;
-        let out = take_seat(&mut self.scene.vehicles[i])
+        let out = take_seat(&mut self.scene.vehicles[i]);
+        // No entrance is known here, so whether a door is in the way is not
+        // either (inferred: one is).
+        self.robbed = (!out.is_empty()).then_some(i);
+        let out = out
             .into_iter()
             .map(|who| {
                 let model = db.get(&who).and_then(|t| t.model);
@@ -4903,6 +5025,9 @@ impl Game {
     /// the use key. The hijack's scripts see to its driver alone. Those the
     /// contract's scripts seated are left to the mission ([`Self::taken`]).
     pub(crate) fn foes_get_out(&mut self, i: usize) {
+        // An action hijack has the one thrown out speak, not her
+        // (`Vehicle.HijackComplete` 0x82347AD8 to 0x822F2EC8).
+        self.robbed = None;
         let Some(v) = self.scene.vehicles.get_mut(i) else {
             return;
         };
@@ -4994,8 +5119,10 @@ impl Game {
                         revs: p.vehicle_gear(id).map(|(_, rpm)| (rpm / 8000.0).min(1.0)),
                         slide: p.vehicle_velocity(id).dot(place.x_axis.truncate()),
                         surface: m2_engine::surface::tyre_class(p.vehicle_ground(id, 5.0)),
-                        braking: p.vehicle_braking(id),
+                        braking: crate::sound::others_brake(v.spec.tracked, p.vehicle_braking(id)),
                         reversing: p.vehicle_rolling(id) < 0.0,
+                        airborne: p.vehicle_gear(id).is_some()
+                            && p.vehicle_grounded(id, true) == Some(false),
                         gain: self.engine_gain(v, &world.index.template_db),
                     },
                 ))
@@ -5061,42 +5188,23 @@ impl Game {
             .as_ref()
             .and_then(|w| w.index.template_db.sound_gearbox_for_model(v.spec.model));
         let id = v.id;
-        let (mut revs, mut slide, mut surface, mut braking) = (None, 0.0, 0.0, false);
-        if let (Some(p), Some(id)) = (physics, id) {
-            // Over the sound gearbox's top revs (`UpExitRPM`, 0x823696E8),
-            // else its `GearMaxRPM` default of 8000. The rpm itself is the
-            // physics gearbox's, not the 360's sound-side simulation
-            // (0x82368080, not implemented).
-            let top_rpm = gears
-                .map(|g| g.max_rpm)
-                .filter(|&r| r > 0.0)
-                .unwrap_or(8000.0);
-            revs = p.vehicle_gear(id).map(|(_, rpm)| (rpm / top_rpm).min(1.0));
-            braking = p.vehicle_braking(id);
-            if let Some(at) = p.vehicle_transform(id) {
-                slide = p.vehicle_velocity(id).dot(at.x_axis.truncate());
-                surface = m2_engine::surface::tyre_class(p.vehicle_ground(id, 5.0));
-            }
-        }
-        Some(crate::sound::EngineInput {
-            bank,
-            set,
-            speed,
-            top: self.engine_top(v),
+        let mut input = crate::sound::EngineInput {
             throttle: self.throttle,
             horn: self.honking,
             heavy: heavy_horn(&v.spec.kind, &v.spec.label, v.spec.tracked),
-            revs,
-            slide,
-            surface,
-            braking,
             load_time: gears.map(|g| g.load_transition_time),
             gain: self
                 .scene
                 .world
                 .as_ref()
                 .map_or(1.0, |w| self.engine_gain(v, &w.index.template_db)),
-        })
+            ..crate::sound::EngineInput::standing(bank, set, self.engine_top(v))
+        };
+        if let (Some(p), Some(id)) = (physics, id) {
+            input.moved(p, id, gears);
+        }
+        input.speed = speed;
+        Some(input)
     }
 
     /// Vehicle `v`'s engine gain over its cue's: [`Game::semi_gain`] for
@@ -6622,6 +6730,7 @@ impl Game {
             crasher,
             touched,
             (crasher.velocity.length(), "props check's vehicle", None),
+            |_, _, _, _| {},
         );
     }
 }
@@ -6767,6 +6876,39 @@ fn round_sound_key(db: &m2_engine::Templates, round: u32) -> u32 {
         .unwrap_or(0)
 }
 
+/// The `SoundKey` of what was struck (0 for none known): a person's or
+/// vehicle's template's, a placed object's or prop's, the ground's
+/// surface word.
+fn struck_sound_key(
+    index: &m2_engine::WorldIndex,
+    props: &Props,
+    vehicles: &[ParkedVehicle],
+    people: &crate::npc::People,
+    hero: &str,
+    struck: combat::Struck,
+) -> u32 {
+    let db = &index.template_db;
+    let template_key = |t: Option<u32>| t.and_then(|t| db.sound_keys.get(&t).copied()).unwrap_or(0);
+    match struck {
+        combat::Struck::Person(j) => people
+            .npcs
+            .get(j)
+            .and_then(|n| people.kinds.get(n.kind))
+            .map_or(0, |k| template_key(db.id(&k.role))),
+        combat::Struck::Her => her_sound_key(db, hero),
+        combat::Struck::Vehicle(i) => vehicles.get(i).map_or(0, |v| {
+            vehicle_sound_key(db, &v.spec.label, v.spec.model).unwrap_or(0)
+        }),
+        combat::Struck::Static(Some(StaticKey::Cell(_)) | None, surface) => surface,
+        combat::Struck::Static(Some(StaticKey::Object(i) | StaticKey::Member(i, _)), _) => {
+            template_key(index.objects.get(i).map(|o| o.template))
+        }
+        combat::Struck::Static(Some(StaticKey::Entity(e)), _) => {
+            template_key(props.get(e).map(|(p, _)| p.template))
+        }
+    }
+}
+
 /// What `hits`, a tick's rounds striking things ([`combat::Hit`]), are
 /// heard as: the three that damage most ([`combat::heard_hits`]), each
 /// the sound table's cue ([`m2_engine::tuning::KeyTable::contact_cue`])
@@ -6795,7 +6937,6 @@ pub(crate) fn hit_cues(
     let Some(table) = db.sound_table.as_ref() else {
         return Vec::new();
     };
-    let template_key = |t: Option<u32>| t.and_then(|t| db.sound_keys.get(&t).copied()).unwrap_or(0);
     let modifier = |t: Option<u32>| t.and_then(|t| db.modifiers.get(&t).copied());
     let ranked: Vec<(combat::Hit, f32)> = hits
         .into_iter()
@@ -6826,24 +6967,7 @@ pub(crate) fn hit_cues(
         .collect();
     let mut out = Vec::new();
     for (h, cell) in combat::heard_hits(ranked) {
-        let struck = match h.struck {
-            combat::Struck::Person(j) => people
-                .npcs
-                .get(j)
-                .and_then(|n| people.kinds.get(n.kind))
-                .map_or(0, |k| template_key(db.id(&k.role))),
-            combat::Struck::Her => her_sound_key(db, hero),
-            combat::Struck::Vehicle(i) => vehicles.get(i).map_or(0, |v| {
-                vehicle_sound_key(db, &v.spec.label, v.spec.model).unwrap_or(0)
-            }),
-            combat::Struck::Static(Some(StaticKey::Cell(_)) | None, surface) => surface,
-            combat::Struck::Static(Some(StaticKey::Object(i) | StaticKey::Member(i, _)), _) => {
-                template_key(index.objects.get(i).map(|o| o.template))
-            }
-            combat::Struck::Static(Some(StaticKey::Entity(e)), _) => {
-                template_key(props.get(e).map(|(p, _)| p.template))
-            }
-        };
+        let struck = struck_sound_key(index, props, vehicles, people, hero, h.struck);
         let round = round_sound_key(db, h.round);
         match table.contact_cue(struck, round, cell > 0.0) {
             Some(cue) => {
@@ -7230,9 +7354,13 @@ fn knock_loose(
     destruction: &mut Destruction,
     install: Option<&Install>,
     hero: Vec3,
-) -> Vec<(m2_engine::VehicleId, String, f32)> {
+) -> (
+    Vec<(m2_engine::VehicleId, String, f32)>,
+    Vec<combat::LooseMet>,
+) {
     let mut knocked = Vec::new();
     let mut met = Vec::new();
+    let mut heard = Vec::new();
     // Its parts' times ([`crate::spans`]).
     let zero = std::time::Duration::ZERO;
     let (mut on_beds, mut hits, mut runs) = (zero, zero, zero);
@@ -7342,7 +7470,7 @@ fn knock_loose(
         if let Some(place) = world.physics.vehicle_transform(id) {
             let db = &world.index.template_db;
             let sound = vehicle_sound_key(db, &v.spec.label, v.spec.model).unwrap_or(0);
-            for (d, _, closing, prop_mass) in world.physics.vehicle_prop_hits(id) {
+            for (d, at, closing, prop_mass) in world.physics.vehicle_prop_hits(id) {
                 // A state layer's prop, or one of the island's placed
                 // objects that is a body of its own (q753e: the check's
                 // was one of these, and no meeting was ever taken).
@@ -7356,7 +7484,7 @@ fn knock_loose(
                     met.push((
                         index,
                         d,
-                        key,
+                        (key, at),
                         closing,
                         prop_mass,
                         Crasher {
@@ -7413,6 +7541,15 @@ fn knock_loose(
             &crasher,
             touched,
             (speed, &v.spec.label, bed.map(|b| ((index, id), b))),
+            |key, at, closing, mass| {
+                heard.push(combat::LooseMet {
+                    vehicle: index,
+                    key,
+                    at,
+                    closing,
+                    mass,
+                });
+            },
         );
         if shifted > 0.0 || ploughed {
             // What gave way didn't hold it: its speed and its spin as
@@ -7432,15 +7569,26 @@ fn knock_loose(
     let met_at = std::time::Instant::now();
     let pairs: Vec<(usize, m2_engine::DebrisId)> = met.iter().map(|m| (m.0, m.1)).collect();
     let fresh = props.met_bodies(&pairs);
-    if let Some(install) = install {
-        for (index, d, e, closing, prop_mass, crasher) in met {
-            if fresh.contains(&(index, d)) {
-                destruction.crash_body(world, props, install, &crasher, e, closing, prop_mass);
-            }
+    for (index, d, (key, at), closing, prop_mass, crasher) in met {
+        if !fresh.contains(&(index, d)) {
+            continue;
+        }
+        // One it breaks is heard as it breaks.
+        let broke = install.is_some_and(|install| {
+            destruction.crash_body(world, props, install, &crasher, key, closing, prop_mass)
+        });
+        if !broke {
+            heard.push(combat::LooseMet {
+                vehicle: index,
+                key,
+                at,
+                closing,
+                mass: prop_mass,
+            });
         }
     }
     crate::spans::add("knocks: crashes on bodies", met_at.elapsed());
-    knocked
+    (knocked, heard)
 }
 
 /// What `vehicle` does to what it runs into: what its body touched in
@@ -7451,6 +7599,9 @@ fn knock_loose(
 /// shifted (kg) and whether it ploughed on through something it broke.
 /// `label` names it for the log; `carrier` is the vehicle (its index and
 /// id) and its load bed, for what stands on it to ride ([`on_bed`]).
+/// `heard` is told each it knocks loose, where it met it, how fast it
+/// closed on it and its mass ([`combat::LooseMet`]).
+#[allow(clippy::too_many_arguments)]
 fn run_into(
     world: &mut World,
     props: &mut Props,
@@ -7459,6 +7610,7 @@ fn run_into(
     vehicle: &Crasher,
     mut touched: Vec<crate::destruct::Touch>,
     (speed, label, carrier): (f32, &str, Option<Carrier>),
+    mut heard: impl FnMut(StaticKey, Vec3, f32, f32),
 ) -> (f32, bool) {
     // A building of a merged batch touched is its own placed object (a
     // shanty town's shack), where it is placed by its own model too.
@@ -7560,6 +7712,8 @@ fn run_into(
         };
         if knocked {
             shifted += m;
+            let (at, closing) = knocked_at(vehicle, &touched, key);
+            heard(key, at, closing, raw);
             eprintln!(
                 "knocked loose: {key:?} ({raw:.0} kg, felt as {m:.0}; {}) by the {label} at {speed:.1} m/s",
                 match fake {
@@ -7571,6 +7725,25 @@ fn run_into(
         }
     }
     (shifted, ploughed)
+}
+
+/// Where `vehicle` met what is under `key`, and how fast it closed on it:
+/// the hardest of the places it `touched` it; its middle at its whole speed
+/// for what only its box meets (inferred: there is no contact).
+fn knocked_at(
+    vehicle: &Crasher,
+    touched: &[crate::destruct::Touch],
+    key: StaticKey,
+) -> (Vec3, f32) {
+    let (lo, hi) = vehicle.bounds;
+    let middle = vehicle.place.transform_point3((lo + hi) * 0.5);
+    touched
+        .iter()
+        .filter(|t| t.key == key)
+        .max_by(|a, b| a.closing.total_cmp(&b.closing))
+        .map_or((middle, vehicle.velocity.length()), |t| {
+            (t.at.unwrap_or(middle), t.closing)
+        })
 }
 
 /// How what a vehicle of `mass` (kg) going at `velocity` (m/s) knocks
@@ -8765,7 +8938,10 @@ fn shown_key(db: &Templates, t: u32, or: Option<u32>) -> Option<u32> {
 /// for its prompt ([`crate::action_prompt::vehicle_action`]): the seat it
 /// gives her (before any slide over, as `0x82299D68`), the entrance's
 /// `bLadder`, the template's physics, whether it rides on two wheels,
-/// and its crew and whether they are hostile to her. The 360 asks the
+/// and its crew and whether they are hostile to her. `None` where it gives
+/// her no seat: the 360 offers nothing there (`Player_PickUseAction`,
+/// 0x82432F68), as at the bed of a gun truck whose gunner is aboard, a seat
+/// not hijackable. The 360 asks the
 /// vehicle's own standing with the players (`0x822F08D0`, below -33);
 /// the alpha asks whether its riders' factions fight her.
 fn approach(
@@ -8773,12 +8949,12 @@ fn approach(
     people: &crate::npc::People,
     v: &ParkedVehicle,
     entrance: Option<u32>,
-) -> crate::action_prompt::Approach {
+) -> Option<crate::action_prompt::Approach> {
     use m2_engine::world::VehicleKind;
     let ride = crate::ride::Ride::of(v);
     let labels = db.vehicle_labels_for(&v.spec.label, v.spec.model);
-    let seat = crate::ride::board(ride, entrance, crate::ride::car_or_truck(&labels), people)
-        .and_then(|b| b.slid_from.or(b.seat));
+    let b = crate::ride::board(ride, entrance, crate::ride::car_or_truck(&labels), people)?;
+    let seat = b.slid_from.or(b.seat);
     let ladder = entrance
         .and_then(|e| ride.seating?.entrance(e))
         .is_some_and(|e| e.params.ladder);
@@ -8797,7 +8973,7 @@ fn approach(
         } else {
             VehicleKind::Car
         }));
-    crate::action_prompt::Approach {
+    Some(crate::action_prompt::Approach {
         role: ride.role(seat),
         ladder,
         physics,
@@ -8807,7 +8983,7 @@ fn approach(
             .crew
             .iter()
             .any(|(_, who)| crate::npc::faction_of(who).is_some_and(|f| people.fights_for(f))),
-    }
+    })
 }
 
 /// The name the game shows for template `t` (or, without one, for `or`):
@@ -8882,8 +9058,16 @@ pub fn car_remark(kind: Option<m2_engine::world::VehicleKind>, scripts_seated: b
 
 impl Game {
     /// Whether her getting into the vehicle she now drives earns her
-    /// vehicle remark ([`car_remark`]).
+    /// vehicle remark: a car she got into herself ([`car_remark`]), whose
+    /// rider she pulled out through a door ([`Game::robbed`]).
+    ///
+    /// From the 360 code: she says a `Hijack` line only where 0x8229F440
+    /// starts to open the door of a seat someone sits in (the post at
+    /// 0x8229F65C; not for an action hijack, 0x822A3098). An empty vehicle
+    /// posts nothing. Before, any car she got into did.
     pub fn car_remark_due(&self) -> bool {
+        let driving = self.scene.player.as_ref().and_then(|p| p.driving);
+        let robbed = driving.is_some() && driving == self.robbed;
         let kind = self
             .scene
             .player
@@ -8892,7 +9076,21 @@ impl Game {
             .and_then(|i| self.scene.vehicles.get(i))
             .zip(self.scene.world.as_ref())
             .and_then(|(v, w)| w.index.template_db.get(&v.spec.label)?.vehicle);
-        car_remark(kind, self.scripts_seated)
+        let due = car_remark(kind, self.scripts_seated) && robbed;
+        eprintln!(
+            "voice: the player is in a vehicle ({kind:?}), {}: {}",
+            if robbed {
+                "its rider pulled out through a door"
+            } else {
+                "nobody pulled out through a door"
+            },
+            if due {
+                "a line may be said"
+            } else {
+                "no line is due"
+            }
+        );
+        due
     }
 }
 
@@ -8901,11 +9099,12 @@ fn has_driver(crew: &[(String, String)]) -> bool {
         .any(|(seat, _)| seat.to_ascii_lowercase().contains("driver"))
 }
 
-/// The point the crosshair is on: aboard a vehicle with a gun
-/// ([`m2_engine::VehicleSpec::has_gun`]) that is no wreck, at the emplaced
-/// gun she mans, or on foot with her weapons in hand.
+/// The point the crosshair is on: in a vehicle's seat (`seat`) that fires
+/// a weapon ([`ParkedVehicle::seat_fires`]), the vehicle no wreck; at the
+/// emplaced gun she mans; or on foot with her weapons in hand.
 ///
-/// From the 360 code: with no weapon in hand the reticle is told the type
+/// From the 360 code: in a seat only the seat's weapon counts, so the
+/// driver of a gun jeep has none (0x8234F338, 0x8228EAE8), and with no weapon in hand the reticle is told the type
 /// `None` (0x8234F458), which the HUD's script hides it on;
 /// `Human.DisableWeapons` (0x823252E0) leaves her none. The scripts'
 /// `Player.SetAimMode` (0x8233FEE0) stores a flag only the on-foot input was
@@ -8915,7 +9114,7 @@ fn crosshair_point(
     physics: &Physics,
     people: &crate::npc::People,
     vehicles: &[ParkedVehicle],
-    p: &Player,
+    (p, seat): (&Player, usize),
     on_foot: bool,
     manned: Option<&combat::Manned>,
 ) -> Option<Vec3> {
@@ -8925,7 +9124,7 @@ fn crosshair_point(
     match p.driving {
         Some(i) => vehicles
             .get(i)
-            .filter(|v| v.spec.has_gun() && !v.wrecked)
+            .filter(|v| v.seat_fires(seat) && !v.wrecked)
             .map(|v| Combat::aim_point(physics, people, p, v.id)),
         None if on_foot && p.landed && !p.holstered => {
             Some(Combat::aim_point(physics, people, p, None))
@@ -10288,6 +10487,80 @@ pub fn scope_next(
 
 #[cfg(test)]
 mod tests {
+    /// Behind a jeep like the Raven: with a gunner of a faction at peace
+    /// with her in the bed, whose seat can't be hijacked, that entrance gives
+    /// her no seat and nothing is offered; with the bed empty its gun is.
+    #[test]
+    fn a_manned_guns_entrance_offers_nothing() {
+        use m2_engine::seats::{Entrance, EntranceParams, EntranceToSeatRow, Seat, VehicleSeats};
+        use m2_math::glam::Vec3;
+        let hash = m2_assets::name_hash;
+        let seat = |name: &str, entrance: &str, driver: bool| Seat {
+            name: hash(name),
+            hardpoint: None,
+            driver,
+            gunner: !driver,
+            hijackable: driver,
+            player_use: true,
+            toss_speed: -1.0,
+            min_ditch_speed: 5.0,
+            die_action: Default::default(),
+            rows: vec![EntranceToSeatRow {
+                link_name: hash(entrance),
+                can_enter: true,
+                can_exit: true,
+            }],
+            links: Vec::new(),
+            turret: None,
+            flags: Default::default(),
+            camera: None,
+        };
+        let entrance = |name: &str| Entrance {
+            name: hash(name),
+            hardpoint: None,
+            params: EntranceParams::default(),
+        };
+        let mut spec = crate::npc::tests::tank(Default::default());
+        spec.kind = "car".into();
+        spec.entrances = vec![
+            (entrance("entrance_driver"), Vec3::new(2.0, 0.0, 1.0)),
+            (entrance("entrance_gunner"), Vec3::new(0.0, 0.0, -3.5)),
+        ];
+        spec.seating = Some(std::sync::Arc::new(VehicleSeats {
+            seats: vec![
+                seat("seat_driver", "entrance_driver", true),
+                seat("seat_gunner", "entrance_gunner", false),
+            ],
+            entrances: spec.entrances.iter().map(|e| e.0).collect(),
+            ..Default::default()
+        }));
+        let mut scene = crate::Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+        let mut world = m2_engine::World::by_hand(Default::default()).unwrap();
+        let id = world.physics.add_vehicle(&spec, Vec3::ZERO, 0.0);
+        (scene.vehicles).push(crate::traffic::tests::parked(spec, id, 0x90));
+        scene.world = Some(world);
+        // Behind it, looking its way.
+        let mut her = crate::player::Player::new(0.0, 0.0, -4.0, None);
+        her.landed = true;
+        her.yaw = 0.0;
+        her.character.position = Vec3::new(0.0, 0.0, -4.0);
+        scene.player = Some(her);
+        let camera = crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+        let mut game = super::Game::new(scene, camera);
+        game.on_foot = true;
+        let mut offered = |crew: &[(&str, &str)]| {
+            game.scene.vehicles[0].crew = crew
+                .iter()
+                .map(|&(s, w)| (s.to_owned(), w.to_owned()))
+                .collect();
+            let info = game.hud_info(None);
+            (info.action.map(|a| a.0), info.can_enter.is_some())
+        };
+        let use_it = crate::action_prompt::Action::Use.kind();
+        assert_eq!(offered(&[]), (Some(use_it), true), "the empty gun");
+        assert_eq!(offered(&[("seat_gunner", "OC Soldier")]), (None, false));
+    }
+
     /// AllCon002's shelling, whose owner is China: the soldier a shell
     /// hurts, the one hurt by what it sets off, the vehicle and the prop it
     /// wears down are none of hers and nobody is provoked. A shell of hers,
@@ -11653,15 +11926,18 @@ mod tests {
     /// they stand. Synthetic templates.
     #[test]
     fn a_vehicle_without_a_gun_has_no_crosshair() {
-        let db = crate::combat::tests::gun_templates(&[
+        let mut db = crate::combat::tests::gun_templates(&[
             ("Jeep Gun", 1, Some(600.0), true),
             ("Jeep Softtop", 1, None, false),
             ("Tank (Bare)", 2, None, false),
             ("Tank (Full)", 2, Some(45.0), true),
         ]);
+        let gun = crate::combat::tests::gun(1, 300, false);
+        db.arms.weapons.insert(1, gun);
         for (kind, label, model, shown) in [
             ("car", "Jeep Softtop", 1, false),
-            ("car", "Jeep Gun", 1, true),
+            // Its gun is its gunner's (playtest item 31).
+            ("car", "Jeep Gun", 1, false),
             ("tank", "Tank (Full)", 2, true),
             ("tank", "vz_veh_tank", 2, true),
             ("tank", "vz_veh_other", 3, true),
@@ -11677,15 +11953,44 @@ mod tests {
             let mut p = Player::new(0.0, 0.0, 0.0, None);
             let people = crate::npc::People::default();
             let at = |v: &[ParkedVehicle], p: &Player, on_foot| {
-                super::crosshair_point(&physics, &people, v, p, on_foot, None)
+                super::crosshair_point(&physics, &people, v, (p, 0), on_foot, None)
             };
             p.landed = true;
             assert!(at(&vehicles, &p, true).is_some(), "on foot");
             assert!(at(&vehicles, &p, false).is_none(), "flying the camera");
             p.driving = Some(0);
             assert_eq!(at(&vehicles, &p, true).is_some(), shown, "{label}");
+            let gunner = super::crosshair_point(&physics, &people, &vehicles, (&p, 1), true, None);
+            assert_eq!(gunner.is_some(), label == "Jeep Gun", "{label}'s gunner");
             vehicles[0].wrecked = true;
             assert!(at(&vehicles, &p, true).is_none(), "{label} wrecked");
+        }
+    }
+
+    /// The sky gets no time with the PDA open: a light the scripts set comes
+    /// after it.
+    #[test]
+    fn the_sky_waits_for_the_pda() {
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = crate::Scene::new(&mut backend).unwrap();
+        let mut world = m2_engine::World::by_hand(Default::default()).unwrap();
+        std::sync::Arc::get_mut(&mut world.index)
+            .unwrap()
+            .atmosphere = Some(m2_engine::atmosphere::Atmosphere::neutral());
+        scene.world = Some(world);
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let light = ScriptAtmosphere {
+            edits: Vec::new(),
+            interpolate: 0.0,
+            restore: None,
+        };
+        game.script_lights.push((0.5, light));
+        for (open, waiting) in [(true, 1), (false, 0)] {
+            game.support.pda = open;
+            for _ in 0..60 {
+                game.step(Intent::default(), 1.0 / 60.0);
+            }
+            assert_eq!(game.script_lights.len(), waiting, "open: {open}");
         }
     }
 
@@ -11704,7 +12009,7 @@ mod tests {
         // It turns no further than 0.1 rad off +x; she looks along +z.
         m.facing = std::f32::consts::FRAC_PI_2;
         m.yaw = (-0.1, 0.1);
-        let at = |p: &Player, m| super::crosshair_point(&physics, &people, &[], p, true, m);
+        let at = |p: &Player, m| super::crosshair_point(&physics, &people, &[], (p, 0), true, m);
         let aimed = at(&p, Some(&m)).expect("a reticle at the gun");
         let along = (aimed - m.pivot).normalize();
         assert!(along.x > 0.9, "along the gun: {along}");
@@ -12013,6 +12318,36 @@ mod tests {
             n.character.position = at;
         }
         game
+    }
+
+    /// A braking car someone else drives is not heard braking, a tank is
+    /// (0x823696E8, 0x82369518).
+    #[test]
+    fn traffic_is_heard_braking_only_on_tracks() {
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        let mut world = World::by_hand(m2_engine::WorldIndex::default()).unwrap();
+        let mut vehicles = Vec::new();
+        for (i, tracked) in [false, true].into_iter().enumerate() {
+            let mut spec = crate::npc::tests::tank(Default::default());
+            spec.tracked = tracked;
+            let at = Vec3::X * 20.0 * i as f32;
+            let id = world.physics.add_vehicle(&spec, at, 0.0);
+            let brake = VehicleControls {
+                brake: true,
+                ..Default::default()
+            };
+            world.physics.drive(id, brake);
+            assert!(world.physics.vehicle_braking(id));
+            game.scene.engine_sets.insert(spec.model, 5);
+            let mut v = crate::traffic::tests::parked(spec, id, i as u32);
+            v.crew = vec![("Driver".to_owned(), "VZ Heavy".to_owned())];
+            vehicles.push(v);
+        }
+        game.scene.vehicles = vehicles;
+        game.scene.world = Some(world);
+        let heard = game.others_engines(Vec3::ZERO);
+        let braking: Vec<_> = heard.iter().map(|h| (h.id, h.braking)).collect();
+        assert_eq!(braking, [(0, false), (1, true)]);
     }
 
     fn sent(game: &mut Game, kind: crate::pursuers::Kind) -> u32 {
@@ -12358,6 +12693,53 @@ mod tests {
         turned(&mut game);
         let chasing = turned(&mut game);
         assert!(chasing < -0.05, "the pursuit's again, it turned {chasing}");
+    }
+
+    // Disguised as the VZ, she is not chased by a car of theirs a soldier
+    // took; the disguise gone, she is again.
+    #[test]
+    fn a_soldiers_chase_stops_while_she_passes_for_his_faction() {
+        const DT: f32 = 1.0 / 60.0;
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        let mut world = m2_engine::World::by_hand(Default::default()).expect("a world");
+        world.physics = crate::npc::tests::ground();
+        let spec = crate::npc::tests::tank(Default::default());
+        // Facing +z, she is to its left (+x).
+        let at = Vec3::new(-30.0, 0.1, 0.0);
+        let id = world.physics.add_vehicle(&spec, at, 0.0);
+        let mut v = crate::traffic::tests::parked(spec, id, 0x77);
+        v.spot = Some((0x77, at, 0.0));
+        game.scene.vehicles.push(v);
+        game.scene.world = Some(world);
+        game.pursuers.commandeer(0x77, "Vza", "x".into(), at);
+        // How far it turns to her in a second, half a second after her
+        // disguise changed.
+        let turned = |game: &mut Game, disguise: Option<&'static str>| {
+            game.scene.people.set_disguise(disguise);
+            let facing = |game: &Game| {
+                let physics = &game.scene.world.as_ref().unwrap().physics;
+                let z = (physics.vehicle_transform(id).unwrap()).transform_vector3(Vec3::Z);
+                z.x.atan2(z.z)
+            };
+            for _ in 0..30 {
+                game.step(Intent::default(), DT);
+            }
+            assert_eq!(game.gunships.disguised_as, disguise);
+            let before = facing(game);
+            for _ in 0..30 {
+                game.step(Intent::default(), DT);
+            }
+            facing(game) - before
+        };
+        let chasing = turned(&mut game, None);
+        assert!(chasing > 0.02, "it turned {chasing}");
+        let fooled = turned(&mut game, Some("Vza"));
+        assert!(fooled.abs() < 0.01, "fooled, it turned {fooled}");
+        let world = game.scene.world.as_ref().unwrap();
+        let speed = world.physics.vehicle_velocity(id).length();
+        assert!(speed < 0.5, "fooled, it still does {speed} m/s");
+        let again = turned(&mut game, None);
+        assert!(again > 0.02, "after, it turned {again}");
     }
 
     // A car an AI steers each tick turns its front wheels all the way over;
@@ -12983,6 +13365,186 @@ mod tests {
         assert!(!car_remark(None, false));
     }
 
+    // 0x8229F440: her `Hijack` line comes of a rider pulled out, not of
+    // getting in (playtest of 2026-12-29, 46: "POLICE!" on getting back on
+    // her own bike).
+    #[test]
+    fn an_empty_car_earns_no_car_remark() {
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        let mut index = m2_engine::WorldIndex::default();
+        let info = m2_engine::world::TemplateInfo {
+            model: None,
+            vehicle: Some(m2_engine::world::VehicleKind::Car),
+            engine: None,
+            person: false,
+            human: false,
+        };
+        let car = crate::hijack::tests::truck(0x50, &[("seat_driver", "Civ Driver")]);
+        let label = m2_engine::world::member_stem(&car.spec.label).to_ascii_lowercase();
+        index.template_db.by_name.insert(label, info);
+        game.scene.vehicles = vec![car];
+        game.scene.world = Some(World::by_hand(index).unwrap());
+        let get_in = |game: &mut Game| {
+            game.scene.player.as_mut().unwrap().driving = Some(0);
+            game.take_from_driver(0);
+            game.car_remark_due()
+        };
+        assert!(get_in(&mut game), "its driver pulled out");
+        // Off it and back on: nobody is there any more.
+        assert!(!get_in(&mut game), "empty");
+        // An action hijack: only the one thrown out speaks.
+        game.robbed = Some(0);
+        game.foes_get_out(0);
+        assert!(!game.car_remark_due(), "an action hijack");
+    }
+
+    // The same by the use key, as in play: the rider is asked after before
+    // the seat is emptied. Off the car and on again, nobody is there; with
+    // no door in the way (a motorbike) only the rider speaks.
+    #[test]
+    fn the_use_key_earns_her_car_remark_only_through_a_door_with_a_rider() {
+        use m2_engine::CollisionShape;
+        use m2_engine::seats::{Entrance, EntranceParams, EntranceToSeatRow, Seat, VehicleSeats};
+        use m2_engine::world::{TemplateInfo, VehicleKind};
+        let (seat, way, door) = (m2_assets::name_hash("seat_driver"), 5, 7);
+        for has_door in [true, false] {
+            let mut index = m2_engine::WorldIndex::default();
+            let info = TemplateInfo {
+                model: None,
+                vehicle: Some(VehicleKind::Car),
+                engine: None,
+                person: false,
+                human: false,
+            };
+            index.template_db.by_name.insert("test".into(), info);
+            let mut world = World::by_hand(index).unwrap();
+            let ground = CollisionShape::cuboid(Vec3::new(100.0, 5.0, 100.0));
+            let below = Vec3::Y * -5.0;
+            (world.physics).add_static(StaticKey::Cell(1), &ground, below, Quat::IDENTITY);
+            let mut car = crate::hijack::tests::truck(0x50, &[("seat_driver", "Civ Driver")]);
+            assert_eq!(car.spec.label, "test");
+            let entrance = Entrance {
+                name: way,
+                hardpoint: None,
+                params: EntranceParams {
+                    door: has_door.then_some(door),
+                    ..EntranceParams::default()
+                },
+            };
+            let at_door = Vec3::new(-2.0, 0.5, 0.0);
+            car.spec.entrances = vec![(entrance, at_door)];
+            car.spec.seating = Some(std::sync::Arc::new(VehicleSeats {
+                seats: vec![Seat {
+                    name: seat,
+                    hardpoint: None,
+                    driver: true,
+                    gunner: false,
+                    hijackable: true,
+                    player_use: true,
+                    toss_speed: -1.0,
+                    min_ditch_speed: 5.0,
+                    rows: vec![EntranceToSeatRow {
+                        link_name: way,
+                        can_enter: true,
+                        can_exit: true,
+                    }],
+                    links: Vec::new(),
+                    turret: None,
+                    flags: Default::default(),
+                    die_action: Default::default(),
+                    camera: None,
+                }],
+                entrances: vec![entrance],
+                turrets: Vec::new(),
+                couplings: Vec::new(),
+                doors: vec![m2_engine::vehicle_door::Door {
+                    name: door,
+                    kind: 0,
+                    bone: 1,
+                    axis: Vec3::Y,
+                    open_angle: 1.0,
+                    time_to_open: 0.3,
+                    time_to_close: 0.3,
+                    start_open: false,
+                }],
+            }));
+            car.id = Some((world.physics).add_vehicle(&car.spec, Vec3::Y * 0.1, 0.0));
+            let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+            game.scene.vehicles = vec![car];
+            game.scene.world = Some(world);
+            game.on_foot = true;
+            let use_key = |game: &mut Game| {
+                let asked = Intent {
+                    use_pressed: true,
+                    ..Intent::default()
+                };
+                game.step(asked, 1.0 / 60.0);
+            };
+            let driving = |game: &Game| game.scene.player.as_ref().unwrap().driving;
+            let get_in = |game: &mut Game| {
+                let her = game.scene.player.as_mut().unwrap();
+                her.character.position = Vec3::new(-2.3, 0.1, 0.0);
+                use_key(game);
+                assert_eq!(driving(game), Some(0), "she is in");
+                assert!(game.scene.vehicles[0].crew.is_empty());
+                game.car_remark_due()
+            };
+            assert_eq!(get_in(&mut game), has_door, "from its driver");
+            for _ in 0..600 {
+                if driving(&game).is_none() {
+                    break;
+                }
+                if game.boarding.is_some() {
+                    game.step(Intent::default(), 1.0 / 60.0);
+                } else {
+                    use_key(&mut game);
+                }
+            }
+            assert_eq!(driving(&game), None, "she is out");
+            assert!(!get_in(&mut game), "empty");
+        }
+    }
+
+    // 0x822882C0: `Destroy` is said by who did it, and only a hostile
+    // vehicle has a line in any hero's table (44).
+    #[test]
+    fn a_step_remarks_only_on_a_foes_vehicle_she_wrecked() {
+        use crate::combat::Remark;
+        use m2_engine::chatter_lines::TargetWord;
+        let said = |by_her: bool, relation: f32| {
+            let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+            game.scene.player.as_mut().unwrap().landed = true;
+            let relations = [(("Oil", crate::npc::PMC), relation)];
+            // The templates' own, which the step would else read anew.
+            let authored = [("VZ".to_owned(), "OC".to_owned(), -100.0)];
+            game.scene.people.set_authored_relations(&authored);
+            (game.scene.people).set_relations(relations.into_iter().collect());
+            let mut world = World::by_hand(m2_engine::WorldIndex::default()).unwrap();
+            let mut v = crate::hijack::tests::truck(0x50, &[("seat_driver", "OC Soldier")]);
+            v.id = Some((world.physics).add_vehicle(&v.spec, Vec3::new(40.0, 0.1, 0.0), 0.0));
+            v.wrecked = true;
+            game.scene.vehicles = vec![v];
+            game.scene.world = Some(world);
+            game.on_foot = true;
+            game.combat.wrecked_now.push((0, by_her));
+            game.step(Intent::default(), 1.0 / 60.0);
+            assert!(game.combat.wrecked_now.is_empty());
+            // Whose it was is asked before its crew are put out of it to die
+            // (0x822A5D98), which happens in the same step.
+            assert!(game.scene.vehicles[0].crew.is_empty());
+            game.combat.take_remarks()
+        };
+        assert_eq!(said(false, -100.0), [], "another's");
+        assert_eq!(said(true, 0.0), [Remark::Wreck], "no foe's");
+        let foes = said(true, -10.0);
+        let [Remark::Kill(words)] = &foes[..] else {
+            panic!("{foes:?}");
+        };
+        for w in [TargetWord::Vehicle, TargetWord::Enemy] {
+            assert!(words.contains(&w.hash()), "{w:?}");
+        }
+    }
+
     #[test]
     fn the_use_prompt_names_vehicles_as_the_game_shows_them() {
         let info = |model| TemplateInfo {
@@ -13153,6 +13715,92 @@ mod tests {
             + strike.damage_at(0.0) * building(strike.key.unwrap());
         assert_eq!(hit, 900.0);
         assert_eq!((4000.0 / hit).ceil(), 5.0);
+    }
+
+    /// Playtest 2026-12-29, 59: a street lamp a vehicle ran over was
+    /// silent. The lamp is gone from the statics as it is knocked loose, so
+    /// the meeting is handed on; its cue is the sound table's cell for the
+    /// two keys, at the level of the closing speed (0x8235E3A8, 0x8235E798).
+    #[test]
+    fn a_lamp_knocked_loose_is_heard() {
+        const LAMP: u32 = 0x8000_4d12;
+        let mut index = m2_engine::WorldIndex::default();
+        index.objects.push(m2_engine::world::ObjectPlacement {
+            entity: 1,
+            model: 7,
+            position: Vec3::new(0.0, 0.0, 4.0),
+            rotation: m2_math::glam::Quat::IDENTITY,
+            named: false,
+            fade: None,
+            template: LAMP,
+        });
+        let db = &mut index.template_db;
+        db.sound_keys.insert(LAMP, 2);
+        // Rows (first the one keys unknown find), one column, cells of two
+        // words.
+        let mut d = vec![0u8; 0x48];
+        for w in [1u32, 1, 1, 2, 0xc0e, 0] {
+            d.extend_from_slice(&w.to_le_bytes());
+        }
+        db.sound_table = m2_engine::tuning::KeyTable::parse(&d);
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        let block =
+            m2_engine::LoosePiece::block(None, Vec3::Y * 3.0, Vec3::new(0.2, 3.0, 0.2), 90.0);
+        world.loose_by_hand(7, m2_engine::Loose::single(block));
+        let spec = crate::npc::tests::tank(Default::default());
+        let id = world.physics.add_vehicle(&spec, Vec3::ZERO, 0.0);
+        let vehicles = [crate::traffic::tests::parked(spec, id, 2)];
+        let crasher = Crasher {
+            place: Mat4::IDENTITY,
+            bounds: vehicles[0].spec.bounds,
+            velocity: Vec3::Z * 15.0,
+            mass: vehicles[0].spec.mass,
+            sound: 1,
+        };
+        let key = StaticKey::Object(0);
+        let at = Vec3::new(0.0, 1.0, 3.0);
+        let touch = |closing| crate::destruct::Touch {
+            key,
+            at: Some(at),
+            closing,
+        };
+        let mut met = Vec::new();
+        run_into(
+            &mut world,
+            &mut Props::default(),
+            &mut Destruction::default(),
+            None,
+            &crasher,
+            vec![touch(2.0), touch(15.0)],
+            (15.0, "test", None),
+            |key, at, closing, mass| {
+                met.push(combat::LooseMet {
+                    vehicle: 0,
+                    key,
+                    at,
+                    closing,
+                    mass,
+                });
+            },
+        );
+        assert_eq!(met.len(), 1);
+        assert_eq!((met[0].at, met[0].closing, met[0].mass), (at, 15.0, 90.0));
+        let mut combat = Combat::default();
+        combat.met_loose(&vehicles, |_| None, met.clone());
+        let contacts = std::mem::take(&mut combat.contacts);
+        let heard = contact_cues(
+            &world.index,
+            &world.physics,
+            &Props::default(),
+            &vehicles,
+            contacts,
+        );
+        assert_eq!(heard.len(), 1);
+        assert_eq!((heard[0].0, heard[0].1, heard[0].2), (at, 0xc0e, 0.75));
+        // One it leaned on already was heard as it met it.
+        combat.bumping_statics.insert((id, key));
+        combat.met_loose(&vehicles, |_| None, met);
+        assert!(combat.contacts.is_empty());
     }
 
     /// A strike's blast and its frag each hurt a tank by its row's cell

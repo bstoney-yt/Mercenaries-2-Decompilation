@@ -265,7 +265,9 @@ pub struct GameAudio {
     /// `Sound.LockListenerPosition`: the listener stays where it is.
     listener_locked: bool,
     /// Others' engines heard: their cue and a voice per track.
-    others: HashMap<usize, (Arc<EngineCue>, Vec<VoiceId>)>,
+    others: HashMap<usize, (Arc<EngineCue>, Vec<Drawn>)>,
+    /// The driving events answered so far, each set's, for the log.
+    drives_heard: HashSet<(u32, u32)>,
     /// Banks read and found to have no engine sounds.
     silent: HashSet<u32>,
     /// Seconds to the next one.
@@ -317,11 +319,13 @@ pub struct GameAudio {
     hero_chatter_of: Option<Hero>,
     /// When the hero may speak again.
     quiet_until: Instant,
+    /// The last remark nothing was said about, and why (log).
+    unsaid: Option<(std::mem::Discriminant<Remark>, &'static str)>,
     /// Scripted lines playing, by the mission's id for them, with when
     /// each ends if played through.
     lines: HashMap<u32, (VoiceId, Instant)>,
     /// Interface sounds started, by cue in lower case.
-    ui_playing: HashMap<String, VoiceId>,
+    ui_playing: HashMap<String, Vec<VoiceId>>,
     /// Scripted lines stopped before they were decoded.
     hushed: HashSet<u32>,
     /// The sounds the clips' events play, once read (on a thread).
@@ -966,8 +970,10 @@ pub const CIVILIAN_WOMEN: [u32; 2] = [0x3a6e_c728, 0xc46b_cecf];
 /// vehicle (or any) with `Self` second. Inferred from those keys: her
 /// kill is a `Destroy` of the dead by her, her going down a `Destroy` of
 /// herself, a hit a `Damage` of her by an enemy, getting into a vehicle a
-/// `Hijack`. A wreck isn't mapped: the port keeps no side for a vehicle
-/// to name it by.
+/// `Hijack`. An enemy's vehicle she wrecks is a `Destroy` as well, its
+/// victim's words holding `Enemy`, which is the sets' `Hostile` (both ask
+/// whether the relation is below 0: 0x82254450). Any other wreck has no
+/// set in any hero's table, so nothing is said of it.
 pub fn hero_event(remark: &Remark) -> Option<(u32, m2_engine::chatter_lines::Facts)> {
     use m2_engine::chatter_lines::{DAMAGE, DESTROY, Facts, HIJACK, TargetWord};
     let me = vec![TargetWord::Myself.hash()];
@@ -975,6 +981,7 @@ pub fn hero_event(remark: &Remark) -> Option<(u32, m2_engine::chatter_lines::Fac
         Remark::Kill(victim) => (
             DESTROY,
             Facts {
+                hostile: victim.contains(&TargetWord::Enemy.hash()).then_some(true),
                 target: victim.clone(),
                 second: me,
                 ..Facts::default()
@@ -1002,14 +1009,30 @@ pub fn hero_event(remark: &Remark) -> Option<(u32, m2_engine::chatter_lines::Fac
                 ..Facts::default()
             },
         ),
+        Remark::Worn(event) => (
+            *event,
+            Facts {
+                target: me,
+                ..Facts::default()
+            },
+        ),
+        Remark::Fire => (m2_engine::chatter_lines::FIRE, Facts::default()),
         Remark::Wreck => return None,
     })
 }
 
 /// The hero's lines for what happens to them, by cue (a line, or a group
 /// of variants to pick from) in their voice set ([`Hero::voice_set`]),
-/// chosen by reading their subtitles.
+/// chosen by reading their subtitles. Stand-ins for a hero whose chatter
+/// table isn't read; none for a vehicle's wreck: those that were here are
+/// lines for one kind of victim (Chris's `edea2685` for a soldier of the
+/// oil company he killed, Mattias's `1da2d5ed` for a hostile APC), and
+/// were said at every wreck.
 pub fn hero_cues(hero: Hero, remark: &Remark) -> &'static [u32] {
+    let vehicle = m2_engine::chatter_lines::TargetWord::Vehicle.hash();
+    if matches!(remark, Remark::Kill(victim) if victim.contains(&vehicle)) {
+        return &[];
+    }
     match hero {
         Hero::Jennifer => jennifer_cues(remark),
         Hero::Mattias => mattias_cues(remark),
@@ -1031,8 +1054,7 @@ fn mattias_cues(remark: &Remark) -> &'static [u32] {
             0xdfcf_36d9,
             0xd488_2edc,
         ],
-        // He has a line for wrecking a vehicle.
-        Remark::Wreck => &[0x1da2_d5ed],
+        Remark::Wreck => &[],
         // His group of pain grunts, and short lines about being hit.
         Remark::Hurt => &[
             0x67f1_8134,
@@ -1047,6 +1069,7 @@ fn mattias_cues(remark: &Remark) -> &'static [u32] {
         // No group of his is labelled as death cries; not chosen yet.
         Remark::Down => &[],
         Remark::Vehicle => &[0xdf7d_d41a, 0x4185_2a25],
+        Remark::Worn(_) | Remark::Fire => &[],
     }
 }
 
@@ -1063,8 +1086,7 @@ fn chris_cues(remark: &Remark) -> &'static [u32] {
             0x813f_807f,
             0xedea_2685,
         ],
-        // No line for wrecking a vehicle: a kill line said to anyone.
-        Remark::Wreck => &[0xedea_2685],
+        Remark::Wreck => &[],
         Remark::Hurt => &[
             0x2707_1f3c,
             0x8598_39a3,
@@ -1078,6 +1100,7 @@ fn chris_cues(remark: &Remark) -> &'static [u32] {
         // His group of death cries.
         Remark::Down => &[0x5650_1137],
         Remark::Vehicle => &[0x151f_3354, 0x9524_7a02],
+        Remark::Worn(_) | Remark::Fire => &[],
     }
 }
 
@@ -1087,9 +1110,7 @@ fn jennifer_cues(remark: &Remark) -> &'static [u32] {
         // Two about dead Venezuelan troops (everyone she fights here) and
         // two said to anyone.
         Remark::Kill(_) => &[0xdcad_44ab, 0x02af_bf14, 0x5157_a743, 0x8eee_b3db],
-        // There is no line for wrecking a vehicle: one of the kill lines
-        // that suits it.
-        Remark::Wreck => &[0x8eee_b3db],
+        Remark::Wreck => &[],
         // Her group of pain grunts, and short lines about being hit.
         Remark::Hurt => &[
             0x559f_e5ef,
@@ -1104,6 +1125,7 @@ fn jennifer_cues(remark: &Remark) -> &'static [u32] {
         Remark::Down => &[0x33e7_b94d],
         // Two of her lines for taking someone's car.
         Remark::Vehicle => &[0x84b6_cf3b, 0x88d4_409c],
+        Remark::Worn(_) | Remark::Fire => &[],
     }
 }
 /// How often she says something about it (she doesn't remark on every
@@ -1113,7 +1135,21 @@ fn remark_chance(remark: &Remark) -> f32 {
         Remark::Kill(_) => 0.3,
         Remark::Wreck | Remark::Vehicle => 0.8,
         Remark::Hurt => 0.3,
-        Remark::Down => 1.0,
+        // As the 360 posts them, each time.
+        Remark::Down | Remark::Worn(_) | Remark::Fire => 1.0,
+    }
+}
+
+/// Whether she may say something about `remark` at `now`, her last line
+/// and the [`REMARK_GAP`] after it ending at `quiet_until`. Going down cuts
+/// in; what the 360's own events ask for waits for the line alone, as the
+/// gap is the port's.
+fn remark_may(remark: &Remark, now: Instant, quiet_until: Instant) -> bool {
+    let gap = Duration::from_secs_f32(REMARK_GAP);
+    match remark {
+        Remark::Down => true,
+        Remark::Worn(_) | Remark::Fire => now + gap >= quiet_until,
+        _ => now >= quiet_until,
     }
 }
 const REMARK_GAP: f32 = 10.0;
@@ -1203,15 +1239,17 @@ pub struct HeardEngine {
     pub speed: f32,
     pub top: f32,
     /// Its engine's revs over its top (none for a tank), its sideways
-    /// speed (m/s), the surface's class under it, whether its driver
-    /// brakes, and whether it rolls backwards: the rest of what the
-    /// 360's wheeled engine controller fills ([`EngineInput`]), as for
-    /// her own.
+    /// speed (m/s), the surface's class under it, whether it is heard
+    /// braking ([`others_brake`]), and whether it rolls backwards: the
+    /// rest of what the 360's wheeled engine controller fills
+    /// ([`EngineInput`]), as for her own.
     pub revs: Option<f32>,
     pub slide: f32,
     pub surface: f32,
     pub braking: bool,
     pub reversing: bool,
+    /// No wheel on the ground.
+    pub airborne: bool,
     /// Its engine's gain over its cue's (1 but for a semi:
     /// [`crate::config::EnhancedConfig::semi_engine_gain`]).
     pub gain: f32,
@@ -1224,7 +1262,8 @@ impl HeardEngine {
     /// not to hand here.
     pub fn params(&self) -> Vec<(u32, f32)> {
         use m2_engine::audio::{
-            PARAM_BRAKE, PARAM_REVERSE, PARAM_REVS, PARAM_SLIDE, PARAM_SPEED, PARAM_SURFACE,
+            PARAM_AIR, PARAM_BRAKE, PARAM_REVERSE, PARAM_REVS, PARAM_SLIDE, PARAM_SPEED,
+            PARAM_SURFACE,
         };
         let top = self.top.max(1.0);
         let mut p = vec![
@@ -1233,12 +1272,24 @@ impl HeardEngine {
             (PARAM_SURFACE, self.surface),
             (PARAM_BRAKE, f32::from(self.braking)),
             (PARAM_REVERSE, f32::from(self.reversing)),
+            (PARAM_AIR, f32::from(self.airborne)),
         ];
         if let Some(r) = self.revs {
             p.push((PARAM_REVS, r));
         }
         p
     }
+}
+
+/// Whether a vehicle someone else drives is heard braking.
+///
+/// From the 360 code: a wheeled vehicle's controller (0x823696E8) sets
+/// its cues' brake to 0 unless the player drives it (its +0x1C, set by
+/// 0x82368E50 from what 0x8236DF48 passes), so no wheeled vehicle in
+/// traffic ever squeals as it brakes; the tracked one's (0x82369518) goes
+/// by the brake whoever drives.
+pub fn others_brake(tracked: bool, braking: bool) -> bool {
+    tracked && braking
 }
 
 /// The engine of the vehicle being driven, as the game sees it.
@@ -1271,9 +1322,93 @@ pub struct EngineInput {
     /// Its sound gearbox's `LoadTransitionTime`, seconds, where its set
     /// has one ([`m2_engine::sound_gears::ease_load`]).
     pub load_time: Option<f32>,
+    /// No wheel on the ground; and whether it goes on wheels, rather than
+    /// tracks or water ([`m2_engine::sound_gears::DriveSounds`]).
+    pub airborne: bool,
+    pub wheeled: bool,
     /// Its engine's gain over its cue's (1 but for a semi:
     /// [`crate::config::EnhancedConfig::semi_engine_gain`]).
     pub gain: f32,
+}
+
+impl EngineInput {
+    /// Standing, its engine running, on a surface of no class.
+    pub fn standing(bank: u32, set: u32, top: f32) -> Self {
+        Self {
+            bank,
+            set,
+            speed: 0.0,
+            top,
+            throttle: 0.0,
+            horn: false,
+            heavy: false,
+            revs: None,
+            slide: 0.0,
+            surface: 0.0,
+            braking: false,
+            load_time: None,
+            airborne: false,
+            wheeled: false,
+            gain: 1.0,
+        }
+    }
+
+    /// What vehicle `id` of `p`, whose set has sound gearbox `gears`, does
+    /// now.
+    pub fn moved(
+        &mut self,
+        p: &m2_engine::Physics,
+        id: m2_engine::VehicleId,
+        gears: Option<&m2_engine::sound_gears::SoundGearbox>,
+    ) {
+        // Over the sound gearbox's top revs (`UpExitRPM`, 0x823696E8),
+        // else its `GearMaxRPM` default of 8000. The rpm itself is the
+        // physics gearbox's, not the 360's sound-side simulation
+        // (0x82368080, not implemented).
+        let top_rpm = gears
+            .map(|g| g.max_rpm)
+            .filter(|&r| r > 0.0)
+            .unwrap_or(8000.0);
+        self.speed = p.vehicle_rolling(id);
+        self.revs = p.vehicle_gear(id).map(|(_, rpm)| (rpm / top_rpm).min(1.0));
+        self.braking = p.vehicle_braking(id);
+        self.wheeled = p.vehicle_gear(id).is_some();
+        self.airborne = self.wheeled && p.vehicle_grounded(id, true) == Some(false);
+        if let Some(at) = p.vehicle_transform(id) {
+            self.slide = p.vehicle_velocity(id).dot(at.x_axis.truncate());
+            self.surface = m2_engine::surface::tyre_class(p.vehicle_ground(id, 5.0));
+        }
+    }
+
+    /// The values every one of its cues' curves read, with its eased
+    /// `load` and what comes and goes with the driving (`drive`), as the
+    /// 360's wheeled controller sends them all to each (0x82368EE0,
+    /// 0x82369BE0).
+    pub fn params(
+        &self,
+        load: f32,
+        drive: &m2_engine::sound_gears::DriveSounds,
+    ) -> Vec<(u32, f32)> {
+        use m2_engine::audio::{
+            PARAM_AIR, PARAM_BRAKE, PARAM_GEAR, PARAM_LAUNCH, PARAM_LOAD, PARAM_REVERSE,
+            PARAM_REVS, PARAM_SLIDE, PARAM_SPEED, PARAM_SURFACE,
+        };
+        let top = self.top.max(1.0);
+        vec![
+            (PARAM_SPEED, (self.speed.abs() / top).min(1.0)),
+            (PARAM_LOAD, load),
+            (PARAM_REVS, self.revs.unwrap_or(0.0)),
+            // Moving backwards, whatever the throttle (0x823696E8: the
+            // controller's +0x14 is 1 while the speed is below 0).
+            (PARAM_REVERSE, f32::from(self.speed < 0.0)),
+            (PARAM_SLIDE, (self.slide.abs() * 2.5 / top).min(1.0)),
+            (PARAM_SURFACE, self.surface),
+            (PARAM_BRAKE, f32::from(self.braking)),
+            (PARAM_GEAR, 0.0),
+            (PARAM_AIR, drive.air()),
+            (PARAM_LAUNCH, drive.launch()),
+        ]
+    }
 }
 
 /// The resident bank's horns: a car's, then a lorry's.
@@ -1349,11 +1484,36 @@ type EngineCueLoad = (u32, Option<EngineCue>);
 /// A bank's engine sounds, read on a thread.
 type EngineLoad = (u32, Option<EngineSounds>);
 
+/// A track of a cue playing: its voice, and what its start drew its gain
+/// and rate to be scaled by ([`m2_engine::audio::EngineTrack::started`]).
+type Drawn = (VoiceId, f32, f32);
+
+/// A sound of a vehicle's driving that comes and goes (its engine
+/// pulling, let go, its tyres pulling away), its cue moved by the
+/// vehicle's values as it plays, as its engine's is.
+#[derive(Debug)]
+struct Moving {
+    /// The `Sounds` event it answers, and its cue.
+    event: u32,
+    key: u32,
+    /// The cue once read, and a voice per track once that has started.
+    /// Until it is read its time stands still.
+    cue: Option<(Arc<EngineCue>, Vec<Option<Drawn>>)>,
+    time: f32,
+}
+
+impl Moving {
+    fn voices(&self) -> impl Iterator<Item = VoiceId> + '_ {
+        let tracks = self.cue.iter().flat_map(|(_, v)| v);
+        tracks.flatten().map(|v| v.0)
+    }
+}
+
 /// An engine running: its sounds, a voice per loop, and how hard it runs.
 #[derive(Debug)]
 struct Engine {
     /// Its set's tyre cue, once read, with a voice per track.
-    tyres: Option<(Arc<EngineCue>, Vec<VoiceId>)>,
+    tyres: Option<(Arc<EngineCue>, Vec<Drawn>)>,
     tyre_key: Option<u32>,
     /// Its set's engine cue, played in place of the bank's loops.
     cue: Option<Arc<EngineCue>>,
@@ -1365,12 +1525,27 @@ struct Engine {
     /// Its vehicle's sound set (0: none).
     set: u32,
     sounds: Arc<EngineSounds>,
-    voices: Vec<VoiceId>,
+    voices: Vec<Drawn>,
+    /// What the driving starts and stops, and what of it plays.
+    drive: m2_engine::sound_gears::DriveSounds,
+    moving: Vec<Moving>,
     /// 0 idling to 1 flat out, eased.
     rpm: f32,
     /// Seconds since it started.
     running: f32,
 }
+
+/// The events of a vehicle's driving
+/// ([`m2_engine::sound_gears::DriveSounds`]).
+const DRIVE_EVENTS: [u32; 4] = {
+    use m2_engine::spawn_sound as s;
+    [
+        s::THROTTLE_ON_EVENT,
+        s::THROTTLE_OFF_EVENT,
+        s::LAUNCH_LOOP_EVENT,
+        s::LAUNCH_END_EVENT,
+    ]
+};
 
 /// Told apart from a key in [`GameAudio::key_asked`]: an engine cue's read.
 const ENGINE_CUE_ASKED: u32 = 0x5a5a_5a5a;
@@ -1744,6 +1919,42 @@ impl GameAudio {
         self.silent_buffer = buffer;
     }
 
+    /// Each sound playing, by its hash, its gain and its rate.
+    pub fn playing(&self) -> Vec<(u32, f32, f32)> {
+        self.out.with(|m| m.playing())
+    }
+
+    /// The cue set `set` has for `event`.
+    pub fn cue_of(&self, set: u32, event: u32) -> Option<u32> {
+        (set != 0)
+            .then(|| self.gun_cues.cue_of(set, event))
+            .flatten()
+    }
+
+    /// Whether the engine of bank `bank` and set `set` runs with every cue
+    /// asked for it read, or has nothing to run on.
+    pub fn engine_read(&self, bank: u32, set: u32) -> bool {
+        use m2_engine::spawn_sound as s;
+        if self.engine.is_none()
+            && self.silent.contains(&bank)
+            && self.cue_of(set, s::ENGINE_LOOP_EVENT).is_none()
+        {
+            return true;
+        }
+        let asked = [
+            s::ENGINE_LOOP_EVENT,
+            s::TYRE_LOOP_EVENT,
+            s::THROTTLE_ON_EVENT,
+        ];
+        self.engine.as_ref().is_some_and(|e| e.set == set)
+            && asked.iter().all(|&event| {
+                self.cue_of(set, event).is_none_or(|key| {
+                    self.engine_cues.contains_key(&key)
+                        || !self.key_asked.contains(&(key ^ ENGINE_CUE_ASKED))
+                })
+            })
+    }
+
     fn start_with(out: AudioOut, install: Option<&Install>) -> Self {
         let streams = install.and_then(|install| {
             let loaded = install
@@ -1796,6 +2007,7 @@ impl GameAudio {
             silent_buffer: Vec::new(),
             listener_locked: false,
             others: HashMap::new(),
+            drives_heard: HashSet::new(),
             silent: HashSet::new(),
             ambient_wait: 3.0,
             zone_sounds: None,
@@ -1860,6 +2072,7 @@ impl GameAudio {
             hero_waits: HashMap::new(),
             hero_chatter_of: None,
             quiet_until: Instant::now(),
+            unsaid: None,
             clip_sounds: None,
             clip_sounds_loading: install.map(|install| {
                 let install = install.clone();
@@ -2215,11 +2428,7 @@ impl GameAudio {
                     play = play.looped();
                 }
                 let voice = self.out.with(|m| m.play(play));
-                // Started again: the one before stops, as a cue plays once
-                // per emitter.
-                if let Some(old) = self.ui_playing.insert(cue.to_ascii_lowercase(), voice) {
-                    self.out.with(|m| m.stop(old));
-                }
+                self.ui_started(cue, vec![voice]);
             }
             // Not the interface's: the 360's `Sound.CueSound` (0x82340F08)
             // queues any cue by its name hash to the sound system, which
@@ -2243,12 +2452,25 @@ impl GameAudio {
         }
     }
 
+    /// Interface sound `cue` plays as `voices` from now on. Started again,
+    /// those before stop, as a cue plays once per emitter.
+    fn ui_started(&mut self, cue: &str, voices: Vec<VoiceId>) {
+        if let Some(old) = self.ui_playing.insert(cue.to_ascii_lowercase(), voices) {
+            self.out.with(|m| old.into_iter().for_each(|v| m.stop(v)));
+        }
+    }
+
     /// Plays world cue `cue` (read as `found`) flat, as the interface's:
     /// one of its takes, at its volume, looped when its name says so
-    /// ([`named_loop`]).
+    /// ([`named_loop`]); a mix that plays on, by its tracks
+    /// ([`Self::play_flat_tracks`]).
     fn play_flat_key(&mut self, cue: &str, found: &KeySounds) {
         if found.sounds.is_empty() {
             eprintln!("ui sound: {cue} not found");
+            return;
+        }
+        if let Some(layers) = &found.layers {
+            self.play_flat_tracks(cue, layers);
             return;
         }
         // By the cue record's mode ([`KeySounds::start`]).
@@ -2268,9 +2490,61 @@ impl GameAudio {
             play = play.looped();
         }
         let voice = self.out.with(|m| m.play(play));
-        if let Some(old) = self.ui_playing.insert(cue.to_ascii_lowercase(), voice) {
-            self.out.with(|m| m.stop(old));
+        self.ui_started(cue, vec![voice]);
+    }
+
+    /// Plays the tracks `layers` of cue `cue`, which plays until it is
+    /// stopped, flat and a voice each: a track whose record loops loops, one
+    /// that loops itself is started again each pass
+    /// ([`m2_engine::audio::Layer::pass`]), and any other plays once
+    /// (`sfx_survival_lp`, her heartbeat under 10 health, has two of the
+    /// first, two of the second and one of the last).
+    ///
+    /// From the 360 code: a wave a track, started as the cue's time reaches
+    /// it (0x82844A20, 0x82842088), over its record's ramp in, and out over
+    /// the other when stopped (0x82838558). Not done: the wobble events of
+    /// two of the heartbeat's tracks (0x828444B0).
+    ///
+    /// It waits in the pause menu, as the world's sounds do. From the 360
+    /// code: the menu's enter (0x8220E0D0) arms a pause of every cue playing,
+    /// whatever its category (0x8235CD20, 0x8236BE50). Inferred: that this
+    /// one is among them, as no exception was found.
+    fn play_flat_tracks(&mut self, cue: &str, layers: &[m2_engine::audio::Layer]) {
+        let mut voices = Vec::new();
+        let mut told = Vec::new();
+        for layer in layers {
+            let pick = self.random();
+            let Some(sound) = layer.sounds.start(pick).cloned() else {
+                continue;
+            };
+            let (gain, rate) = layer.sounds.started(self.random(), self.random());
+            let mut play = Play::flat(sound).gain(gain).ui().waits();
+            play.pitch = rate;
+            if let Some(record) = layer.sounds.record() {
+                play = play.as_recorded(record, self.random());
+            }
+            let mut how = "once";
+            if let Some((pass, from)) = layer.pass(&play.buffer, rate) {
+                how = "again each pass";
+                play = Play {
+                    buffer: pass,
+                    pitch: 1.0,
+                    looping: true,
+                    wait: play.wait + from,
+                    ..play
+                };
+            } else {
+                play.wait += layer.start;
+                if layer.sounds.plays_on() {
+                    how = "looped";
+                    play.looping = true;
+                }
+            }
+            told.push(format!("{:.2} s x{gain:.2} {how}", play.buffer.seconds()));
+            voices.push(self.out.with(|m| m.play(play)));
         }
+        eprintln!("ui sound: {cue}, by its tracks: {}", told.join(", "));
+        self.ui_started(cue, voices);
     }
 
     /// Fades or pitches a category of sounds as the scripts' sound sets
@@ -2510,9 +2784,11 @@ impl GameAudio {
         // Stopped before it was read: it never starts.
         self.ui_key_waiting
             .retain(|(c, _)| !c.eq_ignore_ascii_case(cue));
-        if let Some(voice) = self.ui_playing.remove(&cue.to_ascii_lowercase()) {
+        if let Some(voices) = self.ui_playing.remove(&cue.to_ascii_lowercase()) {
             eprintln!("ui sound: {cue} stopped");
-            self.out.with(|m| m.stop(voice));
+            // Out over its record's ramp, if it has one.
+            self.out
+                .with(|m| voices.into_iter().for_each(|v| m.let_go(v)));
         }
     }
 
@@ -2766,21 +3042,32 @@ impl GameAudio {
     /// [`crate::player::Player::speak_for`]).
     pub fn remark(&mut self, remark: &Remark) -> Option<f32> {
         let now = Instant::now();
-        // Going down cuts in; anything else waits its turn.
-        if (now < self.quiet_until && *remark != Remark::Down)
-            || self.random() >= remark_chance(remark)
-        {
+        if !remark_may(remark, now, self.quiet_until) || self.random() >= remark_chance(remark) {
             return None;
         }
-        let voices = self.voices.clone()?;
-        let table = voices.set(self.hero.voice_set())?;
+        let Some(voices) = self.voices.clone() else {
+            return self.unsaid(remark, "no voices are read");
+        };
+        let Some(table) = voices.set(self.hero.voice_set()) else {
+            return self.unsaid(remark, "their voice set is not read");
+        };
         let line = match (self.hero_chatter.clone(), hero_event(remark)) {
             (Some(chatter), Some((event, facts))) => {
                 let sets = m2_engine::chatter_lines::matching(&chatter, event, &facts);
                 let waits = self.hero_waits.clone();
                 let waiting = move |id: u32| waits.get(&id).is_some_and(|until| *until > now);
-                let (id, wait) =
-                    m2_engine::chatter_lines::choose(&sets, &waiting, &mut || self.random())?;
+                let Some((id, wait)) =
+                    m2_engine::chatter_lines::choose(&sets, &waiting, &mut || self.random())
+                else {
+                    let why = if sets.is_empty() {
+                        "their table has no set for it"
+                    } else if sets.iter().flat_map(|s| &s.lines).any(|l| waiting(l.id)) {
+                        "each line picked for it was said a while ago"
+                    } else {
+                        "their table's lines for it are none the game may say"
+                    };
+                    return self.unsaid(remark, why);
+                };
                 self.hero_waits
                     .insert(id, now + Duration::from_secs_f32(wait.max(0.0)));
                 eprintln!(
@@ -2805,8 +3092,9 @@ impl GameAudio {
             .flat_map(|(streams, volume)| streams.into_iter().map(move |s| (s, volume)))
             .collect();
         if streams.is_empty() {
-            return None;
+            return self.unsaid(remark, "their voice set lacks the line");
         }
+        self.unsaid = None;
         let pick = ((self.random() * streams.len() as f32) as usize).min(streams.len() - 1);
         let (stream, volume) = streams[pick];
         let seconds = voices
@@ -2824,6 +3112,16 @@ impl GameAudio {
             None,
         );
         Some(seconds)
+    }
+
+    /// Logs why nothing is said about `remark`, once until something else
+    /// is the matter or a line is said. Always `None`.
+    fn unsaid(&mut self, remark: &Remark, why: &'static str) -> Option<f32> {
+        let new = (std::mem::discriminant(remark), why);
+        if self.unsaid.replace(new) != Some(new) {
+            eprintln!("voice: {} says nothing about {remark:?}: {why}", self.hero);
+        }
+        None
     }
 
     /// Her own chatter table (her hero template's `ChatterSet`), for her
@@ -3509,6 +3807,10 @@ impl GameAudio {
                     self.play_one_shot(key, at, level, priority, hit);
                     continue;
                 }
+                Sound::Blow { at, set, key } => {
+                    self.play_blow(at, set, key);
+                    continue;
+                }
                 Sound::Reload { set } => {
                     let cue = set.and_then(|s| self.gun_cues.reload(s));
                     self.play_flat("reload", set, cue);
@@ -3526,6 +3828,26 @@ impl GameAudio {
             }
         }
         self.play_breaks(breaks);
+    }
+
+    /// The cue of a melee blow by the weapon of sound set `set` on
+    /// something whose `SoundKey` is `key`. From the 360 code
+    /// (0x8222B2E8): for each thing a bash strikes, the event
+    /// [`BASH_EVENT`](m2_engine::spawn_sound::BASH_EVENT) with the
+    /// striker's weapon's sound set (none: nothing is posted) and the
+    /// struck thing's `SoundKey` as its parameter.
+    fn blow_cue(&self, set: Option<u32>, key: u32) -> Option<u32> {
+        self.sound_table
+            .find(set?, m2_engine::spawn_sound::BASH_EVENT, key)
+    }
+
+    /// Plays a melee blow's cue ([`Self::blow_cue`]) at the striker.
+    fn play_blow(&mut self, at: Vec3, set: Option<u32>, key: u32) {
+        let cue = self.blow_cue(set, key);
+        eprintln!("sound: a blow on key {key:08x} by weapon set {set:08x?}: cue {cue:08x?}");
+        if let Some(cue) = cue {
+            self.play_key(cue, at);
+        }
     }
 
     /// Watches the mix from a blast or a break on, and logs what was heard
@@ -4452,8 +4774,11 @@ impl GameAudio {
                 .1
                 .filter(|c| self.key_found(*c));
             self.out.with(|m| {
-                for id in e.voices.iter().chain(e.tyres.iter().flat_map(|t| &t.1)) {
-                    m.stop(*id);
+                for v in e.voices.iter().chain(e.tyres.iter().flat_map(|t| &t.1)) {
+                    m.stop(v.0);
+                }
+                for id in e.moving.iter().flat_map(Moving::voices) {
+                    m.stop(id);
                 }
                 if off.is_none()
                     && let Some(stop) = &e.sounds.stop
@@ -4467,9 +4792,18 @@ impl GameAudio {
             return;
         };
         if self.engine.is_none() {
-            // Being read, or without engine sounds.
-            let Some(sounds) = self.engine_sounds(input.bank) else {
-                return;
+            // Being read, or without engine sounds: its set's cues need none
+            // of its bank's.
+            let sounds = match self.engine_sounds(input.bank) {
+                Some(sounds) => sounds,
+                None if self.silent.contains(&input.bank)
+                    && self
+                        .cue_of(input.set, m2_engine::spawn_sound::ENGINE_LOOP_EVENT)
+                        .is_some() =>
+                {
+                    Arc::default()
+                }
+                None => return,
             };
             // The set's start and stop, read ahead; the engine waits for
             // its start.
@@ -4535,25 +4869,25 @@ impl GameAudio {
                 });
             }
             let start = start.filter(|c| self.key_found(*c));
-            let voices = self.out.with(|m| {
-                if start.is_none()
-                    && let Some(start) = &sounds.start
-                {
-                    m.play(Play::flat(start.clone()).gain(ENGINE_GAIN));
-                }
-                match &cue {
-                    Some(c) => c
-                        .tracks
-                        .iter()
-                        .map(|t| m.play(Play::flat(t.sound.clone()).looped().gain(0.0)))
-                        .collect(),
-                    None => sounds
+            if start.is_none()
+                && let Some(start) = &sounds.start
+            {
+                self.out
+                    .with(|m| m.play(Play::flat(start.clone()).gain(ENGINE_GAIN)));
+            }
+            let voices = match &cue {
+                Some(c) => self.loop_tracks(c, None),
+                None => self.out.with(|m| {
+                    sounds
                         .loops
                         .iter()
-                        .map(|(buffer, _)| m.play(Play::flat(buffer.clone()).looped().gain(0.0)))
-                        .collect(),
-                }
-            });
+                        .map(|(buffer, _)| {
+                            let play = Play::flat(buffer.clone()).looped().gain(0.0);
+                            (m.play(play), 1.0, 1.0)
+                        })
+                        .collect()
+                }),
+            };
             eprintln!(
                 "engine: set {:08x}, cue {}, speed measured against {:.2} m/s",
                 input.set,
@@ -4561,6 +4895,15 @@ impl GameAudio {
                 input.top
             );
             self.play_flat("engine start", Some(input.set), start);
+            // The sounds of its driving, read ahead.
+            for event in DRIVE_EVENTS {
+                let cue = (input.set != 0)
+                    .then(|| self.gun_cues.cue_of(input.set, event))
+                    .flatten();
+                if let Some(cue) = cue {
+                    self.moving_cue(cue);
+                }
+            }
             self.engine = Some(Engine {
                 cue,
                 tyres: None,
@@ -4570,13 +4913,20 @@ impl GameAudio {
                 set: input.set,
                 sounds,
                 voices,
+                drive: Default::default(),
+                moving: Vec::new(),
                 rpm: 0.0,
                 running: 0.0,
             });
         }
-        let Some(e) = &mut self.engine else {
-            return;
-        };
+        if let Some(mut e) = self.engine.take() {
+            self.run_engine(&mut e, input, dt);
+            self.engine = Some(e);
+        }
+    }
+
+    /// Moves the running engine `e`'s sounds by its vehicle's `input`.
+    fn run_engine(&mut self, e: &mut Engine, input: EngineInput, dt: f32) {
         e.running += dt;
         let load = input.throttle.abs().min(1.0);
         // The cue's load, as the 360's gearbox moves it (0x82368080): to
@@ -4599,50 +4949,28 @@ impl GameAudio {
                 .tyre_key
                 .and_then(|k| self.engine_cues.get(&k).cloned().flatten())
         {
-            let voices = self.out.with(|m| {
-                cue.tracks
-                    .iter()
-                    .map(|t| m.play(Play::flat(t.sound.clone()).looped().gain(0.0)))
-                    .collect()
-            });
+            let voices = self.loop_tracks(&cue, None);
             e.tyres = Some((cue, voices));
         }
+        let events = e.drive.step(
+            input.throttle,
+            input.speed,
+            input.braking,
+            input.airborne,
+            input.wheeled,
+            dt,
+        );
+        let params = input.params(e.load, &e.drive);
+        for event in events {
+            self.drive_event(e, event);
+        }
+        self.run_moving(&mut e.moving, &params, input.gain, dt);
         if let Some((cue, voices)) = &e.tyres {
-            use m2_engine::audio::{PARAM_BRAKE, PARAM_SLIDE, PARAM_SPEED, PARAM_SURFACE};
-            let top = input.top.max(1.0);
-            let mix = cue.mix(&[
-                (PARAM_SPEED, (input.speed.abs() / top).min(1.0)),
-                (PARAM_SLIDE, (input.slide.abs() * 2.5 / top).min(1.0)),
-                (PARAM_SURFACE, input.surface),
-                (PARAM_BRAKE, f32::from(input.braking)),
-            ]);
-            self.out.with(|m| {
-                for (id, (g, pitch)) in voices.iter().zip(mix) {
-                    m.set_gain(*id, g);
-                    m.set_pitch(*id, pitch);
-                }
-            });
+            self.move_tracks(voices, &cue.mix(&params), 1.0, None);
         }
         if let Some(cue) = &e.cue {
-            use m2_engine::audio::{PARAM_LOAD, PARAM_REVERSE, PARAM_REVS, PARAM_SPEED};
             let fade = (e.running / ENGINE_FADE_IN).min(1.0);
-            let mix = cue.mix(&[
-                (
-                    PARAM_SPEED,
-                    (input.speed.abs() / input.top.max(1.0)).min(1.0),
-                ),
-                (PARAM_LOAD, e.load),
-                (PARAM_REVS, input.revs.unwrap_or(0.0)),
-                // Moving backwards, whatever the throttle (0x823696E8:
-                // the controller's +0x14 is 1 while the speed is below 0).
-                (PARAM_REVERSE, f32::from(input.speed < 0.0)),
-            ]);
-            self.out.with(|m| {
-                for (id, (g, pitch)) in e.voices.iter().zip(mix) {
-                    m.set_gain(*id, fade * g * input.gain);
-                    m.set_pitch(*id, pitch);
-                }
-            });
+            self.move_tracks(&e.voices, &cue.mix(&params), fade * input.gain, None);
             return;
         }
         let want = (input.speed.abs() / input.top.max(1.0)).min(1.0) * 0.8 + load * 0.2;
@@ -4650,12 +4978,129 @@ impl GameAudio {
         let fade = (e.running / ENGINE_FADE_IN).min(1.0);
         let gain = ENGINE_GAIN * fade * (0.85 + 0.15 * load) * input.gain;
         let mix = Engine::mix(&e.sounds, e.rpm);
+        self.move_tracks(&e.voices, &mix, gain, None);
+    }
+
+    /// Starts a loop of each of `cue`'s tracks, silent until it is moved
+    /// ([`Self::move_tracks`]): at `at`, or flat.
+    fn loop_tracks(&mut self, cue: &EngineCue, at: Option<Vec3>) -> Vec<Drawn> {
+        cue.tracks
+            .iter()
+            .map(|t| {
+                let (level, rate) = t.started(self.random(), self.random());
+                let sound = t.sound.clone();
+                let play = match (at, t.falloff) {
+                    (Some(at), Some(f)) => Play::at(sound, at).falloff(f),
+                    (Some(at), None) => Play::at(sound, at),
+                    (None, _) => Play::flat(sound),
+                };
+                let id = self.out.with(|m| m.play(play.looped().gain(0.0)));
+                (id, level, rate)
+            })
+            .collect()
+    }
+
+    /// Sets `voices`' gains and rates to `mix`, each by what its start
+    /// drew, the gains by `gain` too, and puts them at `at`.
+    fn move_tracks(&self, voices: &[Drawn], mix: &[(f32, f32)], gain: f32, at: Option<Vec3>) {
         self.out.with(|m| {
-            for (id, (g, pitch)) in e.voices.iter().zip(mix) {
-                m.set_gain(*id, gain * g);
-                m.set_pitch(*id, pitch);
+            for (&(id, level, rate), &(g, pitch)) in voices.iter().zip(mix) {
+                if let Some(at) = at {
+                    m.set_position(id, at);
+                }
+                m.set_gain(id, (g * level).min(1.0) * gain);
+                m.set_pitch(id, pitch * rate);
             }
         });
+    }
+
+    /// Starts or stops a sound of the driving of `e`
+    /// ([`m2_engine::sound_gears::DriveSounds`]): its set's cue for the
+    /// event, nothing standing in for one it lacks.
+    fn drive_event(&mut self, e: &mut Engine, event: m2_engine::sound_gears::DriveEvent) {
+        use m2_engine::sound_gears::DriveEvent;
+        let (of, starts) = match event {
+            DriveEvent::Start(of) => (of, true),
+            DriveEvent::Stop(of) => (of, false),
+        };
+        // One at a time of each: a start over one still playing ends it.
+        for old in e.moving.extract_if(.., |m| m.event == of) {
+            self.out.with(|m| old.voices().for_each(|id| m.stop(id)));
+        }
+        if !starts || e.set == 0 {
+            return;
+        }
+        let key = self.gun_cues.cue_of(e.set, of);
+        if self.drives_heard.insert((e.set, of)) {
+            eprintln!(
+                "engine: set {:08x}, event {of:08x}: {}",
+                e.set,
+                key.map_or("no cue, silent".to_owned(), |k| format!("cue {k:08x}"))
+            );
+        }
+        if let Some(key) = key {
+            e.moving.push(Moving {
+                event: of,
+                key,
+                cue: None,
+                time: 0.0,
+            });
+        }
+    }
+
+    /// Plays what of the driving is on (`moving`) `dt` seconds on: each
+    /// track from when the cue's time comes to its start, moved by
+    /// `params` and at `gain`. One played through goes.
+    fn run_moving(&mut self, moving: &mut Vec<Moving>, params: &[(u32, f32)], gain: f32, dt: f32) {
+        for m in moving.iter_mut() {
+            if m.cue.is_none() {
+                let Some(cue) = self.moving_cue(m.key) else {
+                    continue;
+                };
+                let tracks = cue.tracks.len();
+                m.cue = Some((cue, vec![None; tracks]));
+            } else {
+                m.time += dt;
+            }
+            let Some((cue, voices)) = &mut m.cue else {
+                continue;
+            };
+            let mix = cue.mix(params);
+            for ((track, voice), &(g, pitch)) in cue.tracks.iter().zip(voices).zip(&mix) {
+                if let Some((id, level, rate)) = *voice {
+                    self.out.with(|m| {
+                        m.set_gain(id, (g * level).min(1.0) * gain);
+                        m.set_pitch(id, pitch * rate);
+                    });
+                } else if m.time >= track.start {
+                    let (level, rate) = track.started(self.random(), self.random());
+                    let sound = track.take(self.random()).clone();
+                    let play = Play {
+                        gain: (g * level).min(1.0) * gain,
+                        pitch: pitch * rate,
+                        looping: track.loops,
+                        ..Play::flat(sound)
+                    };
+                    let id = self.out.with(|m| m.play(play));
+                    *voice = Some((id, level, rate));
+                }
+            }
+        }
+        moving.retain(|m| {
+            m.cue.as_ref().is_none_or(|(_, voices)| {
+                self.out.with(|out| {
+                    voices
+                        .iter()
+                        .any(|v| v.is_none_or(|(id, ..)| out.is_playing(id)))
+                })
+            })
+        });
+    }
+
+    /// The cue `key` of a sound of the driving, once read; the first ask
+    /// reads it on a thread. One with no sound stays unread: silent.
+    fn moving_cue(&mut self, key: u32) -> Option<Arc<EngineCue>> {
+        self.read_cue(key, true)
     }
 
     /// Holds the horn of the vehicle driven while `driving` says it is
@@ -4746,6 +5191,12 @@ impl GameAudio {
 
     /// Engine cue `key`, once read; the first ask reads it on a thread.
     fn engine_cue(&mut self, key: u32) -> Option<Arc<EngineCue>> {
+        self.read_cue(key, false)
+    }
+
+    /// Cue `key`, once read: only a loop, or `any`
+    /// ([`EngineCue::read_any`]).
+    fn read_cue(&mut self, key: u32, any: bool) -> Option<Arc<EngineCue>> {
         while let Ok((k, cue)) = self.engine_cue_loads.1.try_recv() {
             self.engine_cues.insert(k, cue.map(Arc::new));
         }
@@ -4759,8 +5210,15 @@ impl GameAudio {
             std::thread::spawn(move || {
                 let cue = install.open_world().ok().and_then(|mut source| {
                     let tables = held_tables(&tables, &mut source);
-                    EngineCue::read(&mut source, &tables, key)
+                    if any {
+                        EngineCue::read_any(&mut source, &tables, key)
+                    } else {
+                        EngineCue::read(&mut source, &tables, key)
+                    }
                 });
+                if cue.is_none() {
+                    eprintln!("engine: cue {key:08x} finds no sound: not played");
+                }
                 drop(tx.send((key, cue)));
             });
         }
@@ -4785,7 +5243,7 @@ impl GameAudio {
         for i in gone {
             if let Some((_, voices)) = self.others.remove(&i) {
                 self.out
-                    .with(|m| voices.into_iter().for_each(|id| m.stop(id)));
+                    .with(|m| voices.into_iter().for_each(|v| m.stop(v.0)));
             }
         }
         for n in near {
@@ -4798,18 +5256,7 @@ impl GameAudio {
                 else {
                     continue;
                 };
-                let voices = self.out.with(|m| {
-                    cue.tracks
-                        .iter()
-                        .map(|t| {
-                            let play = Play::at(t.sound.clone(), n.at).looped().gain(0.0);
-                            m.play(match t.falloff {
-                                Some(f) => play.falloff(f),
-                                None => play,
-                            })
-                        })
-                        .collect()
-                });
+                let voices = self.loop_tracks(&cue, Some(n.at));
                 self.others.insert(n.id, (cue, voices));
             }
             if let Some((cue, voices)) = self.others.get(&n.id) {
@@ -4818,14 +5265,7 @@ impl GameAudio {
                 // tyres' skid track (on the slide and the surface) had
                 // played under every car in traffic (playtest 2026-11-14:
                 // "traffic sounds like it brakes forever").
-                let mix = cue.mix(&n.params());
-                self.out.with(|m| {
-                    for (id, (g, pitch)) in voices.iter().zip(mix) {
-                        m.set_position(*id, n.at);
-                        m.set_gain(*id, g * n.gain);
-                        m.set_pitch(*id, pitch);
-                    }
-                });
+                self.move_tracks(voices, &cue.mix(&n.params()), n.gain, Some(n.at));
             }
         }
     }
@@ -5151,6 +5591,7 @@ mod tests {
             surface: 0.0,
             braking: false,
             reversing: false,
+            airborne: false,
             gain: 1.0,
         };
         let p = n.params();
@@ -5296,6 +5737,7 @@ mod tests {
         let one = KeySounds::clone(audio.keys[&key].as_ref().unwrap());
         let layer = |start| m2_engine::audio::Layer {
             start,
+            looping: m2_assets::voice::TrackLoop::ONCE,
             sounds: one.clone(),
         };
         let mix = KeySounds {
@@ -5324,6 +5766,7 @@ mod tests {
             let one = KeySounds::clone(audio.keys[&key].as_ref().unwrap());
             let layer = |start| m2_engine::audio::Layer {
                 start,
+                looping: m2_assets::voice::TrackLoop::ONCE,
                 sounds: KeySounds {
                     looped: Some(true),
                     layers: Some(Arc::new(Vec::new())),
@@ -5745,6 +6188,381 @@ mod tests {
         audio
     }
 
+    /// A bash is heard by the cue of what it lands on, at the striker; one
+    /// with a weapon of no sound set by none (0x8222B2E8).
+    #[test]
+    fn a_blow_plays_the_cue_of_what_it_strikes() {
+        use m2_engine::spawn_sound::BASH_EVENT;
+        const SOLDIER: u32 = 0x5001;
+        const FLESH: u32 = 0x1234_5678;
+        const GUN: u32 = 0x6001;
+        let mut audio = audio_with_key(FLESH);
+        let any = m2_assets::animation_table::ANY;
+        audio.sound_table = m2_engine::sound_table::SoundTable::from_rows([
+            [any, BASH_EVENT, any, 0x0bad_0bad],
+            [any, BASH_EVENT, SOLDIER, FLESH],
+        ]);
+        assert_eq!(audio.blow_cue(Some(GUN), SOLDIER), Some(FLESH));
+        assert_eq!(audio.blow_cue(Some(GUN), 7), Some(0x0bad_0bad));
+        let blow = |set| Sound::Blow {
+            at: Vec3::new(0.0, 0.0, 1.0),
+            set,
+            key: SOLDIER,
+        };
+        audio.play_fight(&[blow(None)], None);
+        assert_eq!(audio.out.with(|m| m.voice_count()), 0);
+        audio.play_fight(&[blow(Some(GUN))], None);
+        assert_eq!(audio.out.with(|m| m.voice_count()), 1);
+    }
+
+    const SET: u32 = 0x9840_173e;
+
+    /// A cue of one looping track, its gain `param` itself.
+    fn moved_cue(param: u32) -> Arc<EngineCue> {
+        use m2_assets::voice::{CURVE_VOLUME, Curve, StartDraw};
+        let sound = SoundBuffer {
+            hash: param,
+            channels: 1,
+            rate: 48_000,
+            samples: Arc::from(vec![6554i16; 4800]),
+        };
+        Arc::new(EngineCue {
+            tracks: vec![m2_engine::audio::EngineTrack {
+                takes: vec![(sound.clone(), 1.0)],
+                sound,
+                start: 0.0,
+                loops: true,
+                draw: StartDraw::FLAT,
+                volume: 1.0,
+                falloff: None,
+                curves: vec![Curve {
+                    kind: CURVE_VOLUME,
+                    param,
+                    points: vec![(0.0, 0.0), (1.0, 1.0)],
+                }],
+            }],
+        })
+    }
+
+    /// The vehicle of set `SET` standing in first gear with its engine on.
+    fn standing() -> EngineInput {
+        EngineInput {
+            bank: 1,
+            set: SET,
+            speed: 0.0,
+            top: 20.0,
+            throttle: 0.0,
+            horn: false,
+            heavy: false,
+            revs: Some(0.0),
+            slide: 0.0,
+            surface: 0.2,
+            braking: false,
+            load_time: Some(0.1),
+            airborne: false,
+            wheeled: true,
+            gain: 1.0,
+        }
+    }
+
+    /// A silent audio whose set `SET` plays `rows` (an event and a cue
+    /// moved by a value each), its bank one loop.
+    fn audio_with_engine(rows: &[(u32, u32)]) -> GameAudio {
+        let mut audio = GameAudio::silent(None);
+        let any = m2_assets::animation_table::ANY;
+        audio.gun_cues =
+            GunCues::from_rows(rows.iter().map(|&(event, param)| [SET, event, any, param]));
+        for &(_, param) in rows {
+            audio.engine_cues.insert(param, Some(moved_cue(param)));
+        }
+        let sound = moved_cue(1).tracks[0].sound.clone();
+        let sounds = EngineSounds {
+            loops: vec![(sound, None)],
+            ..Default::default()
+        };
+        audio.engines.insert(1, Some(Arc::new(sounds)));
+        audio
+    }
+
+    /// The gains of the sounds playing, by their cue's value.
+    fn gains(audio: &GameAudio) -> Vec<(u32, f32)> {
+        let playing = audio.playing().into_iter();
+        playing.map(|(hash, gain, _)| (hash, gain)).collect()
+    }
+
+    /// A vehicle's loops and the sounds of its driving, and another's
+    /// engine, each start at a level and a pitch drawn between their
+    /// record's ends (0x82838320), and keep them as the curves move them.
+    #[test]
+    fn a_vehicles_sounds_start_at_a_drawn_level_and_pitch() {
+        use m2_assets::voice::StartDraw;
+        use m2_engine::audio::{PARAM_BRAKE, PARAM_LOAD, PARAM_SPEED};
+        use m2_engine::spawn_sound::{
+            ENGINE_LOOP_EVENT, OTHERS_ENGINE_EVENT, THROTTLE_ON_EVENT, TYRE_LOOP_EVENT,
+        };
+        // An octave up, whatever is drawn; a level from half to all again
+        // of the middle one.
+        let drawn = |param| {
+            let mut cue = (*moved_cue(param)).clone();
+            cue.tracks[0].draw = StartDraw {
+                level: (0.2, 0.6),
+                pitch: (12.0, 12.0),
+            };
+            // The brake is all or nothing: room above it for the draw.
+            if param == PARAM_BRAKE {
+                cue.tracks[0].volume = 0.4;
+            }
+            Some(Arc::new(cue))
+        };
+        const OTHER: u32 = 0x5eed;
+        let mut levels = std::collections::HashMap::<u32, Vec<f32>>::new();
+        for seed in 1..=8u64 {
+            let mut audio = audio_with_engine(&[
+                (ENGINE_LOOP_EVENT, PARAM_SPEED),
+                (THROTTLE_ON_EVENT, PARAM_LOAD),
+                (TYRE_LOOP_EVENT, PARAM_BRAKE),
+                (OTHERS_ENGINE_EVENT, OTHER),
+            ]);
+            audio.seed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for param in [PARAM_SPEED, PARAM_BRAKE] {
+                audio.engine_cues.insert(param, drawn(param));
+            }
+            // The pull's and the other's go by the speed too.
+            for param in [PARAM_LOAD, OTHER] {
+                let mut cue = (*drawn(param).unwrap()).clone();
+                cue.tracks[0].curves[0].param = PARAM_SPEED;
+                audio.engine_cues.insert(param, Some(Arc::new(cue)));
+            }
+            let input = EngineInput {
+                speed: 8.0,
+                throttle: 0.4,
+                ..standing()
+            };
+            let near = HeardEngine {
+                id: 3,
+                at: Vec3::ZERO,
+                set: SET,
+                speed: 8.0,
+                top: 20.0,
+                revs: None,
+                slide: 0.0,
+                surface: 0.2,
+                braking: false,
+                reversing: false,
+                airborne: false,
+                gain: 1.0,
+            };
+            let mut heard = |input: EngineInput| {
+                audio.engine(Some(input), 0.5);
+                audio.others_engines(&[near], Vec3::ZERO);
+                audio.playing()
+            };
+            // The engine's own sound faded in, the throttle still off.
+            for _ in 0..2 {
+                heard(EngineInput {
+                    throttle: 0.0,
+                    ..input
+                });
+            }
+            // As the pull starts, and as it goes on: at the one it drew.
+            let mut drew = std::collections::HashMap::<u32, f32>::new();
+            for _ in 0..3 {
+                for (hash, gain, rate) in heard(input) {
+                    if [PARAM_SPEED, PARAM_LOAD, OTHER].contains(&hash) {
+                        assert!((rate - 2.0).abs() < 1e-4, "{hash:08x} at {rate}");
+                        assert!((0.19..=0.61).contains(&gain), "{hash:08x} at {gain}");
+                        let first = *drew.entry(hash).or_insert(gain);
+                        assert!(
+                            (gain - first).abs() < 1e-4,
+                            "{hash:08x} from {first} to {gain}"
+                        );
+                        levels.entry(hash).or_default().push(gain);
+                    }
+                }
+            }
+            let braked = heard(EngineInput {
+                braking: true,
+                ..input
+            });
+            let squeal = braked.iter().find(|p| p.0 == PARAM_BRAKE).unwrap();
+            assert!((squeal.2 - 2.0).abs() < 1e-4, "the squeal at {}", squeal.2);
+            levels.entry(PARAM_BRAKE).or_default().push(squeal.1);
+        }
+        for (hash, count) in [
+            (PARAM_SPEED, 24),
+            (PARAM_LOAD, 24),
+            (OTHER, 24),
+            (PARAM_BRAKE, 8),
+        ] {
+            let of = &levels[&hash];
+            assert_eq!(of.len(), count, "{hash:08x}");
+            let ends = of
+                .iter()
+                .fold((9.0f32, 0.0f32), |e, &g| (e.0.min(g), e.1.max(g)));
+            assert!(ends.1 > ends.0 * 1.2, "{hash:08x} drawn {ends:?}");
+        }
+    }
+
+    /// The sport bike's shape: its engine cue goes quiet as it pulls, and
+    /// the pull is a cue of its own (`a99c0571`), started by the throttle
+    /// and stopped as it is let go or braked (0x823685B8).
+    #[test]
+    fn a_vehicle_pulling_plays_its_pull() {
+        use m2_engine::audio::PARAM_LOAD;
+        use m2_engine::audio::PARAM_REVERSE;
+        use m2_engine::spawn_sound::{ENGINE_LOOP_EVENT, THROTTLE_ON_EVENT};
+        let mut audio = audio_with_engine(&[
+            (ENGINE_LOOP_EVENT, PARAM_REVERSE),
+            (THROTTLE_ON_EVENT, PARAM_LOAD),
+        ]);
+        let pull = |audio: &GameAudio| gains(audio).into_iter().find(|g| g.0 == PARAM_LOAD);
+        let idle = standing();
+        audio.engine(Some(idle), 0.1);
+        audio.engine(Some(idle), 0.1);
+        assert_eq!(pull(&audio), None, "standing");
+        let on = EngineInput {
+            throttle: 1.0,
+            ..idle
+        };
+        for _ in 0..3 {
+            audio.engine(Some(on), 0.1);
+        }
+        assert_eq!(pull(&audio), Some((PARAM_LOAD, 1.0)), "pulling");
+        let braked = EngineInput {
+            braking: true,
+            ..on
+        };
+        audio.engine(Some(braked), 0.1);
+        assert_eq!(pull(&audio), None, "braking");
+        audio.engine(Some(on), 0.1);
+        assert!(pull(&audio).is_some());
+        // Got out of: all of it stops.
+        audio.engine(None, 0.1);
+        assert!(gains(&audio).is_empty(), "{:?}", gains(&audio));
+    }
+
+    /// A vehicle whose bank has no engine loops runs on its set's cue; one
+    /// with neither is silent.
+    #[test]
+    fn an_engine_needs_no_bank_where_its_set_has_a_cue() {
+        use m2_engine::audio::PARAM_REVERSE;
+        use m2_engine::spawn_sound::ENGINE_LOOP_EVENT;
+        for (rows, heard) in [(vec![(ENGINE_LOOP_EVENT, PARAM_REVERSE)], 1), (vec![], 0)] {
+            let mut audio = audio_with_engine(&rows);
+            audio.engines.insert(1, None);
+            audio.silent.insert(1);
+            audio.engine(Some(standing()), 0.1);
+            assert_eq!(gains(&audio).len(), heard);
+            assert!(audio.engine_read(1, SET));
+        }
+    }
+
+    /// The check over every vehicle: one whose sounds all play is not
+    /// missed, and the pull and the brakes are when nothing starts them or
+    /// the road is not found under it.
+    #[test]
+    fn the_check_of_every_vehicle_misses_what_is_silent() {
+        use crate::vehicle_sounds_check::{Cues, Moved, faults, listen};
+        use m2_engine::audio::{PARAM_BRAKE, PARAM_LOAD, PARAM_SURFACE};
+        use m2_engine::spawn_sound::{ENGINE_LOOP_EVENT, THROTTLE_ON_EVENT, TYRE_LOOP_EVENT};
+        let engine = (ENGINE_LOOP_EVENT, PARAM_LOAD ^ 1);
+        let pull = (THROTTLE_ON_EVENT, PARAM_LOAD);
+        let tyres = (TYRE_LOOP_EVENT, PARAM_BRAKE);
+        // The squeal is of the road's class alone.
+        let of = |param| (*moved_cue(param)).clone();
+        let mut squeal = of(PARAM_BRAKE);
+        let road = m2_assets::voice::Curve {
+            param: PARAM_SURFACE,
+            ..squeal.tracks[0].curves[0].clone()
+        };
+        squeal.tracks[0].curves.push(road);
+        let cues = Cues {
+            engine: Some(of(PARAM_LOAD ^ 1)),
+            pull: Some(of(PARAM_LOAD)),
+            tyres: Some(squeal.clone()),
+        };
+        let run = |rows: &[(u32, u32)], surface: f32, speed: f32| {
+            let mut audio = audio_with_engine(rows);
+            audio
+                .engine_cues
+                .insert(PARAM_BRAKE, Some(Arc::new(squeal.clone())));
+            listen(&mut audio, &cues, 1.0, |throttle, foot, hand| EngineInput {
+                throttle,
+                speed,
+                surface,
+                braking: foot || hand,
+                ..standing()
+            })
+        };
+        let hear = |rows: &[(u32, u32)], surface: f32| {
+            run(rows, surface, 10.0).map(|e| (e.has, e.missing()))
+        };
+        assert_eq!(hear(&[engine, pull, tyres], 1.0), [(true, false); 4]);
+        let (yes, no) = ((true, false), (true, true));
+        assert_eq!(hear(&[engine, tyres], 1.0), [yes, no, yes, yes]);
+        assert_eq!(hear(&[engine, pull, tyres], 0.0), [yes, yes, no, no]);
+        // One that never gets going has tried no brake, and one not stood
+        // on the road neither; a boat has no road.
+        let all = [engine, pull, tyres];
+        let going = run(&all, 1.0, 10.0);
+        assert!(faults(&going, Moved::Driven).is_empty());
+        let stuck = faults(&run(&all, 1.0, 0.5), Moved::Driven);
+        assert_eq!(stuck.len(), 2, "{stuck:?}");
+        assert!(stuck.iter().all(|f| f.contains("brake not tried")));
+        assert_eq!(faults(&going, Moved::NotStood).len(), 2);
+        assert!(faults(&going, Moved::MadeUp).is_empty());
+        let silent = faults(&run(&[engine, pull, tyres], 0.0, 10.0), Moved::Driven);
+        assert_eq!(silent, ["brake silent", "handbrake silent"]);
+    }
+
+    /// The check over every vehicle does not pass on cues that are not
+    /// read, but for those the original has nowhere, nor on nothing.
+    #[test]
+    fn the_check_of_every_vehicle_does_not_pass_unread() {
+        use crate::vehicle_sounds_check::{cue_fault, passes};
+        assert_eq!(cue_fault(0xa25c_431c, true, true), None);
+        assert!(cue_fault(0xa25c_431c, false, true).is_some());
+        assert!(cue_fault(0xa25c_431c, false, false).is_some());
+        assert_eq!(cue_fault(0xba71_c11c, false, false), None);
+        assert!(cue_fault(0xba71_c11c, false, true).is_some());
+        assert!(passes(&[], &[[2, 2]; 4]));
+        assert!(!passes(&[], &[[0, 0]; 4]), "nothing read");
+        assert!(!passes(&[], &[[2, 2], [2, 2], [2, 2], [0, 0]]));
+        assert!(!passes(&["x".to_owned()], &[[2, 2]; 4]));
+    }
+
+    /// The handbrake reaches the tyres' cue; a wheeled vehicle someone
+    /// else drives squeals at none (0x823696E8), a tank by its brake.
+    #[test]
+    fn a_brake_is_heard_on_her_own_vehicle_and_no_others_car() {
+        use m2_engine::audio::PARAM_BRAKE;
+        use m2_engine::spawn_sound::{ENGINE_LOOP_EVENT, TYRE_LOOP_EVENT};
+        let mut audio = audio_with_engine(&[
+            (ENGINE_LOOP_EVENT, m2_engine::audio::PARAM_REVERSE),
+            (TYRE_LOOP_EVENT, PARAM_BRAKE),
+        ]);
+        let squeal = |audio: &GameAudio| {
+            gains(audio)
+                .into_iter()
+                .find(|g| g.0 == PARAM_BRAKE)
+                .map(|g| g.1)
+        };
+        let rolling = EngineInput {
+            speed: 10.0,
+            ..standing()
+        };
+        audio.engine(Some(rolling), 0.1);
+        assert_eq!(squeal(&audio), Some(0.0));
+        let braked = EngineInput {
+            braking: true,
+            ..rolling
+        };
+        audio.engine(Some(braked), 0.1);
+        assert_eq!(squeal(&audio), Some(1.0));
+        assert!(!others_brake(false, true));
+        assert!(others_brake(true, true) && !others_brake(true, false));
+    }
+
     /// Keys with no sound, broken nearer than one with a sound, don't
     /// take its place.
     #[test]
@@ -5784,6 +6602,158 @@ mod tests {
         assert_eq!(audio.out.with(|m| m.voice_count()), 10);
         audio.play_fight(&[Sound::Break { at, key: KEY }], None);
         assert_eq!(audio.out.with(|m| m.voice_count()), 11);
+    }
+
+    /// A made-up cue of `sfx_survival_lp`'s shape: two short beats whose
+    /// tracks loop over 0.8 s, two looping records, and a third of a second
+    /// that plays once. Only the beats are not silent.
+    fn heartbeat() -> KeySounds {
+        use m2_assets::voice::{Record, StartDraw, TrackLoop, Variation};
+        use m2_engine::audio::Variants;
+        let every = TrackLoop {
+            passes: 0xff,
+            start: 0.0,
+            end: 0.8,
+        };
+        let layer = |start, looping, seconds: f32, volume, loops: bool| {
+            let record = Record {
+                cue: 0,
+                volume,
+                min_distance: 0.0,
+                max_distance: 0.0,
+                start: StartDraw::FLAT,
+                positional: false,
+                exponent: 1.0,
+                envelope: loops.then_some((0.0, 0.5)),
+                wait: (0.0, 0.0),
+                loops,
+                variants: vec![(0, 0, 1.0)],
+                variation: Variation::Single,
+            };
+            let buffer = SoundBuffer {
+                hash: 1,
+                channels: 1,
+                rate: 48_000,
+                samples: vec![16_384; (seconds * 48_000.0) as usize].into(),
+            };
+            m2_engine::audio::Layer {
+                start,
+                looping,
+                sounds: KeySounds {
+                    sounds: vec![(buffer, 1.0)],
+                    volume,
+                    variants: Some(Variants {
+                        record,
+                        sound: vec![Some(0)],
+                        memory: Default::default(),
+                    }),
+                    ..Default::default()
+                },
+            }
+        };
+        let layers = vec![
+            layer(0.1, every, 0.05, 1.0, false),
+            layer(0.3, every, 0.05, 1.0, false),
+            layer(0.0, TrackLoop::ONCE, 0.25, 0.0, true),
+            layer(0.0, TrackLoop::ONCE, 0.4, 0.0, true),
+            layer(0.0, TrackLoop::ONCE, 0.3, 0.0, false),
+        ];
+        KeySounds {
+            sounds: layers[0].sounds.sounds.clone(),
+            volume: 1.0,
+            looped: Some(true),
+            layers: Some(Arc::new(layers)),
+            ..Default::default()
+        }
+    }
+
+    /// Runs `audio` on in hundredths of a second and says which of the next
+    /// `n` were heard.
+    fn heard(audio: &GameAudio, n: usize) -> Vec<usize> {
+        audio.out.with(|m| {
+            let mut out = vec![0.0; m.rate() as usize / 100 * 2];
+            (0..n)
+                .filter(|_| {
+                    m.mix(&mut out);
+                    out.iter().any(|s| s.abs() > 0.01)
+                })
+                .collect()
+        })
+    }
+
+    /// Her heartbeat goes by its tracks: the beats come again each pass and
+    /// the loops go on, while the track that plays once does so once each
+    /// time the cue starts. Stopped, the beats end and the loops ramp out.
+    #[test]
+    fn a_heartbeats_once_only_track_plays_once_while_its_beats_go_on() {
+        const CUE: &str = "made_up_survival_lp";
+        let mut audio = GameAudio::silent(None);
+        let key = name_hash(CUE);
+        audio.keys.insert(key, Some(Arc::new(heartbeat())));
+        let playing = |audio: &GameAudio, voices: &[VoiceId]| -> Vec<bool> {
+            let on = |m: &mut m2_engine::Mixer| voices.iter().map(|&v| m.is_playing(v)).collect();
+            audio.out.with(on)
+        };
+        for _ in 0..2 {
+            audio.ui_sound(CUE);
+            let voices = audio.ui_playing[CUE].clone();
+            assert_eq!(playing(&audio, &voices), [true; 5]);
+            let beats = heard(&audio, 320);
+            for pass in 0..4 {
+                for (from, on) in [(0, false), (11, true), (18, false), (31, true), (38, false)] {
+                    let at = pass * 80 + from;
+                    assert_eq!(beats.contains(&at), on, "{at}: {beats:?}");
+                }
+            }
+            assert_eq!(playing(&audio, &voices), [true, true, true, true, false]);
+            audio.stop_ui_sound(CUE);
+            assert_eq!(playing(&audio, &voices), [false, false, true, true, false]);
+            assert!(heard(&audio, 60).is_empty());
+            assert_eq!(audio.out.with(|m| m.voice_count()), 0);
+        }
+    }
+
+    /// In the pause menu her heartbeat waits, whether it was playing or is
+    /// only started then (its cue read meanwhile), and goes on from there
+    /// after; the menu's own sounds play.
+    #[test]
+    fn a_heartbeat_waits_in_the_pause_menu() {
+        use m2_engine::Category::{Chatter, Music, Vo, World};
+        let pause = |audio: &GameAudio| {
+            let (playing, starting) = ([World, Chatter, Vo, Music], [World, Chatter, Vo]);
+            audio.out.with(|m| m.hold(&playing, &starting));
+        };
+        const CUE: &str = "made_up_survival_lp";
+        for before in [true, false] {
+            let mut audio = GameAudio::silent(None);
+            let key = name_hash(CUE);
+            audio.keys.insert(key, Some(Arc::new(heartbeat())));
+            if before {
+                audio.ui_sound(CUE);
+                assert!(heard(&audio, 12).contains(&11));
+            }
+            pause(&audio);
+            if !before {
+                audio.ui_sound(CUE);
+            }
+            // (The first hundredth lets a sound cut off glide out.)
+            assert_eq!(heard(&audio, 200), Vec::<usize>::new());
+            let menu = SoundBuffer {
+                hash: 2,
+                channels: 1,
+                rate: 48_000,
+                samples: vec![16_384; 4800].into(),
+            };
+            audio.out.with(|m| m.play(Play::flat(menu).ui()));
+            assert_eq!(heard(&audio, 20).len(), 10);
+            audio.out.with(|m| m.release());
+            // Where it was: 0.12 s in, or at its start.
+            let on = heard(&audio, 80);
+            let first = if before { 0 } else { 10 };
+            assert_eq!(on.first(), Some(&first), "{on:?}");
+            // The once-only track waited too, and has run out by now.
+            assert_eq!(audio.out.with(|m| m.voice_count()), 4);
+        }
     }
 
     /// One blast among trees: everything it breaks is heard the same
@@ -5952,6 +6922,7 @@ mod tests {
         let layers = (0..4)
             .map(|i| Layer {
                 start: 0.01 * i as f32,
+                looping: m2_assets::voice::TrackLoop::ONCE,
                 sounds: KeySounds::clone(&one),
             })
             .collect();
@@ -6157,6 +7128,62 @@ mod tests {
         assert!(ui.find("ui_signal_ding_up").is_none());
         assert!(named_loop("sfx_survival_lp") && !named_loop("ui_HUD_Objective_New"));
     }
+    // Playtest of 2026-12-29, 44: `edea2685` is one of Chris's lines for a
+    // soldier of the oil company he killed (his table's `Destroy` set with
+    // that person and `Self`), and was said at every wreck.
+    #[test]
+    fn a_wrecked_vehicle_gets_no_line_meant_for_a_person() {
+        use m2_assets::chatter::{ChatterLine, ChatterSet, ChatterTable, NO_KEY};
+        use m2_engine::chatter_lines::{DESTROY, TargetWord, faction_word, matching};
+        let (me, oc) = (TargetWord::Myself.hash(), faction_word("OC").unwrap());
+        let hostile = m2_assets::name_hash("Hostile");
+        let set = |keys: [u32; 6], id| ChatterSet {
+            keys,
+            lines: vec![ChatterLine {
+                id,
+                weight: 1.0,
+                missions: [0; 3],
+                flags: 0x19,
+                second: 100.0,
+            }],
+        };
+        let table = ChatterTable {
+            version: 3,
+            sets: vec![
+                set([DESTROY, oc, me, NO_KEY, NO_KEY, NO_KEY], 0xedea_2685),
+                // Mattias's.
+                set(
+                    [
+                        DESTROY,
+                        TargetWord::Apc.hash(),
+                        NO_KEY,
+                        NO_KEY,
+                        hostile,
+                        NO_KEY,
+                    ],
+                    0x1da2_d5ed,
+                ),
+            ],
+        };
+        let ids = |words: &[u32]| {
+            let (event, facts) = hero_event(&Remark::Kill(words.to_vec())).unwrap();
+            let sets = matching(&table, event, &facts);
+            sets.iter().map(|s| s.lines[0].id).collect::<Vec<_>>()
+        };
+        let (vehicle, foe) = (TargetWord::Vehicle.hash(), TargetWord::Enemy.hash());
+        let (car, apc) = (TargetWord::Car.hash(), TargetWord::Apc.hash());
+        assert_eq!(ids(&[TargetWord::Soldier.hash(), oc]), [0xedea_2685]);
+        assert_eq!(ids(&[vehicle, car, foe]), []);
+        assert_eq!(ids(&[vehicle, apc, foe]), [0x1da2_d5ed]);
+        assert_eq!(ids(&[vehicle, apc]), [], "no foe's");
+        // Nor by the stand-ins, with no table read.
+        for hero in [Hero::Chris, Hero::Mattias, Hero::Jennifer] {
+            assert!(hero_cues(hero, &Remark::Wreck).is_empty(), "{hero}");
+            let wreck = Remark::Kill(vec![vehicle, car, foe]);
+            assert!(hero_cues(hero, &wreck).is_empty(), "{hero}");
+        }
+    }
+
     #[test]
     fn her_remarks_find_her_tables_sets_by_their_keys() {
         use m2_assets::chatter::{ChatterLine, ChatterSet, ChatterTable, NO_KEY};
@@ -6210,6 +7237,21 @@ mod tests {
         assert_eq!(ids(&Remark::Kill(vec![TargetWord::Civilians.hash()])), [2]);
         assert_eq!(ids(&Remark::Down), [3]);
         assert_eq!(ids(&Remark::Hurt), [4]);
+        // 0x82252150 and 0x8220D160: the event alone, she the target of the
+        // first; neither waits for the port's own gap, only for the line
+        // before.
+        use m2_engine::chatter_lines::{FIRE, WORN};
+        let (event, facts) = hero_event(&Remark::Worn(WORN)).unwrap();
+        assert_eq!((event, facts.target), (WORN, vec![me]));
+        assert_eq!(hero_event(&Remark::Fire).unwrap().0, FIRE);
+        let now = Instant::now();
+        let after = |s: f32| now + Duration::from_secs_f32(s);
+        for r in [Remark::Worn(WORN), Remark::Fire] {
+            assert!(remark_may(&r, now, after(REMARK_GAP - 1.0)));
+            assert!(!remark_may(&r, now, after(REMARK_GAP + 1.0)));
+        }
+        assert!(!remark_may(&Remark::Hurt, now, after(1.0)));
+        assert!(remark_may(&Remark::Down, now, after(REMARK_GAP + 1.0)));
         // A kill with nobody known answers no set.
         assert!(ids(&Remark::Kill(Vec::new())).is_empty());
         assert!(hero_event(&Remark::Wreck).is_none());

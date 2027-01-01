@@ -396,6 +396,9 @@ struct Asleep {
     /// Whom they were made as ([`People::who`]).
     kind: usize,
     soldier: bool,
+    /// Asleep while she passed for one of their faction: they stood down
+    /// for that alone, if their faction fights her once she no longer does.
+    fooled: bool,
     /// Which of their spawner's list they are ([`Who::Kind`]).
     listed: Option<usize>,
     post_at: Option<Vec3>,
@@ -2009,7 +2012,8 @@ pub struct Npc {
     shot_by: Option<u32>,
     /// Who of another army they last heard fire ([`People::heard_shot`]).
     heard: Option<u32>,
-    /// She hurt them: they fight her while her pursuit lasts.
+    /// She hurt them: they fight her while her pursuit lasts, but not while
+    /// she passes for one of theirs ([`People::set_disguise`]).
     pub provoked: bool,
     /// Their attitude to her from an infraction the scripts added
     /// (`Ai.AddInfraction`: their record of her's +0xE4): they fight her
@@ -2093,6 +2097,12 @@ pub struct Npc {
     /// In a fight: where they last saw her, and for how long they haven't.
     last_seen: Option<Vec3>,
     unseen: f32,
+    /// Seconds since he last saw or heard her, whatever he was doing; no
+    /// end of them before he first does ([`Npc::sense_her`]).
+    unsensed: f32,
+    /// Seconds to his next look only for whether he is aware of her; put
+    /// off while his fight looks at her itself ([`Npc::look_for_her`]).
+    aware_look: f32,
     /// Seconds to the next look about.
     look: f32,
     /// In a fight, the 360's combat mover ([`m2_engine::ai_mover`]); and
@@ -2114,6 +2124,8 @@ pub struct Npc {
     /// and kit their mixer didn't pick, [`People::dress`]); empty for the
     /// model's own.
     pub outfit: Vec<bool>,
+    /// The chatter table their looks give them ([`People::voice_of`]).
+    voice: Option<u32>,
     /// The grenade pause all fighters share (one global in the 360,
     /// [`m2_engine::ai_mover::PAUSE`]): what is left of it as his turn comes
     /// ([`People::grenade_pause`]), and a new one he set in it.
@@ -2562,16 +2574,26 @@ fn driven_walk(start: Vec3, motion: Vec3, position: Vec3, dt: f32) -> Vec3 {
 
 /// A model of nothing, for the tests and the scenes without a picture.
 pub(crate) fn empty_model() -> m2_engine::model::GpuModel {
+    model_of(None, (Vec3::ZERO, Vec3::ZERO), false)
+}
+
+/// A model that draws nothing, of `parts` and `bounds`, with a wreck's
+/// look of its own (`wreck`) or none.
+pub(crate) fn model_of(
+    parts: Option<m2_engine::ModelParts>,
+    bounds: (Vec3, Vec3),
+    wreck: bool,
+) -> m2_engine::model::GpuModel {
     let cpu = m2_engine::CpuModel {
         hash: 0,
         pieces: Vec::new(),
         materials: Vec::new(),
-        bounds: (Vec3::ZERO, Vec3::ZERO),
+        bounds,
         skipped_groups: 0,
         lods: (0, 0),
         collision: None,
         members: Vec::new(),
-        hidden: Default::default(),
+        hidden: [vec![false], vec![wreck]],
         wind_rest: Vec::new(),
         textures: Vec::new(),
         tiny_members: Vec::new(),
@@ -2579,7 +2601,7 @@ pub(crate) fn empty_model() -> m2_engine::model::GpuModel {
         breakup: None,
         wreck: None,
         sent_off: None,
-        parts: None,
+        parts: parts.map(std::sync::Arc::new),
         state_fx: Default::default(),
         hardpoints: Default::default(),
         part_states: None,
@@ -2911,6 +2933,8 @@ impl Npc {
             ai: AiProfile::default(),
             last_seen: None,
             unseen: 0.0,
+            unsensed: f32::INFINITY,
+            aware_look: 0.0,
             look: 0.0,
             mover: None,
             step_speed: None,
@@ -2919,6 +2943,7 @@ impl Npc {
             step: None,
             throws: None,
             outfit: Vec::new(),
+            voice: None,
             grenade_pause: 0.0,
             grenade_pause_set: None,
             smart: SmarterAi::default(),
@@ -4954,13 +4979,69 @@ impl Npc {
         self.ai.vision * self.her_visibility * held
     }
 
+    /// What his reaches for her count by. The 360 multiplies two factors
+    /// (0x822E89B0): 1.5 for the one in his slot, and his heat's (the sense
+    /// block's +0x24, the mind's +0x804, 0x822D9C10), 1.5 while he has or
+    /// just had anyone in it. On to another, his heat's alone; on to her,
+    /// here only the first (2.25 in the 360).
+    fn her_reach(&self) -> f32 {
+        if self.foe_at.is_some() {
+            self.heat.factor()
+        } else if self.alert {
+            HELD_SIGHT
+        } else {
+            1.0
+        }
+    }
+
     /// Whether he hears her at `at`: within his `Hearing` times her
-    /// `Audibility`, half as far again once on to her, every way and
-    /// through walls (0x822E89B0: no ray for hearing).
+    /// `Audibility`, further in a fight ([`her_reach`](Self::her_reach)),
+    /// every way and through walls (0x822E89B0: no ray for hearing).
     fn hears(&self, at: Vec3) -> bool {
-        let held = if self.alert { HELD_SIGHT } else { 1.0 };
-        let reach = self.ai.hearing * self.her_audibility * held;
+        let reach = self.ai.hearing * self.her_audibility * self.her_reach();
         reach > 0.0 && self.character.position.distance(at) < reach
+    }
+
+    /// `dt` seconds on, whatever he does now (a fight, a scripted run,
+    /// down): his percept of her, who is at `her`, ages unless he hears her
+    /// or his record of her is newer. His looks at her in a fight, and
+    /// [`look_for_her`](Self::look_for_her), start it again themselves.
+    fn sense_her(&mut self, her: Option<Vec3>, dt: f32) {
+        self.unsensed += dt;
+        if let Some(r) = self.senses.get(HER) {
+            self.unsensed = self.unsensed.min(r.since_update);
+        }
+        if her.is_some_and(|at| self.hears(at)) {
+            self.unsensed = 0.0;
+        }
+    }
+
+    /// `dt` seconds on: an alert soldier's look at her, who is at `her`,
+    /// whenever his fight does not look at her itself: on to another
+    /// army's man, on a scripted run, on his way to an alarm, swimming. A
+    /// mind senses before its goals are looked at, whatever they are
+    /// (0x822D9C10 -> 0x822DB5A8). It serves only
+    /// [`strongly_aware`](Self::strongly_aware) and changes nothing he
+    /// does. Seen in his view cone and as far as his `Vision` times her
+    /// `Visibility`, further in a fight ([`her_reach`](Self::her_reach)).
+    fn look_for_her(&mut self, physics: &Physics, her: Option<Vec3>, dt: f32) {
+        self.aware_look -= dt;
+        if self.aware_look > 0.0 || !(self.soldier && self.alert && self.landed) {
+            return;
+        }
+        let Some(at) = her else { return };
+        self.aware_look = LOOK_EVERY;
+        let reach = self.ai.vision * self.her_visibility * self.her_reach();
+        let head = at + Vec3::Y * (SEEN_FROM - crate::combat::TARGET_HEIGHT);
+        if self.sees_within(physics, head, reach, false, None) {
+            self.unsensed = 0.0;
+        }
+    }
+
+    /// Whether his percept of her is still strong
+    /// ([`m2_engine::ai_sense::STRONG_TIME`]).
+    fn strongly_aware(&self) -> bool {
+        self.unsensed < m2_engine::ai_sense::STRONG_TIME
     }
 
     /// How far they see what they look at, metres.
@@ -4978,6 +5059,12 @@ impl Npc {
     /// 0.1 s, which the port's looks can't tell apart: inferred).
     pub fn just_saw(&self) -> bool {
         self.last_seen.is_some() && self.unseen < LOOK_EVERY * 1.5
+    }
+
+    /// He senses her this moment.
+    #[cfg(test)]
+    pub fn senses_her_for_test(&mut self) {
+        self.unsensed = 0.0;
     }
 
     /// He sees her at `at` this moment.
@@ -5003,10 +5090,22 @@ impl Npc {
         any_way: bool,
         body: Option<m2_engine::VehicleId>,
     ) -> bool {
+        self.sees_within(physics, target, self.sight(), any_way, body)
+    }
+
+    /// [`sees_past`](Self::sees_past), as far as `reach` metres.
+    fn sees_within(
+        &self,
+        physics: &Physics,
+        target: Vec3,
+        reach: f32,
+        any_way: bool,
+        body: Option<m2_engine::VehicleId>,
+    ) -> bool {
         let eye = self.character.position + Vec3::Y * EYE;
         let to = target - eye;
         let distance = to.length();
-        if distance > self.sight() || distance < 1e-3 {
+        if distance > reach || distance < 1e-3 {
             return false;
         }
         // Closer than that he sees whatever is there, facing it or not
@@ -5255,10 +5354,16 @@ impl Npc {
         self.look -= dt;
         if self.look <= 0.0 || self.last_seen.is_none() {
             self.look = LOOK_EVERY;
+            if self.foe_at.is_none() {
+                self.aware_look = LOOK_EVERY * 1.5;
+            }
             if self.sees_past(physics, threat, true, self.foe_body) {
                 self.spotted |= self.unseen > LOOK_EVERY * 1.5 || self.last_seen.is_none();
                 self.last_seen = Some(threat);
                 self.unseen = 0.0;
+                if self.foe_at.is_none() {
+                    self.unsensed = 0.0;
+                }
             }
         }
         let seen = self.unseen < LOOK_EVERY * 1.5 && self.last_seen.is_some();
@@ -6214,6 +6319,7 @@ impl Npc {
         if self.last_seen.is_none() || self.unseen > LOOK_EVERY * 1.5 {
             self.last_seen = Some(threat);
             self.unseen = LOOK_EVERY * 2.0;
+            self.unsensed = 0.0;
         }
     }
 
@@ -6479,6 +6585,9 @@ impl Npc {
                     self.alert = true;
                     self.spotted = true;
                     self.last_seen = Some(t);
+                    if self.foe_at.is_none() {
+                        self.unsensed = 0.0;
+                    }
                 }
             }
         }
@@ -7622,6 +7731,14 @@ pub struct People {
     /// Each person template's mixer profile, by name, lower case
     /// ([`m2_engine::world::Templates::mixer_profiles`]).
     pub mixer_profiles: HashMap<String, u32>,
+    /// Whose voice each look has ([`m2_engine::world::Templates::voices`]).
+    pub voices: m2_engine::chatter_lines::VoicesByLook,
+    /// The chatter tables [`voices`](Self::voices) names, by asset hash
+    /// ([`People::set_chatter`]).
+    voice_tables: HashMap<u32, m2_assets::chatter::ChatterTable>,
+    /// The kinds said to have had a line to say and no table to say it
+    /// from (log).
+    voiceless: HashSet<usize>,
     /// What each template that is handed a weapon carries, by its name in
     /// lower case ([`carried`]).
     pub carried: HashMap<String, Carried>,
@@ -7671,7 +7788,8 @@ pub struct People {
     /// ([`People::set_disguise`]).
     pub disguised_as: Option<&'static str>,
     /// Factions she provoked (hurt one of theirs): their soldiers fight her
-    /// for this many seconds more ([`PURSUIT_SECONDS`]).
+    /// for this many seconds more ([`PURSUIT_SECONDS`]), but not while she
+    /// passes for one of theirs.
     pub pursuit: HashMap<&'static str, f32>,
     /// What she did to the factions' people since the mission last took
     /// them ([`People::take_infractions`]), for their reporters.
@@ -8550,6 +8668,7 @@ impl People {
             Some(guid),
         );
         n.outfit = outfit.unwrap_or_else(|| self.dress_as(kind, template));
+        n.voice = self.voice_of(kind, template, &n.outfit);
         n.held = true;
         // Unarmed and not fighting (inferred: the scripts give the HQ's
         // starters no weapon).
@@ -8590,9 +8709,13 @@ impl People {
         };
         let mut n = Npc::new(kind, &self.kinds[kind].rig, at, 0.0, brain, Some(guid));
         n.outfit = self.dress_as(kind, template);
+        n.voice = self.voice_of(kind, template, &n.outfit);
         n.soldier = true;
         n.template = Some(template.to_owned());
         n.faction = faction_of(template);
+        if n.faction.is_some_and(|f| self.passes_for(f)) {
+            n.soldier = false;
+        }
         (n.gun, n.launcher) = self.weapons_of(kind, template);
         eprintln!("people: the scripts' {template} ({guid:#x}) comes into play at {at:.1}");
         self.npcs.push(n);
@@ -8613,15 +8736,30 @@ impl People {
         });
     }
 
+    /// Whether faction `f` takes her for one of its own: she is disguised in
+    /// its vehicle. Then none of it fights her, whatever she did to it before.
+    /// On the 360 a mind that perceives a disguised player judges by its
+    /// relation to the player's vehicle (0x822D57A8), read in place of its own
+    /// feeling (0x822CED18), and drops a target that relation does not let it
+    /// attack (0x822E0D68). Its own feeling is kept and counts again after.
+    /// Left out: there one who already had her as a person for a target, with
+    /// her in a zone of his faction, keeps it a while
+    /// (`docs/fidelity/gaps/provoked-faction-and-disguise.md`).
+    fn passes_for(&self, f: &str) -> bool {
+        self.disguised_as == Some(f)
+    }
+
     /// Whether soldiers of faction `f` fight her now: their faction is
     /// hostile to her (the scripts' attitudes; before they say, only the
-    /// Venezuelans), or she provoked them a while ago ([`PURSUIT_SECONDS`]).
+    /// Venezuelans), or she provoked them a while ago ([`PURSUIT_SECONDS`]);
+    /// but not while she passes for one of theirs, provoked or not.
     pub fn fights_for(&self, f: &str) -> bool {
-        // Disguised as one of theirs, she is let be by a hostile faction
-        // too, but not by one she provoked.
-        if self.disguised_as == Some(f) && !self.pursuit.contains_key(f) {
-            return false;
-        }
+        !self.passes_for(f) && self.at_odds(f)
+    }
+
+    /// Whether soldiers of faction `f` fight her when she passes for none of
+    /// them: [`fights_for`](Self::fights_for) but for her disguise.
+    fn at_odds(&self, f: &str) -> bool {
         self.hostile_faction(f) || self.pursuit.contains_key(f)
     }
 
@@ -8672,7 +8810,7 @@ impl People {
     }
 
     /// The faction she passes for in its vehicle ([`crate::disguise`]):
-    /// its soldiers stand down while it holds.
+    /// its soldiers stand down while it holds, those she provoked too.
     pub fn set_disguise(&mut self, faction: Option<&'static str>) {
         if self.disguised_as != faction {
             eprintln!("people: she passes for {faction:?}");
@@ -8720,6 +8858,14 @@ impl People {
     /// regards `b`, each way apart (0x822F0440 takes the pair in order).
     fn at_war(&self, a: &str, b: &str) -> bool {
         a != b && m2_engine::ai_target::attacks(self.relation(a, b))
+    }
+
+    /// Whether faction `f` and her PMC stand against each other: the
+    /// chatter's `Hostile`, a relation below 0 (0x822F0A70, sign tested at
+    /// 0x82254450), not low enough to attack ([`Self::at_war`]). Inferred:
+    /// either way round counts; the 360 asks hers to the target.
+    pub fn hostile_to_pmc(&self, f: &str) -> bool {
+        self.relation(PMC, f) < 0.0 || self.relation(f, PMC) < 0.0
     }
 
     /// How faction `a` regards faction `b`, -100 to 100; 0 for a pair
@@ -8907,6 +9053,17 @@ impl People {
         foes.sort_by(|a, b| a.1.distance(at).total_cmp(&b.1.distance(at)));
         foes.truncate(FOE_LOOKS);
         foes
+    }
+
+    /// How many on foot count for the combat music: those hostile to her
+    /// whose percept of her is strong, up to
+    /// [`m2_engine::ai_sense::STRONG_TIME`] after they last saw or heard
+    /// her (0x822DD7C8).
+    pub fn aware_of_her(&self) -> u32 {
+        self.npcs
+            .iter()
+            .filter(|n| n.alive && n.soldier && n.strongly_aware())
+            .count() as u32
     }
 
     /// Civilians within `reach` of `at` are flagged to panic (the 360's
@@ -9178,8 +9335,9 @@ impl People {
         }
     }
 
-    /// Takes each army's chatter table from the templates' `ChatterSet`s
-    /// (once): the table of the army's soldier template (`VZ Soldier`,
+    /// Takes the chatter tables people's looks give them
+    /// ([`People::voice_of`]) and, for those whose looks give none, each
+    /// army's from the templates' `ChatterSet`s (once): the table of the army's soldier template (`VZ Soldier`,
     /// `Allied Soldier`, ...; inferred: the port keeps no template for
     /// each person, so his army's soldier stands for him). A civilian has
     /// their own template's, where they stand in its model.
@@ -9202,6 +9360,15 @@ impl People {
         if !self.chatter.is_empty() {
             return;
         }
+        self.voice_tables = templates
+            .voices
+            .tables()
+            .filter_map(|h| Some((h, templates.chatter_tables.get(&h)?.clone())))
+            .collect();
+        eprintln!(
+            "voice: {} chatter tables by people's looks",
+            self.voice_tables.len()
+        );
         for (side, name) in CHATTER_TEMPLATES {
             if let Some(t) = templates
                 .chatter_of
@@ -9280,10 +9447,13 @@ impl People {
         }
     }
 
-    /// The chatter table person `i` speaks from: his army's, or a
-    /// civilian's own template's.
+    /// The chatter table person `i` speaks from: the one his looks give
+    /// him, else his army's, or a civilian's own template's.
     fn table_of(&self, i: usize) -> Option<&m2_assets::chatter::ChatterTable> {
         let n = &self.npcs[i];
+        if let Some(t) = n.voice.and_then(|h| self.voice_tables.get(&h)) {
+            return Some(t);
+        }
         match n.faction {
             Some(f) => self.chatter.get(f),
             None if n.is_civilian() => self.kind_chatter.get(n.kind)?.as_ref(),
@@ -9352,6 +9522,15 @@ impl People {
             return false;
         }
         let Some(table) = self.table_of(i) else {
+            let kind = n.kind;
+            if self.voiceless.insert(kind)
+                && let Some(k) = self.kinds.get(kind)
+            {
+                eprintln!(
+                    "voice: {:?} (model {:08x}) has a line to say for {event:08x} and no chatter table",
+                    k.role, k.model.hash
+                );
+            }
             return false;
         };
         let sets = m2_engine::chatter_lines::matching(table, event, facts);
@@ -9696,6 +9875,12 @@ impl People {
         // far (0x822DAEE8's percepts not yet remarked on).
         let mut spotted: Vec<(usize, u32, f32)> = Vec::new();
         self.her_now = threat;
+        // Everyone's, soldier or not: the clock of one whose side stands
+        // down runs on until it fights her again.
+        for n in self.npcs.iter_mut().filter(|n| n.alive) {
+            n.sense_her(threat, dt);
+            n.look_for_her(physics, threat, dt);
+        }
         let her_driving = self.her_driving;
         self.budget.start(self.npcs.len());
         // Sight checks so far this frame, across all of them.
@@ -10110,17 +10295,20 @@ impl People {
 
     /// Faction soldiers fight her or stand down as their faction now
     /// does ([`fights_for`](Self::fights_for)), one she hurt fights on;
-    /// the scripts' targets always fight.
+    /// the scripts' targets always fight. None of a faction she passes for
+    /// does, those included ([`passes_for`](Self::passes_for)); nor do they
+    /// keep her as their target.
     fn refresh_sides(&mut self) {
         let fights: Vec<bool> = self
             .npcs
             .iter()
             .map(|n| match n.faction {
                 Some(f) => {
-                    n.provoked
-                        || n.her_attitude.is_some_and(|a| a.attacks())
-                        || self.fights_for(f)
-                        || n.spawn.is_some_and(|s| self.mission_soldiers.contains(&s))
+                    !self.passes_for(f)
+                        && (n.provoked
+                            || n.her_attitude.is_some_and(|a| a.attacks())
+                            || self.fights_for(f)
+                            || n.spawn.is_some_and(|s| self.mission_soldiers.contains(&s)))
                 }
                 None => n.soldier,
             })
@@ -10129,7 +10317,15 @@ impl People {
             if n.soldier != fights {
                 n.soldier = fights;
                 if !fights {
+                    // Up from his crouch or cover, the fight forgotten.
+                    if n.alert && n.foe_at.is_none() {
+                        n.calm();
+                    }
                     n.alert = false;
+                    // Else he goes on wanting to attack and chase her.
+                    if n.slot.who == Some(HER) {
+                        n.slot.clear();
+                    }
                 }
             }
         }
@@ -10267,7 +10463,9 @@ impl People {
     /// fights her instead (inferred: from the 360 code their goal is only
     /// `exit`, with her percept held, 0x822D8F10; out, they are a hostile
     /// mind like any other; a soldier pulled from the wheel too, though that
-    /// code is only for passengers and gunners). False when their kind isn't in.
+    /// code is only for passengers and gunners). While she passes for that
+    /// faction he only stands there, as its others do, and fights her after
+    /// (inferred). False when their kind isn't in.
     pub(crate) fn put_out(
         &mut self,
         template: &str,
@@ -10290,11 +10488,12 @@ impl People {
             None,
         );
         n.outfit = outfit.unwrap_or_else(|| self.dress_as(kind, template));
+        n.voice = self.voice_of(kind, template, &n.outfit);
         n.put_out = true;
         n.template = Some(template.to_owned());
-        if let Some(f) = faction_of(template).filter(|f| self.fights_for(f)) {
+        if let Some(f) = faction_of(template).filter(|f| self.at_odds(f)) {
             n.faction = Some(f);
-            n.soldier = true;
+            n.soldier = !self.passes_for(f);
             n.gun = self.kinds[kind].gun;
         }
         n.panic(from);
@@ -13076,6 +13275,7 @@ impl People {
         let following = &self.following;
         let view = self.view.as_ref();
         let mut walkers_taken = 0;
+        let passes_for = self.disguised_as;
         // Going to sleep: past their wake radius and the margin.
         let asleep = &mut self.asleep;
         let sleeps = |n: &Npc| {
@@ -13139,6 +13339,7 @@ impl People {
                             hp: n.hp,
                             kind: n.kind,
                             soldier: n.soldier,
+                            fooled: n.faction.is_some() && n.faction == passes_for,
                             listed: n.listed_spawn,
                             post_at: n.post_at,
                             subdued: n.down == Some(Down::Subdued),
@@ -13187,9 +13388,13 @@ impl People {
             }
         }
         // One the scripts made a mission's target after they stood (a
-        // guard whose objective comes later) fights from then on.
+        // guard whose objective comes later) fights from then on; one she
+        // passes for, once she no longer does.
         for n in &mut self.npcs {
-            if !n.soldier && n.spawn.is_some_and(|e| self.mission_soldiers.contains(&e)) {
+            if !n.soldier
+                && (n.faction.is_none() || n.faction != passes_for)
+                && n.spawn.is_some_and(|e| self.mission_soldiers.contains(&e))
+            {
                 n.soldier = true;
                 n.held = false;
                 eprintln!(
@@ -13472,6 +13677,16 @@ impl People {
                     .chain(s.list.first().map(|(t, _, _)| t.as_str()))
                     .find_map(faction_of),
             };
+            // None of a faction she passes for fights her; one who went to
+            // sleep while she did, and wakes when she no longer does, fights
+            // as his faction does. Any other sleeper fights if he did as he
+            // went to sleep, or is a mission's target by now; what she did to
+            // him alone is not kept, so the next change of sides goes by who he
+            // is ([`Self::refresh_sides`]).
+            if let Some(f) = npc.faction {
+                npc.soldier = !self.passes_for(f)
+                    && (fights || (slept.is_some_and(|a| a.fooled) && self.fights_for(f)));
+            }
             // A story character the layers place is the scripts': where
             // they are put, they stay.
             npc.held = !fights && listed.is_none() && npc.faction.is_none();
@@ -13482,6 +13697,7 @@ impl People {
                 None => (s.gun.or(self.kinds[kind].gun), s.launcher),
             };
             npc.outfit = self.dress(kind, s);
+            npc.voice = self.voice_of(kind, s.template.as_deref().unwrap_or(&s.name), &npc.outfit);
             // Anchored by the scripts before they stood, else by their
             // spawner if it is of the type that anchors whom it sends
             // (from the 360 code, 82243320: to its place, within 50 m),
@@ -13574,16 +13790,9 @@ impl People {
         let Some(looks) = k.model.looks.clone() else {
             return Vec::new();
         };
-        let template = if k.named {
-            k.role.clone()
-        } else {
-            template.to_owned()
-        };
+        let template = if k.named { &k.role } else { template }.to_owned();
         let model = k.model.hash;
-        let profile = self
-            .mixer_profiles
-            .get(&template.to_ascii_lowercase())
-            .copied();
+        let profile = self.profile_of(k, &template);
         let rng = &mut self.rng;
         let (picked, hidden) = looks.pick(profile, |n| {
             ((rng.next() * n as f32) as usize).min(n.saturating_sub(1))
@@ -13598,6 +13807,28 @@ impl People {
             );
         }
         hidden
+    }
+
+    /// The mixer profile of one of kind `k` spawned as `template`.
+    fn profile_of(&self, k: &PersonKind, template: &str) -> Option<u32> {
+        let name = if k.named { &k.role } else { template };
+        self.mixer_profiles.get(&name.to_ascii_lowercase()).copied()
+    }
+
+    /// The chatter table the looks `outfit` give one of kind `kind` spawned
+    /// as `template` ([`m2_engine::chatter_lines::VoicesByLook`]); `None`
+    /// for a model with no mixer or in no row.
+    fn voice_of(&self, kind: usize, template: &str, outfit: &[bool]) -> Option<u32> {
+        let k = &self.kinds[kind];
+        let parts = &k.model.looks.as_ref()?.mixer.parts;
+        self.voices
+            .table(k.model.hash, self.profile_of(k, template)?, |node| {
+                parts.iter().any(|p| {
+                    p.name_hash == node
+                        && p.node
+                            .is_some_and(|n| outfit.get(usize::from(n)) == Some(&false))
+                })
+            })
     }
 
     /// Says whom spawn `s` first stands as, once per kind and template:
@@ -14317,6 +14548,15 @@ pub(crate) mod tests {
         assert_eq!(n.cover_spot, Some(spot));
     }
 
+    /// A soldier turned on someone, for the mission's tests.
+    pub(crate) fn alert_soldier() -> Npc {
+        let post = Brain::Post { facing: 0.0 };
+        let mut n = Npc::new(0, &rig(), Vec3::Y, 0.0, post, Some(1));
+        n.soldier = true;
+        n.alert = true;
+        n
+    }
+
     pub(crate) fn rig() -> Rig {
         super::empty_rig()
     }
@@ -14713,20 +14953,193 @@ pub(crate) mod tests {
         assert_eq!(people.gunner_aims(), [(0.9, 0.75)]);
     }
 
+    // The 360 has a mind judge a disguised player by the player's vehicle,
+    // not by its own feeling (0x822CED18), and drops the target that forbids
+    // (0x822E0D68): so nobody of that faction fights her, provoked or not.
     #[test]
-    fn her_disguise_stands_down_its_faction_till_she_provokes_them() {
+    fn her_disguise_stands_down_its_faction_provoked_or_not() {
         let mut people = People::default();
         people.set_hostile(["Vza", "Oil"].into_iter().collect());
         assert!(people.fights_for("Oil") && people.fights_for("Vza"));
         // In an OC vehicle she passes for OC: they let her be, the rest not.
         people.set_disguise(Some("Oil"));
         assert!(!people.fights_for("Oil") && people.fights_for("Vza"));
-        // Provoked, they see through it.
         people.pursuit.insert("Oil", 10.0);
-        assert!(people.fights_for("Oil"));
-        people.pursuit.clear();
+        people.pursuit.insert("Vza", 10.0);
+        assert!(!people.fights_for("Oil") && people.fights_for("Vza"));
+        // The disguise gone, they are after her again.
+        people.set_hostile(["Vza"].into_iter().collect());
         people.set_disguise(None);
         assert!(people.fights_for("Oil"));
+    }
+
+    // Each reason a soldier has to fight her gives way to her disguise as
+    // his faction, and counts again after it.
+    #[test]
+    fn soldiers_with_a_grudge_stand_down_while_she_passes_for_theirs() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.set_hostile(HashSet::new());
+        let oc = |entity, x| SpawnPoint {
+            template: Some("OC Soldier".into()),
+            ai: Some(AiProfile::default()),
+            model: Some(0x0d0b),
+            ..spawn(entity, "OC Soldier 0x0011055e", x)
+        };
+        // 5 she hurts, 6 has a low attitude to her, 7 is the scripts'
+        // target, 8 saw nothing; 9 is a target too, and comes later.
+        let mut spawns = vec![oc(5, 10.0), oc(6, 12.0), oc(7, 14.0), oc(8, 16.0)];
+        let tick = |people: &mut People, physics: &mut Physics, spawns: &[SpawnPoint]| {
+            people.update(physics, spawns, Vec3::ZERO, None, 1.0 / 60.0);
+        };
+        people.mission_soldiers.extend([7, 9]);
+        tick(&mut people, &mut physics, &spawns);
+        people.add_kind(kind("OC Soldier", true));
+        tick(&mut people, &mut physics, &spawns);
+        let fights = |p: &People| -> Vec<(u32, bool)> {
+            let mut all: Vec<_> = (p.npcs.iter())
+                .filter_map(|n| Some((n.spawn?, n.soldier)))
+                .collect();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!(
+            fights(&people),
+            [(5, false), (6, false), (7, true), (8, false)]
+        );
+        for n in &mut people.npcs {
+            match n.spawn {
+                Some(5) => _ = n.hurt(1.0, Vec3::ZERO),
+                Some(6) => n.her_attitude = Some(m2_engine::ai_target::Attitude(-100.0)),
+                _ => {}
+            }
+        }
+        tick(&mut people, &mut physics, &spawns);
+        assert!(fights(&people).iter().all(|f| f.1));
+        for n in &mut people.npcs {
+            n.alert = true;
+            n.rig.crouched = true;
+            n.slot.offer(HER, 1.0);
+            assert_eq!(n.slot.who, Some(HER));
+        }
+        people.set_disguise(Some("Oil"));
+        // At once, and up from their crouch, with her no target to chase.
+        assert!(
+            (people.npcs.iter())
+                .all(|n| !n.soldier && !n.alert && !n.rig.crouched && n.slot.who.is_none())
+        );
+        // And they stay so, the target who comes in now with them.
+        spawns.push(oc(9, 18.0));
+        for _ in 0..3 {
+            tick(&mut people, &mut physics, &spawns);
+            assert_eq!(fights(&people), [5, 6, 7, 8, 9].map(|e| (e, false)));
+        }
+        // So one the scripts bring in themselves.
+        assert!(people.bring_scripted(10, "OC Soldier", Some(0x0d0b), Vec3::X * 20.0));
+        assert!(!people.npcs.last().unwrap().soldier);
+        people.mission_soldiers.insert(10);
+        people.set_disguise(None);
+        assert_eq!(fights(&people), [5, 6, 7, 8, 9, 10].map(|e| (e, true)));
+    }
+
+    // Asleep while she passed for his faction, awake after: he fights as
+    // his faction does, not as he stood when he went to sleep.
+    #[test]
+    fn one_who_slept_through_her_disguise_wakes_a_foe() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.set_hostile(["Oil"].into_iter().collect());
+        let spawns = [SpawnPoint {
+            template: Some("OC Soldier".into()),
+            ai: Some(AiProfile::default()),
+            model: Some(0x0d0b),
+            ..spawn(5, "OC Soldier 0x0011055e", 10.0)
+        }];
+        let mut at = |people: &mut People, x: f32| {
+            people.update(&mut physics, &spawns, Vec3::X * x, None, 1.0 / 60.0);
+        };
+        at(&mut people, 0.0);
+        people.add_kind(kind("OC Soldier", true));
+        at(&mut people, 0.0);
+        assert!(people.npcs[0].soldier);
+        people.set_disguise(Some("Oil"));
+        at(&mut people, 5000.0);
+        assert!(people.npcs.is_empty() && people.asleep.contains_key(&5));
+        // Awake while she still passes for theirs: he lets her be.
+        at(&mut people, 0.0);
+        assert!(!people.npcs[0].soldier);
+        at(&mut people, 5000.0);
+        people.set_disguise(None);
+        at(&mut people, 0.0);
+        assert!(people.npcs[0].soldier);
+    }
+
+    // Put out of his seat while she passes for his faction, at odds with her
+    // by the scripts or for what she did: he lets her be, and fights her once
+    // the disguise is gone. One of a faction at peace with her never does.
+    #[test]
+    fn one_put_out_during_her_disguise_fights_her_after_it() {
+        for (hostile, provoked) in [(false, true), (true, false), (false, false)] {
+            let mut people = People::default();
+            people.add_kind(kind("VZ Heavy", true));
+            people.set_hostile(hostile.then_some("Vza").into_iter().collect());
+            if provoked {
+                people.pursuit.insert("Vza", 10.0);
+            }
+            people.set_disguise(Some("Vza"));
+            assert!(people.put_out("VZ Heavy", Some(1), None, Vec3::X * 5.0, Vec3::ZERO));
+            assert!(!people.npcs[0].soldier);
+            people.pursue(1.0 / 60.0);
+            assert!(!people.npcs[0].soldier);
+            people.set_disguise(None);
+            assert_eq!(people.npcs[0].soldier, hostile || provoked);
+        }
+    }
+
+    // Asleep with no disguise about, he wakes fighting only if he did before or
+    // is a mission's target by now, whatever his faction makes of her by then.
+    // The next change of sides goes by who he is: a grudge of his own is gone.
+    #[test]
+    fn one_who_slept_with_no_disguise_wakes_as_he_was() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.set_hostile(HashSet::new());
+        let spawns = [SpawnPoint {
+            template: Some("OC Soldier".into()),
+            ai: Some(AiProfile::default()),
+            model: Some(0x0d0b),
+            ..spawn(5, "OC Soldier 0x0011055e", 10.0)
+        }];
+        let mut at = |people: &mut People, x: f32| {
+            people.update(&mut physics, &spawns, Vec3::X * x, None, 1.0 / 60.0);
+        };
+        at(&mut people, 0.0);
+        people.add_kind(kind("OC Soldier", true));
+        at(&mut people, 0.0);
+        assert!(!people.npcs[0].soldier);
+        at(&mut people, 5000.0);
+        people.set_hostile(["Oil"].into_iter().collect());
+        at(&mut people, 0.0);
+        assert!(!people.npcs[0].soldier);
+        people.set_hostile(["Oil", "Vza"].into_iter().collect());
+        assert!(people.npcs[0].soldier);
+        people.set_hostile(HashSet::new());
+        assert!(!people.npcs[0].soldier);
+        // One who has it in for her alone: awake he fights on, till then.
+        let grudge = m2_engine::ai_target::Attitude(-100.0);
+        people.npcs[0].her_attitude = Some(grudge);
+        people.refresh_sides();
+        assert!(people.npcs[0].soldier);
+        at(&mut people, 5000.0);
+        at(&mut people, 0.0);
+        assert!(people.npcs[0].soldier && people.npcs[0].her_attitude.is_none());
+        people.set_hostile(["Vza"].into_iter().collect());
+        assert!(!people.npcs[0].soldier);
+        // A mission's target by the time he wakes: he fights.
+        at(&mut people, 5000.0);
+        people.mission_soldiers.insert(5);
+        at(&mut people, 0.0);
+        assert!(people.npcs[0].soldier);
     }
 
     // `Ai.AddInfraction(her, faction, amount)` (0x822F6FB8): only those of
@@ -16967,6 +17380,12 @@ pub(crate) mod tests {
         assert!(!n.hears(Vec3::new(0.0, 1.0, -45.0)));
         n.alert = true;
         assert!(n.hears(Vec3::new(0.0, 1.0, -55.0)), "half as far again");
+        // On to another: by his heat (0x822E89B0, the mind's +0x804).
+        n.foe_at = Some(Vec3::Z);
+        assert!(!n.hears(Vec3::new(0.0, 1.0, -55.0)), "no heat yet");
+        n.heat.tick(true);
+        assert!(n.hears(Vec3::new(0.0, 1.0, -55.0)), "hot");
+        assert!(!n.hears(Vec3::new(0.0, 1.0, -65.0)));
     }
 
     #[test]
@@ -17267,6 +17686,153 @@ pub(crate) mod tests {
         let mut calm = chatty_squad(&[0.0, 10.0]);
         calm.remark_sightings(&[(0, HER, 20.0)]);
         assert!(posted(&mut calm).is_empty());
+    }
+
+    /// Steps the one soldier of `people` for `seconds`, she at `her`, as
+    /// play does: his mind, then himself.
+    fn watched(people: &mut People, physics: &Physics, her: Vec3, seconds: f32) {
+        let dt = 0.05;
+        let mut rng = Rng::default();
+        for _ in 0..(seconds / dt).round() as usize {
+            people.war(physics, Some(her), dt);
+            people.npcs[0].update(physics, &mut rng, Some(her), dt);
+        }
+    }
+
+    /// Far out of anyone's sight and hearing.
+    const AWAY: Vec3 = Vec3::new(5000.0, 0.0, 0.0);
+
+    // 0x822DD7C8 / 0x822D5370 / 0x822DDF50: a soldier counts for the
+    // combat music while his percept of her is strong, 14.85 s from when
+    // he last saw or heard her, whatever he does meanwhile: at his post,
+    // on a run the scripts sent him on, on his way to an alarm.
+    #[test]
+    fn a_soldier_counts_for_the_music_until_his_percept_of_her_fades() {
+        let physics = ground();
+        for doing in ["post", "route", "alarm"] {
+            let mut people = chatty_squad(&[0.0]);
+            people.budget.budget = f32::INFINITY;
+            let n = &mut people.npcs[0];
+            n.ai.hearing = 10.0;
+            n.her_audibility = 1.0;
+            n.alert = true;
+            let far = Vec3::new(0.0, 0.0, 190.0);
+            match doing {
+                "route" => {
+                    n.brain = Brain::Route {
+                        route: vec![far],
+                        next: 0,
+                    }
+                }
+                "alarm" => {
+                    n.alarm = Some(AlarmRun {
+                        tower: 1,
+                        to: far,
+                        score: 1.0,
+                    })
+                }
+                _ => {}
+            }
+            // On to her as the scripts have him, but he never sensed her.
+            watched(&mut people, &physics, AWAY, 1.0);
+            assert_eq!(people.aware_of_her(), 0, "{doing}: never sensed her");
+            // Behind him, a metre off: heard.
+            people.npcs[0].alert = true;
+            let beside = people.npcs[0].character.position - Vec3::Z;
+            watched(&mut people, &physics, beside, 0.05);
+            assert_eq!(people.aware_of_her(), 1, "{doing}: hears her");
+            watched(&mut people, &physics, AWAY, 14.5);
+            assert_eq!(people.aware_of_her(), 1, "{doing}: 14.5 s on");
+            watched(&mut people, &physics, AWAY, 0.5);
+            assert_eq!(people.aware_of_her(), 0, "{doing}: 15 s on");
+        }
+    }
+
+    // Every mind senses whatever its goal (0x822DB5A8): one on a scripted
+    // run who sees her counts, deaf to her, and still runs.
+    #[test]
+    fn a_soldier_on_a_scripted_run_who_sees_her_counts() {
+        let physics = ground();
+        let mut people = chatty_squad(&[0.0]);
+        // Armies at war, as in play: his mind's own looks leave her out
+        // while he is alert.
+        people.relations.insert(("Vza", "Gur"), -100.0);
+        let n = &mut people.npcs[0];
+        n.alert = true;
+        n.ai.hearing = 0.0;
+        n.ai.vision = 60.0;
+        n.her_visibility = 1.0;
+        n.brain = Brain::Route {
+            route: vec![Vec3::new(0.0, 0.0, 190.0)],
+            next: 0,
+        };
+        // He faces +z; she is ahead of him, then behind.
+        watched(&mut people, &physics, Vec3::new(0.0, 1.0, 30.0), 0.5);
+        assert_eq!(people.aware_of_her(), 1);
+        assert!(matches!(people.npcs[0].brain, Brain::Route { .. }));
+        watched(&mut people, &physics, Vec3::new(0.0, 1.0, -40.0), 15.0);
+        assert_eq!(people.aware_of_her(), 0);
+    }
+
+    // A mind senses before its goals are looked at (0x822D9C10 ->
+    // 0x822DB5A8): one in a fight with another army's man, she in clear
+    // view beyond his hearing, goes on counting; as far as his `Vision`
+    // and half as far again, for he is hot (0x822E89B0, the mind's +0x804),
+    // but no further, for she is not the one in his slot.
+    #[test]
+    fn a_soldier_on_to_another_army_who_sees_her_goes_on_counting() {
+        let physics = ground();
+        let mut people = chatty_squad(&[0.0, 0.5]);
+        people.budget.budget = f32::INFINITY;
+        people.relations.insert(("Vza", "Gur"), -100.0);
+        people.relations.insert(("Gur", "Vza"), -100.0);
+        let foe = &mut people.npcs[1];
+        foe.faction = Some("Gur");
+        foe.soldier = false;
+        foe.shooter = 2;
+        foe.character.position = Vec3::new(0.0, 0.0, 10.0);
+        let n = &mut people.npcs[0];
+        n.shooter = 1;
+        n.alert = true;
+        n.ai.hearing = 0.0;
+        n.ai.vision = 60.0;
+        n.her_visibility = 1.0;
+        // Past his 60 m, within 90.
+        let her = Vec3::new(0.0, 1.0, 80.0);
+        for k in 0..40 {
+            watched(&mut people, &physics, her, 0.5);
+            let n = &people.npcs[0];
+            assert!(n.foe_at.is_some() && n.alert, "on to the other, {k}");
+            assert_eq!(people.aware_of_her(), 1, "{k}");
+        }
+        watched(&mut people, &physics, Vec3::new(0.0, 1.0, 100.0), 15.0);
+        assert!(people.npcs[0].foe_at.is_some());
+        assert_eq!(people.aware_of_her(), 0);
+    }
+
+    // The percept fades whether its mind is hostile or not (0x822DDF50):
+    // one who saw her before his side stood down does not count when it
+    // fights her again a minute on, and still does a moment on.
+    #[test]
+    fn a_soldier_s_percept_of_her_fades_while_his_side_stands_down() {
+        let physics = ground();
+        for (stands_down, counts) in [(2.0, 1), (60.0, 0)] {
+            let mut people = chatty_squad(&[0.0]);
+            people.budget.budget = f32::INFINITY;
+            people.npcs[0].faction = Some("Chi");
+            people.npcs[0].soldier = false;
+            people.scripted_pursuit("Chi", None);
+            people.npcs[0].senses_her_for_test();
+            watched(&mut people, &physics, AWAY, 1.0);
+            assert_eq!(people.aware_of_her(), 1);
+            people.clear_scripted_pursuit();
+            assert!(!people.npcs[0].soldier, "stood down");
+            assert_eq!(people.aware_of_her(), 0);
+            watched(&mut people, &physics, AWAY, stands_down);
+            people.scripted_pursuit("Chi", None);
+            assert!(people.npcs[0].soldier, "fights her again");
+            assert_eq!(people.aware_of_her(), counts, "{stands_down} s on");
+        }
     }
 
     // 0x822F2AE0 / 0x822D2B20: one a vehicle knocks aside says `Damage`
@@ -20614,6 +21180,64 @@ pub(crate) mod tests {
         people.her_now = Some(Vec3::new(0.0, 0.0, 60.0));
         people.fright(Vec3::ZERO, SHOT_CHATTER);
         assert!(posted(&mut people).is_empty(), "out of her hearing");
+    }
+
+    // Playtest 2026-12-29, 24: only `VZ Soldier` names a chatter table
+    // itself; the other armies' people speak by their looks (0x8222D618).
+    #[test]
+    fn a_soldier_speaks_from_the_table_his_looks_give() {
+        use m2_assets::chatter::{ChatterLine, ChatterSet, ChatterTable, NO_KEY};
+        use m2_engine::chatter_lines::VoicesByLook;
+        let table = |id| ChatterTable {
+            version: 3,
+            sets: vec![ChatterSet {
+                keys: [SHOT_CHATTER, NO_KEY, NO_KEY, NO_KEY, NO_KEY, NO_KEY],
+                lines: vec![ChatterLine {
+                    id,
+                    weight: 1.0,
+                    missions: [0; 3],
+                    flags: 0x19,
+                    second: 100.0,
+                }],
+            }],
+        };
+        let mut oc = kind("OC Soldier", true);
+        // Two heads, nodes 1 and 2, of a mixer with one profile.
+        oc.model.looks = Some(m2_engine::Looks::by_hand(&[0x41, 0x2a], 0xfd7f).into());
+        let model = oc.model.hash;
+        let mut people = People {
+            voices: VoicesByLook::from_rows([
+                [model, 0xfd7f, 0x41, 0x905e],
+                [model, 0xfd7f, 0x2a, 0xfdbb],
+            ]),
+            mixer_profiles: [("oc soldier".to_owned(), 0xfd7f)].into(),
+            her_now: Some(Vec3::ZERO),
+            ..Default::default()
+        };
+        people.add_kind(oc);
+        let mut templates = m2_engine::Templates {
+            voices: people.voices.clone(),
+            ..Default::default()
+        };
+        templates.chatter_tables = [(0x905e, table(1)), (0xfdbb, table(2))].into();
+        people.set_chatter(&templates);
+        for (hidden, line) in [([true, false], 2), ([false, true], 1)] {
+            people.npcs.clear();
+            assert!(people.put_out(
+                "OC Soldier",
+                Some(1),
+                Some(hidden.into()),
+                Vec3::X,
+                Vec3::ZERO
+            ));
+            people.npcs[0].faction = Some("Oil");
+            let facts = m2_engine::chatter_lines::Facts::default();
+            assert!(
+                people.post(0, SHOT_CHATTER, &facts, None, 25.0, 0),
+                "{line}"
+            );
+            assert_eq!(posted(&mut people), [(0, SHOT_CHATTER, vec![line])]);
+        }
     }
 
     // Inferred: held in the seat, one who panicked never ran (PR 1654).

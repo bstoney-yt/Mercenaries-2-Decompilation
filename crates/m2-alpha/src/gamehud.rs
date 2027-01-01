@@ -877,6 +877,8 @@ pub struct HudState {
     pub right_stick: [f32; 2],
     /// Seconds since the last state.
     pub dt: f64,
+    /// The open PDA has the world stand ([`Game::pda_pauses`]).
+    pub world_waits: bool,
     /// Health, 0..=100: hers, or the vehicle's she is in.
     pub hp: f32,
     pub in_vehicle: bool,
@@ -940,6 +942,9 @@ pub struct HudState {
     /// machine gun while she has it chosen, a helicopter's guns or rocket
     /// pods, a gunner's gun ([`seat_gun`]); the emplaced gun's she mans.
     pub seat_gun: Option<SeatGun>,
+    /// Her seat in the vehicle she rides fires no weapon
+    /// ([`crate::scene::ParkedVehicle::seat_fires`]).
+    pub seat_unarmed: bool,
     /// Which way the camera that draws the frame looks, degrees, growing
     /// as it turns left (`Player.GetCameraXZHeading`): hers in play, on
     /// foot or driving ([`crate::game::Game::view_heading`]). The radar's
@@ -1094,6 +1099,9 @@ pub struct HudState {
 /// The pointer (`at`, screen points) and the left button's presses (true)
 /// and releases among `events`, for the menu movies
 /// ([`HudState::pointer`]).
+///
+/// The window losing the focus lets the button go: the system sends no
+/// release then (invented: what the PC game does was not read).
 pub fn pointer_input(
     events: &[egui::Event],
     at: Option<egui::Pos2>,
@@ -1106,6 +1114,7 @@ pub fn pointer_input(
                 pressed,
                 ..
             } => Some(*pressed),
+            egui::Event::WindowFocused(false) => Some(false),
             _ => None,
         })
         .collect();
@@ -1234,11 +1243,13 @@ pub struct HudCall {
 }
 
 /// The reticle's kind and health for a person under it: soldiers who have
-/// turned on her are enemies (-1), anyone else 0; their health of the most
+/// turned on her, or whose army is `hostile` to her, are enemies (-1),
+/// anyone else 0 (the 360 goes by the relation alone, below -33:
+/// 0x822F0A70); their health of the most
 /// they started with (a soldier's template's, a civilian's 100), which the
 /// arc shows a share of.
-fn target_health(n: &crate::npc::Npc) -> (i32, i32, i32) {
-    let enemy = n.soldier && n.alert;
+fn target_health(n: &crate::npc::Npc, hostile: bool) -> (i32, i32, i32) {
+    let enemy = n.soldier && (n.alert || hostile);
     let most = n.most_hp.round().max(1.0);
     (
         -i32::from(enemy),
@@ -1261,15 +1272,17 @@ impl HudState {
             .and_then(|p| p.driving)
             .and_then(|i| game.scene.vehicles.get(i));
         let at = player.map(|p| p.character.position);
-        // On foot, the person a shot fired now would hit.
+        // The person under the crosshair, on foot and from a seat, past
+        // the vehicle she rides (from the 360 code: one pick for both,
+        // which leaves out her own ride, 0x8243B890).
         let people = &game.scene.people;
+        let own = vehicle.and_then(|v| v.id);
         let target = player
-            .filter(|p| p.driving.is_none())
             .zip(game.scene.world.as_ref())
-            .and_then(|(p, w)| Combat::aim_probe(&w.physics, people, p))
+            .and_then(|(p, w)| Combat::aim_probe_past(&w.physics, people, p, own))
             .and_then(|(_, person)| people.npcs.get(person?))
             .filter(|n| n.alive)
-            .map(target_health);
+            .map(|n| target_health(n, n.faction.is_some_and(|f| people.fights_for(f))));
         let hurts = game
             .combat
             .take_hurts()
@@ -1278,8 +1291,10 @@ impl HudState {
             .collect();
         let vehicle_health = vehicle.map(|v| v.health_record());
         Self {
+            world_waits: game.pda_paused,
             hp: vehicle.map_or(game.combat.hp_percent(), |v| v.health()),
             in_vehicle: vehicle.is_some(),
+            seat_unarmed: vehicle.is_some_and(|v| !v.seat_fires(game.combat.seat)),
             at_gun: vehicle.is_none() && game.combat.manned.is_some(),
             health: vehicle_health.unwrap_or([game.combat.hp, game.combat.max_hp]),
             vehicle_health,
@@ -1443,7 +1458,7 @@ fn seat_gun(v: &crate::scene::ParkedVehicle, seat: usize, switch: usize) -> Opti
     } else {
         let m = v.seat_mount(seat, switch)?;
         let full = || m2_engine::weapons::AiClip::size(m);
-        (&m.weapon, v.rounds_of(m).unwrap_or_else(full))
+        (&m.weapon, v.coupled_rounds(m).unwrap_or_else(full))
     };
     Some(SeatGun {
         template: w.template,
@@ -1628,6 +1643,9 @@ fn is_sound_command(command: &str) -> bool {
 enum Output {
     Frame {
         prims: Vec<Prim>,
+        /// How many of them come before the Flash movies' first
+        /// ([`GameHud::paint`]).
+        under_flash: usize,
         images: Vec<(u32, Option<Image>)>,
         log: Vec<String>,
         /// The mission calls whose callbacks the HUD called.
@@ -1678,6 +1696,9 @@ struct PauseOut {
     available: bool,
     store: bool,
     fanfare: bool,
+    /// The PDA's script has it open and asked for the state `PDA`
+    /// ([`gui_runtime::Screen::pda_state`]).
+    pda_open: bool,
 }
 
 /// What the front end ([`GameHud::start_shell`]) asks of the game.
@@ -1727,6 +1748,7 @@ pub struct GameHud {
     rx: Receiver<Output>,
     status: Status,
     prims: Vec<Prim>,
+    under_flash: usize,
     /// Decoded and waiting for an egui context to upload them.
     pending: Vec<(u32, Option<Image>)>,
     /// Textures by asset hash (`None`: missing in the archive).
@@ -1768,6 +1790,8 @@ pub struct GameHud {
     /// The shop's store screen is up, as last drawn.
     store_up: bool,
     fanfare_up: bool,
+    /// As the last frame had it ([`Self::pda_open`]).
+    pda_open: bool,
     log: Option<BufWriter<File>>,
 }
 
@@ -1778,6 +1802,13 @@ impl std::fmt::Debug for GameHud {
             .field("textures", &self.textures.len())
             .finish_non_exhaustive()
     }
+}
+
+/// Covers the whole screen with `colour` (RGBA, 0 to 1).
+pub fn paint_cover(painter: &egui::Painter, colour: [f32; 4]) {
+    let [r, g, b, a] = colour.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+    let colour = Color32::from_rgba_unmultiplied(r, g, b, a);
+    painter.rect_filled(painter.clip_rect(), 0.0, colour);
 }
 
 impl GameHud {
@@ -1813,6 +1844,11 @@ impl GameHud {
             .expect("could not start the HUD thread");
         let path = Config::file_beside(log);
         let log = File::create(&path).ok().map(BufWriter::new);
+        Self::with(tx, rx, log)
+    }
+
+    /// The HUD of the thread that hears `tx` and is heard by `rx`.
+    fn with(tx: Sender<HudState>, rx: Receiver<Output>, log: Option<BufWriter<File>>) -> Self {
         Self {
             tx,
             rx,
@@ -1824,6 +1860,7 @@ impl GameHud {
             choices: Vec::new(),
             dropped_fanfare: false,
             prims: Vec::new(),
+            under_flash: 0,
             pending: Vec::new(),
             textures: HashMap::new(),
             pixels: HashMap::new(),
@@ -1837,6 +1874,7 @@ impl GameHud {
             pause_available: false,
             store_up: false,
             fanfare_up: false,
+            pda_open: false,
             log,
         }
     }
@@ -1877,12 +1915,26 @@ impl GameHud {
     /// How many pieces of her GPS route the minimap last drew (for
     /// `--gps-check`).
     pub fn route_drawn(&self) -> usize {
-        let colour = TRAIL.map(|v| f32::from(v) / 255.0);
+        self.route_pieces().len()
+    }
+
+    /// The pieces of her GPS route the minimap last drew, from her end:
+    /// all drawn with the path texture but the roads (for
+    /// `--gps-route-check`).
+    pub fn route_pieces(&self) -> Vec<Prim> {
+        let road = minimap::ROAD.map(|v| f32::from(v) / 255.0);
         let path = Some(name_hash(PATH_TEXTURE));
         self.prims
             .iter()
-            .filter(|p| p.texture == path && p.colour == colour)
-            .count()
+            .filter(|p| p.texture == path && p.colour != road)
+            .cloned()
+            .collect()
+    }
+
+    /// Whether the PDA's script has it open, which stops play
+    /// ([`Game::pda_pauses`]); none while the HUD's scripts don't run.
+    pub fn pda_open(&self) -> Option<bool> {
+        self.ready().then_some(self.pda_open)
     }
 
     /// A fanfare's panel is up (for `--fanfare-check`).
@@ -2058,6 +2110,7 @@ impl GameHud {
         match out {
             Output::Frame {
                 prims,
+                under_flash,
                 images,
                 log,
                 callbacks,
@@ -2090,6 +2143,7 @@ impl GameHud {
                 self.pause_available = pause.available;
                 self.store_up = pause.store;
                 self.fanfare_up = pause.fanfare;
+                self.pda_open = pause.pda_open;
                 // Handed over already (a frame queued before it in this
                 // drain broke): a later frame does not take it back.
                 if self.failed() {
@@ -2118,6 +2172,7 @@ impl GameHud {
                 }
                 self.status = Status::Ready;
                 self.prims = prims;
+                self.under_flash = under_flash;
                 self.pending.extend(images);
             }
             Output::Failed(why) => self.fail(why),
@@ -2192,7 +2247,22 @@ impl GameHud {
     /// egui's white texel. (As egui shapes, the PDA's thousands of small
     /// triangles smeared: their feathering assumes one winding.)
     pub fn paint(&self, painter: &egui::Painter) {
-        self.paint_prims(painter, &self.prims);
+        self.paint_covered(painter, None);
+    }
+
+    /// [`Self::paint`] with `cover`, the scripts' colour over the whole
+    /// screen, if any (the red at low health). From the 360 code: the
+    /// widgets that are not Flash movies are drawn in the order they were
+    /// put up, and the Flash ones after them all (0x82380E50, 0x82380868),
+    /// so the cover, an image widget put up in play, goes over the HUD and
+    /// under the movies (the pause menu, the PDA).
+    pub fn paint_covered(&self, painter: &egui::Painter, cover: Option<[f32; 4]>) {
+        let at = self.under_flash.min(self.prims.len());
+        self.paint_prims(painter, &self.prims[..at]);
+        if let Some(colour) = cover {
+            paint_cover(painter, colour);
+        }
+        self.paint_prims(painter, &self.prims[at..]);
     }
 
     /// Paints the HUD's texture `name` over `rect` (screen points), tinted
@@ -2631,6 +2701,10 @@ struct Told {
     vehicle_health: Option<([f32; 2], bool)>,
     /// `GuiReticleUpdate`'s seven values as last told (None for nil).
     reticle_values: Option<[Option<f32>; 7]>,
+    /// Where the reticle stood as last logged ([`RETICLE_LOG_STEP`]).
+    reticle_logged: Option<[f32; 2]>,
+    /// The standing last told from a seat, for the log.
+    seat_standing: Option<f32>,
     /// The gun in her hands, whether she holds the designator, and whether
     /// she drives a vehicle with a cannon.
     weapon: Option<(Weapon, bool, bool, bool)>,
@@ -2644,6 +2718,8 @@ struct Told {
     gun: Option<u32>,
     /// The template of the weapon her seat fires ([`HudState::seat_gun`]).
     seat_gun: Option<u32>,
+    /// Her seat was told to have no weapon ([`HudState::seat_unarmed`]).
+    seat_unarmed: bool,
     ammo: Option<[i64; 5]>,
     /// The icon the explosive box was told (`Some(None)`: the grenade's).
     explosive: Option<Option<u32>>,
@@ -2705,6 +2781,9 @@ impl Told {
 /// before the reticle is moved.
 const RETICLE_STEP: f32 = 0.002;
 
+/// How far it moves (the same units) before the log says where it is.
+const RETICLE_LOG_STEP: f32 = 0.5;
+
 struct Thread {
     mission: Mission,
     /// The GPS destination the map's beacon set, and her route there.
@@ -2758,6 +2837,9 @@ struct Thread {
     /// they last pushed its map with.
     pda_held: HashSet<i32>,
     pda_stick: [f32; 4],
+    /// The menu movie the left button was pressed on, until it hears the
+    /// release.
+    mouse_held: Option<&'static str>,
     /// HUD updates since the PDA's movie loaded (`None`: not yet), and
     /// since `TogglePDA` was last sent.
     pda_ready: Option<u32>,
@@ -2967,6 +3049,7 @@ impl Thread {
             options_told: None,
             pda_held: HashSet::new(),
             pda_stick: [0.0; 4],
+            mouse_held: None,
             pda_ready: None,
             since_toggle: u32::MAX,
             pda_scripted: None,
@@ -3110,7 +3193,10 @@ impl Thread {
                 Err(e) => log.push(format!("pause: game state Pause {phase}: {e}")),
             }
         }
-        self.mission.set_game_paused(state.pause);
+        // The PDA stops the game's time too, but not its own screen's
+        // ([`Game::pda_pauses`]).
+        self.mission
+            .set_game_paused(state.pause || state.world_waits);
         let dt = state.dt.min(MAX_STEP);
         // The measurement log: each kind the HUD's scripts were told, how
         // often, and what it passed first and last.
@@ -3187,13 +3273,24 @@ impl Thread {
             self.pause_native.captured(c);
         }
         self.pause_calls(state, &mut log);
-        if self.pause_up() {
-            self.mouse(PAUSE_MOVIE, state, &mut log);
-        } else if self.pda_shown {
-            // The PC's PDA is a mouse screen too: its tabs and its
-            // buttons (Detail, Browser, Beacon) are the movies' own
-            // (`topbar`'s `onMove`/`onDown`, the map's on `_level1`).
-            self.mouse(PDA_MOVIES[0], state, &mut log);
+        // The PC's PDA is a mouse screen too: its tabs and its buttons
+        // (Detail, Browser, Beacon) are the movies' own (`topbar`'s
+        // `onMove`/`onDown`, the map's on `_level1`).
+        let over = if self.pause_up() {
+            Some(PAUSE_MOVIE)
+        } else {
+            self.pda_shown.then_some(PDA_MOVIES[0])
+        };
+        // A movie the mouse has left with the button down hears it let go:
+        // the release goes to another, or to none.
+        if let Some(held) = self.mouse_held.filter(|&h| over != Some(h)) {
+            self.mouse_held = None;
+            if let Some(m) = self.flash.values_mut().find(|m| m.swf == held) {
+                m.rt.mouse_up();
+            }
+        }
+        if let Some(swf) = over {
+            self.mouse(swf, state, &mut log);
         }
         if let Some(d) = state.gps_dest.filter(|d| self.gps.dest() != Some(*d)) {
             self.gps.set(Some(d));
@@ -3454,10 +3551,15 @@ impl Thread {
             }
         }
         let mut drew = Vec::new();
+        // The PDA's stand-in is its Flash movie's shapes.
+        let mut under_flash = (!prims.is_empty()).then_some(0);
         for item in items.iter().filter(shown) {
             let before = prims.len();
             self.prims(item, state, &mut prims, &mut want);
             if prims.len() > before {
+                if matches!(item, DrawItem::Flash { .. }) {
+                    under_flash.get_or_insert(before);
+                }
                 drew.push(item);
             }
         }
@@ -3633,6 +3735,7 @@ impl Thread {
             .map(|(name, data)| (name, post_numbers(&data)))
             .collect();
         Output::Frame {
+            under_flash: under_flash.unwrap_or(prims.len()),
             prims,
             images,
             log,
@@ -3652,6 +3755,8 @@ impl Thread {
                 available: names.values().any(|n| n == PAUSE_LAYOUT),
                 store: self.store_up(),
                 fanfare: self.fanfare_up(),
+                pda_open: gui_runtime::screen(self.mission.lua())
+                    .is_some_and(|s| s.borrow().pda_state),
             }),
         }
     }
@@ -3883,6 +3988,7 @@ impl Thread {
         }
         Output::Frame {
             prims,
+            under_flash: 0,
             images,
             log,
             callbacks: Vec::new(),
@@ -3908,18 +4014,20 @@ impl Thread {
     /// The mouse, to the menu movie `swf` (as Scaleform passes it on):
     /// the pointer from the screen to its stage, through the box it was
     /// last drawn in, then the left button's presses and releases.
-    fn mouse(&mut self, swf: &str, state: &HudState, log: &mut Vec<String>) {
+    fn mouse(&mut self, swf: &'static str, state: &HudState, log: &mut Vec<String>) {
         let Some(m) = self.flash.values_mut().find(|m| m.swf == swf) else {
             return;
         };
-        let Some(r) = m.drawn.get() else {
+        let [w, h] = m.rt.player.lib.size;
+        let drawn = m.drawn.get().filter(|r| r[2] > r[0] && r[3] > r[1]);
+        let Some(r) = drawn else {
+            // Not on the screen, it takes no press, but still a release.
+            if state.clicks.contains(&false) && self.mouse_held.take() == Some(swf) {
+                m.rt.mouse_up();
+            }
             return;
         };
-        let [w, h] = m.rt.player.lib.size;
         let (bw, bh) = (r[2] - r[0], r[3] - r[1]);
-        if bw <= 0.0 || bh <= 0.0 {
-            return;
-        }
         if let Some(p) = state.pointer {
             let at = [(p[0] - r[0]) * w / bw, (p[1] - r[1]) * h / bh];
             m.rt.mouse_move(at);
@@ -3949,6 +4057,15 @@ impl Thread {
         for &down in &state.clicks {
             if row_press {
                 break;
+            }
+            // A release whose press it never had is not its own, in the
+            // pause menu too (invented): the window tells of one each time
+            // it loses the focus ([`pointer_input`]), and a movie let go
+            // as another came over it has heard its own.
+            if down {
+                self.mouse_held = Some(swf);
+            } else if self.mouse_held.take() != Some(swf) {
+                continue;
             }
             let at = m.rt.avm.mouse;
             log.push(format!(
@@ -4095,6 +4212,54 @@ impl Thread {
                     .then_some((id, (swf, w.flash_restarts, w.flash_paused)))
             })
             .collect();
+        // The engine hands the movies their text looked up
+        // (`"[VzaCon001.Title]"` as its words), as it does for text
+        // widgets.
+        let given = |args: Vec<FlashArg>| -> Vec<avm1::Value> {
+            args.into_iter()
+                .map(|a| match a {
+                    FlashArg::Nil => avm1::Value::Undefined,
+                    FlashArg::Bool(b) => avm1::Value::Bool(b),
+                    FlashArg::Number(n) => avm1::Value::Number(n),
+                    FlashArg::Text(t) if t.contains('[') => {
+                        avm1::Value::Str(screen.borrow().display_text(&t).into())
+                    }
+                    FlashArg::Text(t) => avm1::Value::Str(t.into()),
+                })
+                .collect()
+        };
+        let mut calls = screen.borrow_mut().take_flash_calls();
+        let mut commands = Vec::new();
+        // The movies whose widget is gone hear what was called of them
+        // before it went, as the 360 calls them at once: closing the PDA
+        // calls `requestClose`, on which its map stops its sounds
+        // (#1640), and deletes the widget in one go. Of what they say
+        // then only the sounds are heard, their scripts being gone.
+        for (&id, m) in &mut self.flash {
+            let kept = wanted
+                .get(&id)
+                .is_some_and(|(swf, restarts, _)| *swf == m.swf && *restarts == m.restarts);
+            if kept {
+                continue;
+            }
+            if !wanted.contains_key(&id) {
+                for (_, name, args) in calls.extract_if(.., |c| c.0 == id) {
+                    log.push(format!("flash {}: {name} as it goes", m.swf));
+                    m.rt.call(&name, &given(args));
+                }
+            }
+            let mut said = m.rt.take_commands();
+            said.retain(|(command, _)| is_sound_command(command));
+            // A loop it leaves on stops with it, one started again too
+            // (invented: the 360 has no such step that was read).
+            loops_left(&mut m.loops, &said);
+            said.extend(
+                std::mem::take(&mut m.loops)
+                    .into_iter()
+                    .map(|cue| ("Sound.Stop".to_owned(), cue)),
+            );
+            commands.extend(said.into_iter().map(|c| (id, c)));
+        }
         self.flash.retain(|id, m| {
             wanted
                 .get(id)
@@ -4142,6 +4307,8 @@ impl Thread {
                     seen: None,
                     since_status: f64::INFINITY,
                     pda: crate::pda_map::PdaMap::default(),
+                    loops: std::collections::BTreeSet::new(),
+                    rest: ([0.0; 2], 0.0),
                     drawn: std::cell::Cell::new(None),
                 },
             );
@@ -4150,26 +4317,11 @@ impl Thread {
             let summary = self.movies.borrow_mut().fonts().summary();
             log.push(format!("fonts: {summary}"));
         }
-        let calls = screen.borrow_mut().take_flash_calls();
         for (id, name, args) in calls {
             let Some(m) = self.flash.get_mut(&id) else {
                 continue;
             };
-            // The engine hands the movies their text looked up
-            // (`"[VzaCon001.Title]"` as its words), as it does for text
-            // widgets.
-            let args: Vec<avm1::Value> = args
-                .into_iter()
-                .map(|a| match a {
-                    FlashArg::Nil => avm1::Value::Undefined,
-                    FlashArg::Bool(b) => avm1::Value::Bool(b),
-                    FlashArg::Number(n) => avm1::Value::Number(n),
-                    FlashArg::Text(t) if t.contains('[') => {
-                        avm1::Value::Str(screen.borrow().display_text(&t).into())
-                    }
-                    FlashArg::Text(t) => avm1::Value::Str(t.into()),
-                })
-                .collect();
+            let args = given(args);
             // The engine keeps the PDA map's blips itself, and the movie
             // hears only some of their moves.
             if m.swf == PDA_MOVIES[0] && !m.pda.hears(&name, &args) {
@@ -4239,7 +4391,8 @@ impl Thread {
                 }
             }
         }
-        let mut commands = Vec::new();
+        // Nothing pushes the PDA's map: no stick, no key, no button.
+        let let_go = self.pda_stick == [0.0; 4] && self.mouse_held.is_none();
         let mut status = Vec::new();
         for (&id, m) in &mut self.flash {
             let paused = wanted.get(&id).is_some_and(|w| w.2);
@@ -4248,6 +4401,24 @@ impl Thread {
             }
             if m.swf == PDA_MOVIES[0] {
                 m.pda.frame(&mut m.rt);
+                // Its pan sound runs while the map moves: the movie starts
+                // it with a pan and stops it at the pan's end. Left on with
+                // the map at rest, the map is told as when the stick lets
+                // go. This watch is ours (invented): the PC movie's own
+                // mouse code could not be read (#1640).
+                let place = m.pda.place(&mut m.rt).unwrap_or_default();
+                if place != m.rest.0 || !let_go || !m.loops.contains(PAN_LOOP) {
+                    m.rest = (place, 0.0);
+                } else {
+                    m.rest.1 += dt;
+                    if m.rest.1 >= PAN_REST {
+                        m.rest.1 = 0.0;
+                        log.push("pda: the map is at rest, its pan sound stops".into());
+                        if let Some(map) = m.rt.level(1) {
+                            m.rt.call_on(&map, "soundPanStop", &[]);
+                        }
+                    }
+                }
             }
             m.since_status += dt;
             if m.since_status >= 1.0 {
@@ -4268,7 +4439,9 @@ impl Thread {
             for line in m.rt.avm.log.drain(..) {
                 log.push(format!("flash {}: {line}", m.swf));
             }
-            commands.extend(m.rt.take_commands().into_iter().map(|c| (id, c)));
+            let said = m.rt.take_commands();
+            loops_left(&mut m.loops, &said);
+            commands.extend(said.into_iter().map(|c| (id, c)));
             if m.swf == PDA_MOVIES[0] {
                 commands.extend(self.map_commands.drain(..).map(|c| (id, c)));
             }
@@ -4360,6 +4533,10 @@ impl Thread {
             map: movie.as_mut().is_some_and(|(_, m)| m.rt.level(1).is_some()),
         };
         let calls = self.gps.step(&frame, log);
+        if self.gps.take_arrived() {
+            // 0x82387F30: as the scripts' `Player.ClearGPS`.
+            set_gps_dest(self.mission.lua(), &mut self.gps, None, log);
+        }
         let Some((_, m)) = movie else {
             return;
         };
@@ -4762,13 +4939,28 @@ impl Thread {
                     ],
                 )?;
                 fire(lua, "GuiReticlePositionChange", t)?;
+                // The crosshair's short lines take their middle from
+                // `Gui.GetReticlePosition` only as `GuiReticleUpdate` is
+                // heard, so it is told again with every move. On the 360
+                // the reticle stands still at (0, 0.25) (0x8231AAB8) and
+                // dot and lines can't part; here it follows her aim, and
+                // with an empty gun, whose spread doesn't change, the
+                // lines stayed where they were last told (playtest item 50).
+                self.told.reticle_values = None;
+                let far = (self.told.reticle_logged)
+                    .is_none_or(|[a, b]| (a - x).abs() + (b - y).abs() > RETICLE_LOG_STEP);
+                if far {
+                    self.told.reticle_logged = Some([x, y]);
+                    eprintln!("hud: the reticle's dot and lines at ({x:.2}, {y:.2})");
+                }
             }
         }
         // From the 360 code (0x8234E060, on fire 0x8234E7D8): seven
         // values, told as any changes:
-        // - the standing of who is under the aim: -90, 0 or 90 (0 with
-        //   no one). The port knows enemies only: -90 for them, 0 for the
-        //   rest (inferred: 0x82457AE8's 0 read as hostile, 2 friendly);
+        // - the standing of who is under the aim: -90 below a relation of
+        //   -33 (red), 90 above 33 (blue), else 0 (white), and 0 with no
+        //   one (0x82457AE8, 0x822F0A70). The port knows enemies only:
+        //   -90 for them, 0 for the rest;
         // - x, y: only while she uses a seat's weapon, where it aims on
         //   the screen; nil on foot (the on-foot crosshair moves by
         //   `GuiReticlePositionChange`);
@@ -4776,6 +4968,15 @@ impl Thread {
         //   1.8 radians; nil without a weapon;
         // - the target's health and most, or -1 and -1.
         let values = reticle_values(s);
+        // (Only where there is a reticle to colour.)
+        let reticle_up = s.seated() && !s.seat_unarmed && s.reticle.is_some();
+        let standing = values[0].filter(|_| reticle_up);
+        if standing != self.told.seat_standing {
+            self.told.seat_standing = standing;
+            if let (Some(-90.0), Some((_, hp, most))) = (standing, s.target) {
+                eprintln!("hud: from her seat, an enemy under the aim ({hp}/{most}): reticle red");
+            }
+        }
         if self.told.reticle_values != Some(values) {
             self.told.reticle_values = Some(values);
             let v = |x: Option<f32>| x.map_or(Value::Nil, |x| Value::Number(x.into()));
@@ -4877,6 +5078,7 @@ impl Thread {
         if self.told.weapon != Some((s.weapon, holding, cannon, mg))
             || self.told.gun != gun
             || self.told.seat_gun != aboard.map(|g| g.template)
+            || self.told.seat_unarmed != s.seat_unarmed
             || self.told.homing_up != homing_up
             || self.told.laser_up != laser_up
         {
@@ -4887,6 +5089,7 @@ impl Thread {
             self.told.lasing = false;
             self.told.gun = gun;
             self.told.seat_gun = aboard.map(|g| g.template);
+            self.told.seat_unarmed = s.seat_unarmed;
             // The vehicle's gun by its own template's name; a tank's cannon
             // has none.
             if let Some(o) = self
@@ -4908,6 +5111,9 @@ impl Thread {
                     g.name, g.template
                 ),
                 None if cannon => eprintln!("hud: aboard, the gun box shows the cannon"),
+                None if s.seat_unarmed => {
+                    eprintln!("hud: aboard, her seat has no weapon: no reticle, no gun in the box");
+                }
                 None => {}
             }
             // The gun in her rifle's place shows as its `WeaponUI` says,
@@ -4927,7 +5133,7 @@ impl Thread {
                     }
                     // Not aboard with the vehicle's gun up (play of
                     // 2026-12-24: the log named her rifle there).
-                    if !mg && !cannon {
+                    if !mg && !cannon && !s.seat_unarmed {
                         eprintln!(
                             "hud: the gun box shows {name} (icon {:08x}, reticle {:08x}, crosshair {})",
                             ui.icon, ui.reticle, ui.crosshair
@@ -5003,26 +5209,40 @@ impl Thread {
             // health type: that bar shows only on a target. The crosshair
             // for every gun but the cannon (inferred, as the textures are:
             // the tank's none is its own template's).
-            let t = table(
-                lua,
-                [
-                    ("uNewCurrentGun", Value::String(lua.create_string(&icon)?)),
-                    ("uNewCurrentGunGuid", guid_value(guid)),
-                    (
-                        "sReticleType",
-                        Value::String(lua.create_string(reticle_type(
-                            homing_up,
-                            laser_up,
-                            ui_kind.map(|k| k.0),
-                        ))?),
-                    ),
-                    (
-                        "uReticleTexture",
-                        Value::String(lua.create_string(&reticle)?),
-                    ),
-                    ("bReticleCrosshair", Value::Boolean(crosshair)),
-                ],
-            )?;
+            // In a seat with no weapon the 360 tells of none: the icon 0,
+            // a number, which the gun box takes for no weapon, and the type
+            // `None`, which hides the reticle (0x8234F458).
+            let t = if s.seat_unarmed {
+                let none = Value::String(lua.create_string("None")?);
+                table(
+                    lua,
+                    [
+                        ("uNewCurrentGun", Value::Integer(0)),
+                        ("sReticleType", none),
+                    ],
+                )?
+            } else {
+                table(
+                    lua,
+                    [
+                        ("uNewCurrentGun", Value::String(lua.create_string(&icon)?)),
+                        ("uNewCurrentGunGuid", guid_value(guid)),
+                        (
+                            "sReticleType",
+                            Value::String(lua.create_string(reticle_type(
+                                homing_up,
+                                laser_up,
+                                ui_kind.map(|k| k.0),
+                            ))?),
+                        ),
+                        (
+                            "uReticleTexture",
+                            Value::String(lua.create_string(&reticle)?),
+                        ),
+                        ("bReticleCrosshair", Value::Boolean(crosshair)),
+                    ],
+                )?
+            };
             // The lock-on frame's size, as wide as the launcher's cone.
             let cone = match seat_gun {
                 Some((g, _)) => g.cone,
@@ -5035,7 +5255,8 @@ impl Thread {
             }
             // The target-health bar's shape, sent with the record's other
             // fields (360 0x8234F458).
-            if let (Value::Table(t), Some((_, health))) = (&t, ui_kind) {
+            if let (Value::Table(t), Some((_, health))) = (&t, ui_kind.filter(|_| !s.seat_unarmed))
+            {
                 t.raw_set("sReticleHealthType", health_type(health))?;
             }
             fire(lua, "GuiWeaponEquippedUpdate", t)?;
@@ -5085,7 +5306,7 @@ impl Thread {
             )?;
             fire(lua, "GuiShowAmmoCounter", t)?;
         }
-        let ammo = ammo(
+        let mut ammo = ammo(
             s.weapon,
             s.fired,
             s.picked,
@@ -5094,6 +5315,10 @@ impl Thread {
             seat_gun.map(|(g, _)| g.left).or(s.cannon.map(|c| c.0)),
             s.grenades,
         );
+        // No weapon in her seat: no numbers (-1 each, 0x8234D030).
+        if s.seat_unarmed {
+            ammo[..3].fill(-1);
+        }
         if self.told.ammo != Some(ammo) {
             self.told.ammo = Some(ammo);
             let names = [
@@ -5546,14 +5771,16 @@ impl Thread {
                         heading: *rotation,
                         range: range.unwrap_or(DEFAULT_RANGE),
                     };
-                    let trail = self.gps.trail([player[0], player[2]]);
-                    let route = Road::new(trail, true);
+                    let route = Route {
+                        ahead: self.gps.ahead(),
+                        flow: self.gps.flow(),
+                    };
                     let drawn = minimap(&view, state, &self.zones, &self.roads, &route, out, want);
                     if (drawn > 0) != (self.gps_drawn.replace(drawn) > 0) {
                         eprintln!(
                             "gps: the minimap draws {drawn} pieces of the route's {} points, \
                              {:.0} m to the rim, her at [{:.0}, {:.0}], heading {:.0}",
-                            route.points.len(),
+                            route.ahead.len(),
                             view.range,
                             player[0],
                             player[2],
@@ -6234,6 +6461,31 @@ impl Movies {
     }
 }
 
+/// The PDA map's sound while it pans, looped (the map movie's
+/// `soundPanLoop`).
+const PAN_LOOP: &str = "ui_pda_map_pan_lp";
+/// How long the PDA's map lies still with nothing pushing it before a pan
+/// sound still on is stopped, in seconds. Invented: longer than the
+/// movie's frames, too short to be noticed.
+const PAN_REST: f64 = 0.25;
+
+/// Keeps `loops`, the looped sounds a movie has on (in lower case), by the
+/// commands it `said`.
+fn loops_left(loops: &mut std::collections::BTreeSet<String>, said: &[(String, String)]) {
+    for (command, cue) in said {
+        let cue = cue.to_ascii_lowercase();
+        match command.as_str() {
+            "Sound.Loop" => {
+                loops.insert(cue);
+            }
+            "Sound.Stop" => {
+                loops.remove(&cue);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A movie a Flash widget plays.
 struct FlashMovie {
     swf: String,
@@ -6247,6 +6499,11 @@ struct FlashMovie {
     since_status: f64,
     /// For the PDA's movie, its map's icons, which the engine places.
     pda: crate::pda_map::PdaMap,
+    /// The looped sounds it started and has not stopped
+    /// ([`loops_left`]).
+    loops: std::collections::BTreeSet<String>,
+    /// The PDA map's place, and for how many seconds it has been there.
+    rest: ([f64; 2], f64),
     /// The box its stage was last drawn in (screen points): where the
     /// mouse is on it ([`GameHud::mouse`]).
     drawn: std::cell::Cell<Option<[f32; 4]>>,
@@ -6565,11 +6822,25 @@ fn map_uv([x, z]: [f32; 2]) -> [f32; 2] {
     [(ISLAND / 2.0 - x) / ISLAND, (ISLAND / 2.0 - z) / ISLAND]
 }
 
-/// The GPS route's colour on the minimap (RGBA), and it is as wide as a
-/// paved road. **Invented:** the 360 draws the trail there (0x82388DC0),
-/// but what colour and how wide is not traced. **Inferred:** over the
-/// radar's movie and under the icons, as 0x823879D0's calls go.
-const TRAIL: [u8; 4] = [255, 160, 0, 255];
+/// The GPS route's tint on the minimap: none, so it is [`PATH_TEXTURE`]'s
+/// own white dashes in their black rim (from the 360 code, 0x82388DC0).
+const ROUTE_TINT: [f32; 4] = [1.0; 4];
+/// The route's width in the 360's pixels (from the 360 code, 0x820CA19C).
+const ROUTE_WIDTH: f32 = 8.0;
+/// How much of the texture's length a pixel of route takes: 1/32, so the
+/// texture's 32 pixels, two dashes, lie on 32 of the screen's (from the 360
+/// code, 0x820F9398).
+const ROUTE_U: f32 = 1.0 / 32.0;
+/// A piece of the route this many pixels long or less is not drawn, and
+/// the next one starts where it would have (from the 360 code, 0x820C7A20).
+const ROUTE_SHORTEST: f32 = 3.0;
+/// The 360's pixels to one of the radar's units: its views are scaled by
+/// their height / 480 (0x8256D480, 0x820F8BA8), and are 720 lines high in
+/// HD (**inferred**, the display mode's height). The route's width and
+/// dashes are the only pixels here: the minimap's places and its icons are
+/// in units (0x82389090, 0x823879D0). **Inferred:** on a screen of another
+/// height the port scales the route with the radar.
+const ROUTE_PIXELS: f32 = 720.0 / 480.0;
 
 /// The minimap's quads: the radar's backdrop with north on its rim, the
 /// island's sea round her in the circle, the zones of the radar's movie,
@@ -6585,7 +6856,7 @@ fn minimap(
     state: &HudState,
     zones: &[Zone],
     roads: &[Road],
-    route: &Road,
+    route: &Route,
     out: &mut Vec<Prim>,
     want: &mut Vec<u32>,
 ) -> usize {
@@ -6644,7 +6915,7 @@ fn minimap(
     }
     road_strokes(view, roads, minimap::ROAD, out, want);
     let before = out.len();
-    road_strokes(view, std::slice::from_ref(route), TRAIL, out, want);
+    route_strokes(view, route, out, want);
     let trail = out.len() - before;
     // Sort 7 drawn first, 1 last (on top), as the game's renderer does.
     let mut blips: Vec<_> = state.blips.iter().collect();
@@ -6878,6 +7149,63 @@ fn road_strokes(
                 }
                 k += 1.0;
             }
+        }
+    }
+}
+
+/// Her GPS route as the minimap draws it.
+struct Route<'a> {
+    /// The points still ahead of her ([`Gps::ahead`]).
+    ahead: &'a [[f32; 2]],
+    /// How far its dashes have run ([`Gps::flow`]).
+    flow: f32,
+}
+
+/// Her GPS route, from the 360 code (`MinimapWidget_DrawTrail`
+/// 0x82388DC0): [`PATH_TEXTURE`] laid end to end from her place to the next
+/// point and on along the route, the last piece towards the first point
+/// outside the radar's circle and ending [`RIM_OUT`] past the rim in that
+/// point's direction from her; what comes after it is not drawn, also where
+/// it comes back in. The texture runs on from piece to piece and starts at
+/// 1 - `flow`, so the dashes move away from her.
+///
+/// The original divides the width by the screen's shape factor
+/// (+0x2BD0), 1 when the picture's shape is the screen's (0x8231A950). The
+/// port takes 1.
+fn route_strokes(view: &MapView, route: &Route, out: &mut Vec<Prim>, want: &mut Vec<u32>) {
+    let texture = name_hash(PATH_TEXTURE);
+    want.push(texture);
+    let pixel = view.radius() / RADAR_RADIUS / ROUTE_PIXELS;
+    let half = ROUTE_WIDTH * pixel / 2.0;
+    let mut from = view.centre();
+    let mut u = 1.0 - route.flow;
+    for &[x, z] in route.ahead {
+        let (_, inside) = view.screen(x, z);
+        let Some(to) = blip_place(view, Vec3::new(x, 0.0, z), true) else {
+            break;
+        };
+        let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+        let length = dx.hypot(dy);
+        if length > ROUTE_SHORTEST * pixel {
+            let (nx, ny) = (-dy / length * half, dx / length * half);
+            let u2 = u + length / pixel * ROUTE_U;
+            out.push(Prim {
+                texture: Some(texture),
+                corners: [
+                    [from[0] + nx, from[1] + ny],
+                    [to[0] + nx, to[1] + ny],
+                    [to[0] - nx, to[1] - ny],
+                    [from[0] - nx, from[1] - ny],
+                ],
+                uv: [[u, 0.0], [u2, 0.0], [u2, 1.0], [u, 1.0]],
+                colour: ROUTE_TINT,
+                multiply: false,
+                clamp: false,
+            });
+            (from, u) = (to, u2);
+        }
+        if !inside {
+            break;
         }
     }
 }
@@ -8155,7 +8483,10 @@ mod tests {
                 heading,
                 range: 150.0,
             };
-            let route = Road::new(gps.trail([0.0; 2]), true);
+            let route = Route {
+                ahead: gps.ahead(),
+                flow: 0.0,
+            };
             let (mut out, mut want) = (Vec::new(), Vec::new());
             let drawn = minimap(
                 &view,
@@ -8166,11 +8497,11 @@ mod tests {
                 &mut out,
                 &mut want,
             );
-            let colour = TRAIL.map(|v| f32::from(v) / 255.0);
+            let path = Some(name_hash(PATH_TEXTURE));
             // Each piece's middle line, whole pixels.
             let strokes: Vec<[i32; 4]> = out
                 .iter()
-                .filter(|p| p.colour == colour)
+                .filter(|p| p.texture == path)
                 .map(|p| {
                     let mid = |a: usize, b: usize, i: usize| {
                         ((p.corners[a][i] + p.corners[b][i]) / 2.0).round() as i32
@@ -8182,16 +8513,65 @@ mod tests {
             strokes
         };
         // A pixel a metre, she at 150, 150. North up, east (+x) is to the
-        // left; the road north is cut where it leaves the disc, 111.8 m up.
-        assert_eq!(draw(&gps, 0.0), [[150, 150, 50, 150], [50, 150, 50, 38]]);
+        // left; the road north goes for its next point, (100, 200), and ends
+        // past the rim, 156 from her in that point's direction.
+        assert_eq!(draw(&gps, 0.0), [[150, 150, 50, 150], [50, 150, 80, 10]]);
         // Looking down +x, the first road runs straight up the map.
-        assert_eq!(draw(&gps, 90.0), [[150, 150, 150, 50], [150, 50, 262, 50]]);
+        assert_eq!(draw(&gps, 90.0), [[150, 150, 150, 50], [150, 50, 290, 80]]);
         gps.set(None);
         assert!(draw(&gps, 0.0).is_empty());
     }
 
+    /// The route's look (0x82388DC0): white, 8 of the 360's pixels wide, the
+    /// texture once every 32 of them and on from piece to piece, and moving
+    /// away from her.
+    #[test]
+    fn the_minimaps_route_is_white_dashes_moving_away_from_her() {
+        // As at 720 lines: 75 pixels to the rim, and 75 m, a pixel a metre.
+        let view = MapView {
+            rect: [0.0, 0.0, 150.0, 150.0],
+            player: [0.0; 3],
+            heading: 0.0,
+            range: 75.0,
+        };
+        let draw = |ahead: &[[f32; 2]], flow: f32| {
+            let (mut out, mut want) = (Vec::new(), Vec::new());
+            route_strokes(&view, &Route { ahead, flow }, &mut out, &mut want);
+            assert_eq!(want, [name_hash(PATH_TEXTURE)]);
+            out
+        };
+        // The second point is 2 m on: too short a piece, so the third's
+        // starts at the first.
+        let way = [[0.0, 32.0], [0.0, 34.0], [0.0, 48.0]];
+        let still = draw(&way, 0.0);
+        assert_eq!(still.len(), 2);
+        for p in &still {
+            assert_eq!((p.colour, p.clamp), ([1.0; 4], false));
+            let [a, _, _, d] = p.corners;
+            assert!(((a[0] - d[0]).hypot(a[1] - d[1]) - 8.0).abs() < 1e-3);
+            assert_eq!([p.uv[0][1], p.uv[3][1]], [0.0, 1.0], "rim to rim");
+        }
+        let along = |p: &Prim| [p.uv[0][0], p.uv[1][0]];
+        assert_eq!(along(&still[0]), [1.0, 2.0], "32 pixels, two dashes");
+        assert_eq!(along(&still[1]), [2.0, 2.5]);
+        // A quarter second on, what was at her feet is 8 pixels ahead.
+        assert_eq!(along(&draw(&way, 0.25)[0]), [0.75, 1.75]);
+        // Twice the radar, twice the route.
+        let big = MapView {
+            rect: [0.0, 0.0, 300.0, 300.0],
+            ..view
+        };
+        let mut out = Vec::new();
+        let route = Route {
+            ahead: &way,
+            flow: 0.0,
+        };
+        route_strokes(&big, &route, &mut out, &mut Vec::new());
+        assert_eq!(along(&out[0]), [1.0, 2.0]);
+    }
+
     /// A HUD with no game data: an empty archive, and no scripts.
-    fn bare_hud() -> Thread {
+    pub(super) fn bare_hud() -> Thread {
         // A header alone: no types, blocks, assets or paths.
         let end = 0x48u32.to_le_bytes();
         let zero = 0u32.to_le_bytes();
@@ -8270,6 +8650,308 @@ mod tests {
         assert_eq!(heard(), 2);
     }
 
+    /// The PDA's cues its map loops, as the made-up movie below says them.
+    const PAN: &str = "ui_PDA_Map_Pan_lp";
+
+    /// A HUD whose PDA is open: a made-up movie that pans while the left
+    /// button is down, starts and stops its sound with it, and stops it as
+    /// it is told to close. `lets_go`: it hears the release.
+    fn hud_with_a_pda(lets_go: bool) -> Thread {
+        use flash::avm1::{Avm, Native, ObjKind, Object, Value};
+        use flash::player::Player;
+        let loops: Native = |a: &mut Avm, _: &mut Player, _: &Value, _: &[Value]| {
+            a.commands.push(("Sound.Loop".into(), PAN.into()));
+            Value::Undefined
+        };
+        let stops: Native = |a: &mut Avm, _: &mut Player, _: &Value, _: &[Value]| {
+            a.commands.push(("Sound.Stop".into(), PAN.into()));
+            Value::Undefined
+        };
+        let mut hud = bare_hud();
+        let mut lib = flash::Library::default();
+        (lib.size, lib.frame_rate) = ([1280.0, 720.0], 30.0);
+        lib.root = Rc::new(flash::player::Timeline {
+            frames: vec![Vec::new()],
+            ..flash::player::Timeline::default()
+        });
+        let lib = Rc::new(lib);
+        let mut movies = hud.movies.borrow_mut();
+        movies.libraries.insert("topbar".into(), Some(lib.clone()));
+        drop(movies);
+        let lua = hud.mission.lua();
+        lua.load(
+            r#"
+            local G = _GuiInternal
+            pda = G.CreateFlashWidget()
+            G.SetFlashSwfFile(pda, "topbar")
+            G.SetWidgetLocation(pda, 0, 0, 640, 480)
+            G.ActivateWidget(pda, true)
+            "#,
+        )
+        .exec()
+        .unwrap();
+        for _ in 0..3 {
+            hud.frame(&open_pda(&[]));
+        }
+        assert!(hud.pda_shown, "its movie is drawn");
+        let m = hud.flash.values_mut().next().unwrap();
+        // Where the app draws it: over the whole screen.
+        m.drawn.set(Some([0.0, 0.0, 1280.0, 720.0]));
+        let native = |f| Value::Object(Object::new(ObjKind::Native(f), None));
+        let mouse = m.rt.avm.object();
+        let press = native(loops);
+        let stop = native(stops);
+        mouse.borrow_mut().set("onMouseDown", press);
+        if lets_go {
+            mouse.borrow_mut().set("onMouseUp", stop.clone());
+        }
+        m.rt.avm.mouse_listeners.push(Value::Object(mouse));
+        m.rt.set_variable("requestClose", stop.clone());
+        let map = m.rt.player.load_level(1, lib);
+        let map = m.rt.avm.clip_object(map);
+        map.borrow_mut().set("soundPanStop", stop);
+        hud
+    }
+
+    /// The HUD's state with the PDA open, from the window's `events` as the
+    /// app hands them on.
+    fn open_pda(events: &[egui::Event]) -> HudState {
+        let at = events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerMoved(p) => Some(*p),
+            _ => None,
+        });
+        let (pointer, clicks) = pointer_input(events, at);
+        let mut state = HudState {
+            size: [1280.0, 720.0],
+            dt: 1.0 / 60.0,
+            pointer,
+            clicks,
+            ..HudState::default()
+        };
+        state.support.pda = true;
+        state
+    }
+
+    /// One frame of `hud` on `state`; `on` is the interface's loops playing,
+    /// kept as the app keeps them: the stops first, then the starts.
+    fn hear(hud: &mut Thread, on: &mut Vec<String>, state: &HudState) {
+        let Output::Frame { pause, .. } = hud.frame(state) else {
+            panic!("the HUD failed");
+        };
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        on.retain(|c| !pause.news.stops.iter().any(|s| same(s, c)));
+        on.extend(pause.news.sounds);
+    }
+
+    fn button(at: [f32; 2], pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: at.into(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// The PDA with the button pressed on its map: it pans, and is heard.
+    fn panning(lets_go: bool) -> (Thread, Vec<String>) {
+        let (mut hud, mut on) = (hud_with_a_pda(lets_go), Vec::new());
+        let at = [600.0, 300.0];
+        let press = [egui::Event::PointerMoved(at.into()), button(at, true)];
+        hear(&mut hud, &mut on, &open_pda(&press));
+        assert_eq!(on, [PAN], "the pan is heard");
+        for _ in 0..60 {
+            hear(&mut hud, &mut on, &open_pda(&[]));
+        }
+        assert_eq!(on, [PAN], "while the button is down");
+        (hud, on)
+    }
+
+    /// #1640: the pan sound ends with the button, let go on the map, off
+    /// the window, or by the window losing the focus, which sends none.
+    #[test]
+    fn the_pan_sound_stops_as_the_button_is_let_go() {
+        let outside = [-300.0, 900.0];
+        for events in [
+            vec![button([600.0, 300.0], false)],
+            vec![
+                egui::Event::PointerGone,
+                egui::Event::PointerMoved(outside.into()),
+                button(outside, false),
+            ],
+            vec![egui::Event::WindowFocused(false)],
+        ] {
+            let (mut hud, mut on) = panning(true);
+            hear(&mut hud, &mut on, &open_pda(&events));
+            assert!(on.is_empty(), "{events:?}: {on:?}");
+        }
+    }
+
+    /// The pause menu opened over the PDA has the mouse: the map hears its
+    /// button let go, though it is still down.
+    #[test]
+    fn the_pause_menu_over_the_pda_lets_the_button_go() {
+        let (mut hud, mut on) = panning(true);
+        let lib = hud.movies.borrow().libraries["topbar"].clone();
+        let mut movies = hud.movies.borrow_mut();
+        movies.libraries.insert(PAUSE_MOVIE.into(), lib);
+        drop(movies);
+        let lua = hud.mission.lua();
+        lua.load(format!(
+            "local G = _GuiInternal
+             local menu = G.CreateFlashWidget()
+             G.SetFlashSwfFile(menu, '{PAUSE_MOVIE}')
+             G.ActivateWidget(menu, true)"
+        ))
+        .exec()
+        .unwrap();
+        for _ in 0..3 {
+            hear(&mut hud, &mut on, &open_pda(&[]));
+        }
+        assert!(hud.pause_up() && hud.pda_shown);
+        assert!(on.is_empty(), "{on:?}");
+    }
+
+    /// The map hears a release while it is not drawn, and none whose press
+    /// it never had: the window tells of one each time it loses the focus.
+    #[test]
+    fn the_map_hears_the_release_of_its_own_press_alone() {
+        let (mut hud, mut on) = panning(true);
+        hud.flash.values().next().unwrap().drawn.set(None);
+        let release = open_pda(&[button([600.0, 300.0], false)]);
+        hear(&mut hud, &mut on, &release);
+        assert!(on.is_empty(), "{on:?}");
+
+        let mut hud = hud_with_a_pda(true);
+        let lost = open_pda(&[egui::Event::WindowFocused(false)]);
+        let Output::Frame { pause, .. } = hud.frame(&lost) else {
+            panic!("the HUD failed");
+        };
+        assert!(pause.news.stops.is_empty(), "{:?}", pause.news.stops);
+    }
+
+    /// The game hears from the HUD's thread that its script has the PDA
+    /// open, once it runs; with no HUD it is told nothing.
+    #[test]
+    fn the_game_hears_the_huds_pda() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let camera = crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+        let mut game = Game::new(scene, camera);
+        let (tx, rx) = (channel().0, channel().1);
+        let mut hud = GameHud::with(tx, rx, None);
+        crate::hear_pda(&mut game, Some(&hud));
+        assert_eq!(game.pda_open, None, "still loading");
+        let mut thread = hud_with_a_pda(true);
+        for (says, open) in [("pda", true), ("0", false)] {
+            let lua = thread.mission.lua();
+            lua.load(format!("_GuiInternal.SetPlayerPDAWidget(1, {says})"))
+                .exec()
+                .unwrap();
+            hud.take(thread.frame(&open_pda(&[])));
+            crate::hear_pda(&mut game, Some(&hud));
+            assert_eq!(game.pda_open, Some(open));
+        }
+        crate::hear_pda(&mut game, None);
+        assert_eq!(game.pda_open, None);
+    }
+
+    /// #1640: `MrxGuiPda` tells the map's movie to close and deletes its
+    /// widget in one go. The movie hears it all the same, and no loop of
+    /// its is left on, also when it was told nothing.
+    #[test]
+    fn closing_the_pda_with_the_button_down_stops_the_pan_sound() {
+        for close in [
+            "_GuiInternal.CallFlashScriptFunction(pda, 'requestClose', true)
+             _GuiInternal.DeleteWidget(pda)",
+            "_GuiInternal.DeleteWidget(pda)",
+            "_GuiInternal.RestartFlash(pda)",
+        ] {
+            let (mut hud, mut on) = panning(true);
+            hud.mission.lua().load(close).exec().unwrap();
+            let mut shut = open_pda(&[]);
+            shut.support.pda = false;
+            hear(&mut hud, &mut on, &shut);
+            assert!(on.is_empty(), "{close}: {on:?}");
+            // Its button is let go after: nothing starts again.
+            for _ in 0..30 {
+                hear(&mut hud, &mut on, &shut);
+            }
+            assert!(on.is_empty(), "{close}: {on:?}");
+        }
+    }
+
+    /// A movie that leaves its pan sound on after the button is let go is
+    /// told to stop it once the map has lain still.
+    #[test]
+    fn a_pan_sound_left_on_stops_once_the_map_is_at_rest() {
+        let (mut hud, mut on) = panning(false);
+        hear(
+            &mut hud,
+            &mut on,
+            &open_pda(&[button([600.0, 300.0], false)]),
+        );
+        assert_eq!(on, [PAN]);
+        for _ in 0..20 {
+            hear(&mut hud, &mut on, &open_pda(&[]));
+        }
+        assert!(on.is_empty(), "{on:?}");
+    }
+
+    /// 0x82321D40: the PDA's script says it is open by giving its movie,
+    /// and closed by giving none; its key alone says neither. With her
+    /// place scripted, as in an HQ, it gives none and asks for the state
+    /// itself.
+    #[test]
+    fn the_pda_is_open_when_its_script_says_so() {
+        let mut hud = hud_with_a_pda(true);
+        let mut open = |lua: &str| {
+            hud.mission.lua().load(lua).exec().unwrap();
+            let Output::Frame { pause, .. } = hud.frame(&open_pda(&[])) else {
+                panic!("the HUD failed");
+            };
+            pause.pda_open
+        };
+        assert!(!open(""));
+        assert!(open("_GuiInternal.SetPlayerPDAWidget(1, pda)"));
+        assert!(!open("_GuiInternal.SetPlayerPDAWidget(1, 0)"));
+        assert!(open(
+            "_GuiInternal.SetPlayerPDAWidget(1, 0) Sys.RequestGameState('PDA')"
+        ));
+        assert!(open(""), "it stays so");
+        assert!(!open("_GuiInternal.SetPlayerPDAWidget(1, 0)"));
+    }
+
+    /// The contract's time shown stands with the PDA open (`GuiGameTimer`
+    /// is given none), while its own screen's time (`GuiUpdate`) runs.
+    #[test]
+    fn the_shown_game_time_stands_while_the_pda_pauses() {
+        let mut hud = bare_hud();
+        let lua = hud.mission.lua();
+        lua.load(
+            "game, screen = 0, 0
+             Event.CreatePersistent(Event.GuiGameTimer, {}, function(t) game = game + t end)
+             Event.CreatePersistent(Event.GuiUpdate, {}, function(t) screen = screen + t end)",
+        )
+        .exec()
+        .unwrap();
+        let mut state = open_pda(&[]);
+        let mut second = |waits: bool| -> [f64; 2] {
+            state.world_waits = waits;
+            let read = |h: &Thread| {
+                ["game", "screen"].map(|n| h.mission.lua().globals().get::<f64>(n).unwrap())
+            };
+            let before = read(&hud);
+            for _ in 0..60 {
+                hud.frame(&state);
+            }
+            let after = read(&hud);
+            [0, 1].map(|i| ((after[i] - before[i]) * 10.0).round() / 10.0)
+        };
+        assert_eq!(second(false), [1.0, 1.0]);
+        assert_eq!(second(true), [0.0, 1.0]);
+        assert_eq!(second(false), [1.0, 1.0]);
+    }
+
     /// The log's account of the minimap's disc names a second minimap and a
     /// backdrop over it, and nothing beside it.
     #[test]
@@ -8331,8 +9013,8 @@ mod tests {
             };
             let (mut out, mut want) = (Vec::new(), Vec::new());
             hud.prims(&item, &HudState::default(), &mut out, &mut want);
-            let colour = TRAIL.map(|v| f32::from(v) / 255.0);
-            out.iter().filter(|p| p.colour == colour).count()
+            let path = Some(name_hash(PATH_TEXTURE));
+            out.iter().filter(|p| p.texture == path).count()
         };
         hud.frame(&set);
         assert!(draw(&hud) > 0, "no route on the minimap");
@@ -8358,6 +9040,16 @@ mod tests {
             .unwrap();
         hud.frame(&cleared);
         assert_eq!(hud.gps.dest(), None);
+
+        // And at the route's end (0x82387F30).
+        let near = HudState {
+            position: Some([300.0, 0.0, 275.0]),
+            gps_clears: 1,
+            ..set.clone()
+        };
+        hud.frame(&near);
+        assert_eq!(hud.gps.dest(), None, "arrived");
+        assert_eq!(draw(&hud), 0);
     }
 
     /// #1747: aboard a helicopter the gun box shows the weapon the switch
@@ -8366,6 +9058,14 @@ mod tests {
     #[test]
     fn the_gun_box_shows_the_vehicles_weapon_aboard_and_hers_after() {
         let heli = crate::combat::tests::gunship(0.0);
+        // Two guns coupled to fire together: their clips added up
+        // (0x8234D030).
+        let mut pair = crate::combat::tests::gunship(0.0);
+        pair.spec.armed[0].nodes = vec![Some(0)];
+        let mut other = pair.spec.armed[0].clone();
+        other.nodes = vec![Some(1)];
+        pair.spec.armed.push(other);
+        assert_eq!(seat_gun(&pair, 0, 0).map(|g| g.left), Some(600));
         let own = m2_engine::weapons::GunUi {
             icon: 0x30,
             reticle: 0x31,
@@ -8418,7 +9118,7 @@ mod tests {
         // Three rockets fired leave 13 of the 16 (0x8234D030).
         let mut used = crate::combat::tests::gunship(0.0);
         let launcher = used.spec.armed[1].clone();
-        assert!((0..3).all(|_| used.take_round(&launcher)));
+        assert!((0..3).all(|_| used.take_round(&launcher, 0)));
         assert_eq!(seat_gun(&used, 0, 1).map(|g| g.left), Some(13));
         assert_eq!(
             shown(state(mg.clone(), true), CANNON_GUID),
@@ -9183,7 +9883,10 @@ mod tests {
         // A colour nothing else here has.
         let zone = Zone::new(&region, [0.0; 3], 0.0, 0x40_00_00, 60.0, false);
         let road = Road::new(vec![[-40.0, 0.0], [40.0, 0.0]], true);
-        let route = Road::new(Vec::new(), true);
+        let route = Route {
+            ahead: &[],
+            flow: 0.0,
+        };
         let (mut out, mut want) = (Vec::new(), Vec::new());
         minimap(
             &view,
@@ -9320,6 +10023,7 @@ impl TestShell {
     pub fn frame(&self, shell: ShellNews) {
         let out = Output::Frame {
             prims: Vec::new(),
+            under_flash: 0,
             images: Vec::new(),
             log: Vec::new(),
             callbacks: Vec::new(),
@@ -9340,6 +10044,11 @@ impl TestShell {
 
 #[cfg(test)]
 impl GameHud {
+    /// The game's HUD running, with nothing drawn.
+    pub fn test_ready() -> Self {
+        paint_tests::test_hud(Status::Ready, Vec::new())
+    }
+
     /// A front end still loading, whose thread is the test: what it says
     /// is heard at the next update.
     pub fn test_shell() -> (Self, TestShell) {
@@ -9374,6 +10083,7 @@ mod paint_tests {
             choices: Vec::new(),
             dropped_fanfare: false,
             shell: ShellNews::default(),
+            under_flash: prims.len(),
             prims,
             pending: Vec::new(),
             textures: HashMap::new(),
@@ -9387,6 +10097,7 @@ mod paint_tests {
             pause_available: false,
             store_up: false,
             fanfare_up: false,
+            pda_open: false,
             log: None,
         }
     }
@@ -9425,6 +10136,40 @@ mod paint_tests {
         assert!(verts.iter().any(|v| v.color.a() > 150 && v.pos.x > 700.0));
     }
 
+    /// The scripts' red goes over the HUD's own pieces and under a Flash
+    /// movie's, over the whole screen at its own level.
+    #[test]
+    fn a_cover_goes_over_the_hud_and_under_the_flash_movies() {
+        let piece = |colour| quad(None, [10.0, 10.0, 90.0, 90.0], [0.0; 4], colour, 0.0);
+        let mut hud = test_hud(
+            Status::Ready,
+            vec![piece([0.0, 1.0, 0.0, 1.0]), piece([0.0, 0.0, 1.0, 1.0])],
+        );
+        hud.under_flash = 1;
+        let order = |cover| {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(crate::ui::headless_input(800, 600, 0.0), |ui| {
+                hud.paint_covered(&ui.ctx().layer_painter(egui::LayerId::background()), cover);
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Mesh(m) => Some((m.vertices[0].color, 0.0)),
+                    egui::Shape::Rect(r) => Some((r.fill, r.rect.width())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let (green, blue) = (Color32::GREEN, Color32::BLUE);
+        assert_eq!(order(None), [(green, 0.0), (blue, 0.0)]);
+        let red = Color32::from_rgba_unmultiplied(255, 0, 0, 100);
+        assert_eq!(
+            order(Some([1.0, 0.0, 0.0, 100.0 / 255.0])),
+            [(green, 0.0), (red, 800.0), (blue, 0.0)]
+        );
+    }
+
     #[test]
     fn the_target_arc_reads_each_person_of_their_own_most() {
         use crate::npc::{Brain, Npc, tests::rig};
@@ -9441,20 +10186,201 @@ mod paint_tests {
         // A civilian keeps the default profile (75) but starts at 100:
         // full reads full, half reads half.
         let mut civilian = person(None);
-        assert_eq!(target_health(&civilian), (0, 100, 100));
+        assert_eq!(target_health(&civilian, false), (0, 100, 100));
         civilian.hp = 50.0;
-        assert_eq!(target_health(&civilian), (0, 50, 100));
+        assert_eq!(target_health(&civilian, false), (0, 50, 100));
         // A soldier placed with their template's health, turned on her.
         let mut soldier = person(Some(1));
         soldier.hp = soldier.ai.health;
         soldier.most_hp = soldier.ai.health;
         soldier.alert = true;
         let most = soldier.ai.health.round() as i32;
-        assert_eq!(target_health(&soldier), (-1, most, most));
+        assert_eq!(target_health(&soldier, false), (-1, most, most));
+        // One of a hostile army who has not seen her yet; not a civilian.
+        soldier.alert = false;
+        assert_eq!(target_health(&soldier, false).0, 0);
+        assert_eq!(target_health(&soldier, true).0, -1);
+        assert_eq!(target_health(&civilian, true).0, 0);
+    }
+
+    /// Playtest item 32: from a vehicle's seat too, a soldier under the
+    /// crosshair is told, seen past her own vehicle, and turns the reticle
+    /// red.
+    #[test]
+    fn a_soldier_under_the_crosshair_is_told_from_a_vehicles_seat() {
+        use crate::npc::{Brain, Npc};
+        let index = m2_engine::world::WorldIndex::default();
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let mut soldier = Npc::new(
+            0,
+            &crate::npc::tests::rig(),
+            Vec3::new(0.0, 1.0, 30.0),
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(1),
+        );
+        soldier.landed = true;
+        soldier.alert = true;
+        let chest = soldier.chest();
+        scene.people.npcs.push(soldier);
+        // Her vehicle stands in the crosshair's line, as it does from a
+        // gunner's seat.
+        let mut heli = crate::combat::tests::gunship(0.0);
+        let ahead = Vec3::new(0.0, 0.0, 4.0);
+        heli.id = Some(world.physics.add_vehicle(&heli.spec, ahead, 0.0));
+        world.physics.step(1.0 / 60.0);
+        scene.vehicles.push(heli);
+        scene.world = Some(world);
+        let carried = crate::combat::tests::gun(9, 30, false);
+        let mut game = crate::mounted_gun_check::game(scene, &carried);
+        let p = game.scene.player.as_mut().unwrap();
+        p.aim_crosshair_at(chest);
+        let on_foot = HudState::of(&mut game);
+        assert_eq!(on_foot.target, None, "the vehicle hides him on foot");
+        let p = game.scene.player.as_mut().unwrap();
+        p.driving = Some(0);
+        p.seated = true;
+        p.aim_crosshair_at(chest);
+        let seat = HudState::of(&mut game);
+        assert!(seat.in_vehicle && !seat.seat_unarmed);
+        assert_eq!(seat.target.map(|t| t.0), Some(-1));
+        assert_eq!(super::reticle_values(&seat)[0], Some(-90.0));
+        // Of a hostile army he is one before he has noticed her; of
+        // another he is not.
+        game.scene.people.npcs[0].alert = false;
+        for (faction, kind) in [("Vza", -1), ("Oil", 0)] {
+            game.scene.people.npcs[0].faction = Some(faction);
+            let seen = HudState::of(&mut game).target.map(|t| t.0);
+            assert_eq!(seen, Some(kind), "{faction}");
+        }
+    }
+
+    /// Playtest item 50: the reticle's lines take their middle from
+    /// `Gui.GetReticlePosition` as `GuiReticleUpdate` is heard, its dot
+    /// from `GuiReticlePositionChange`: both are told of every move, also
+    /// when nothing else changes (an empty gun's spread stands still).
+    #[test]
+    fn the_reticles_lines_move_with_its_dot_when_the_gun_is_empty() {
+        let mut hud = super::tests::bare_hud();
+        hud.mission
+            .run(
+                "MrxGuiInterface = {_GetWidgetsForPlayers = function() return {} end} \
+                 MrxGuiBase = {ProcessEventImmediate = function(e) \
+                 if e.EventType == 'GuiReticlePositionChange' then dot = {e.nX, e.nY} end end} \
+                 Event.__m2_fire = function(kind) \
+                 if kind == 'GuiReticleUpdate' then lines = {Gui.GetReticlePosition()}; \
+                 told = (told or 0) + 1 end \
+                 return 1 end",
+                "listen",
+            )
+            .unwrap();
+        let empty = |at| HudState {
+            dt: 0.1,
+            reticle: Some(at),
+            spread: Some(0.05),
+            rifle: Rounds { clip: 0, stored: 0 },
+            rifle_clip: 30,
+            ..HudState::default()
+        };
+        let read = |hud: &Thread| {
+            let g = hud.mission.lua().globals();
+            let at = |k: &str| g.get::<Vec<f32>>(k).unwrap();
+            (at("dot"), at("lines"), g.get::<u32>("told").unwrap())
+        };
+        for (k, at) in (1..).zip([[0.0, 1.0], [0.0, 0.25], [0.1, 0.2]]) {
+            hud.feed(&empty(at)).unwrap();
+            let (dot, lines, told) = read(&hud);
+            assert_eq!((dot, told), (at.to_vec(), k));
+            assert_eq!(lines, at.to_vec(), "the lines stay with the dot");
+        }
+        // Standing still, nothing is told again.
+        hud.feed(&empty([0.1, 0.2])).unwrap();
+        assert_eq!(read(&hud).2, 3);
+    }
+
+    /// The log says the reticle turned red from a seat only where there is
+    /// one: not in a seat with no weapon.
+    #[test]
+    fn no_red_reticle_is_logged_for_a_seat_without_a_weapon() {
+        let mut hud = super::tests::bare_hud();
+        hud.mission
+            .run(
+                "MrxGuiInterface = {_GetWidgetsForPlayers = function() return {} end} \
+                 MrxGuiBase = {ProcessEventImmediate = function() end}",
+                "listen",
+            )
+            .unwrap();
+        let mut standing = |seat_unarmed, reticle| {
+            let s = HudState {
+                dt: 0.1,
+                in_vehicle: true,
+                seat_unarmed,
+                reticle,
+                target: Some((-1, 75, 75)),
+                ..HudState::default()
+            };
+            hud.feed(&s).unwrap();
+            hud.told.seat_standing
+        };
+        assert_eq!(standing(true, Some([0.0; 2])), None, "no weapon");
+        assert_eq!(standing(false, Some([0.0; 2])), Some(-90.0));
+        assert_eq!(standing(false, None), None, "no reticle");
+    }
+
+    /// Playtest item 31: a seat with no weapon (a gun jeep's driver's) is
+    /// told of as the 360 does: no gun, no reticle, no rounds
+    /// (0x8234F458, 0x8234D030). The gunner's seat and getting out bring
+    /// them back.
+    #[test]
+    fn a_seat_without_a_weapon_shows_no_reticle_and_no_rounds() {
+        let mut hud = super::tests::bare_hud();
+        hud.mission
+            .run(
+                "Event.__m2_fire = function(kind, t) \
+                 if kind == 'GuiWeaponEquippedUpdate' and t.uNewCurrentGun then \
+                 seen = type(t.uNewCurrentGun) .. ' ' .. t.sReticleType end \
+                 if kind == 'GuiAmmoUpdate' then rounds = {t.PrimaryClipSize, \
+                 t.PrimaryCurrentAmmo, t.PrimaryStoredAmmo} end \
+                 return 1 end",
+                "listen",
+            )
+            .unwrap();
+        let mut shown = |s: &HudState| {
+            hud.feed_guns(s).unwrap();
+            let g = hud.mission.lua().globals();
+            let seen: String = g.get("seen").unwrap();
+            (seen, g.get::<Vec<i64>>("rounds").unwrap())
+        };
+        let on_foot = HudState {
+            rifle: Rounds::of(120, 30),
+            rifle_clip: 30,
+            ..HudState::default()
+        };
+        let driver = HudState {
+            in_vehicle: true,
+            seat_unarmed: true,
+            ..on_foot.clone()
+        };
+        let heli = crate::combat::tests::gunship(0.0);
+        let gunner = HudState {
+            seat_unarmed: false,
+            seat_gun: seat_gun(&heli, 0, 0),
+            ..driver.clone()
+        };
+        let normal = "string Normal".to_owned();
+        let none = ("number None".to_owned(), vec![-1, -1, -1]);
+        assert_eq!(shown(&on_foot), (normal.clone(), vec![30, 30, 90]));
+        assert_eq!(shown(&driver), none);
+        assert_eq!(shown(&gunner), (normal.clone(), vec![0, 300, -1]));
+        assert_eq!(shown(&driver), none);
+        assert_eq!(shown(&on_foot), (normal, vec![30, 30, 90]));
     }
 
     fn frame(log: &[&str]) -> Output {
         Output::Frame {
+            under_flash: 0,
             prims: Vec::new(),
             images: Vec::new(),
             log: log.iter().map(|l| (*l).to_owned()).collect(),

@@ -2487,11 +2487,7 @@ impl Hijacks {
         let seating = v.spec.seating.as_deref()?;
         let name = seating.entrance(b.entrance?)?.params.door?;
         let door = *seating.doors.iter().find(|d| d.name == name)?;
-        // Thrown off (its node no longer shown): no door to open.
-        let node = v.spec.node_names.iter().position(|&n| n == door.bone);
-        if let (Some(p), Some(dm), Some(n)) = (&v.parts, v.spec.damage.as_deref(), node)
-            && p.hidden(dm).get(n).copied().unwrap_or(false)
-        {
+        if self.torn_off(game, b) {
             return None;
         }
         let swing = self
@@ -2499,6 +2495,25 @@ impl Hijacks {
             .get(&(b.vehicle, name))
             .map_or_else(|| Swing::new(&door), |d| d.1);
         Some((door, swing))
+    }
+
+    /// Whether her boarding's entrance has a door, but it is torn off (none
+    /// of its panels shown): there is none to open or shut.
+    fn torn_off(&self, game: &Game, b: &crate::boarding::Boarding) -> bool {
+        let bone = || {
+            let v = game.scene.vehicles.get(b.vehicle)?;
+            let seating = v.spec.seating.as_deref()?;
+            let name = seating.entrance(b.entrance?)?.params.door?;
+            let bone = seating.doors.iter().find(|d| d.name == name)?.bone;
+            let node = v.spec.node_names.iter().position(|&n| n == bone)?;
+            let hidden = v.parts.as_ref()?.hidden(v.spec.damage.as_deref()?);
+            Some(m2_engine::vehicle_door::gone(
+                node,
+                &v.spec.node_parents,
+                &hidden,
+            ))
+        };
+        bone().unwrap_or(false)
     }
 
     /// Plays her boarding of vehicle `i` ([`Game::boarding`]) on: her clip
@@ -2590,7 +2605,10 @@ impl Hijacks {
                 game.scene.vehicles[i].spec.label,
                 b.entrance,
                 door.map_or_else(
-                    || "none".to_owned(),
+                    || match self.torn_off(game, &b) {
+                        true => "torn off, none of its parts shown".to_owned(),
+                        false => "none".to_owned(),
+                    },
                     |(d, s)| format!(
                         "{:08x}, {:.0} degrees open",
                         d.name,
@@ -4843,6 +4861,29 @@ pub(crate) mod tests {
         assert!(h.rider_looks.is_empty());
     }
 
+    /// With the PDA open nobody is moved, and no door swings.
+    #[test]
+    fn hijacks_and_seats_wait_for_the_pda() {
+        let mut game = Play::new(&[]).game;
+        let mut h = ready();
+        let door = Door {
+            name: 5,
+            kind: 0,
+            bone: 1,
+            axis: Vec3::Y,
+            open_angle: 1.0,
+            time_to_open: 0.5,
+            time_to_close: 0.5,
+            start_open: false,
+        };
+        request_door(&mut h.doors, 0, door, true);
+        for (paused, turned) in [(true, 0), (false, 1)] {
+            game.pda_paused = paused;
+            crate::ridehijack::place_hijacks(&mut h, &mut game, 0.1);
+            assert_eq!(game.scene.vehicles[0].door_turns.len(), turned);
+        }
+    }
+
     /// The vehicle a hijack plays on keeps its slot while it does.
     #[test]
     fn a_hijacked_vehicles_slot_is_given_to_no_other() {
@@ -5075,6 +5116,51 @@ pub(crate) mod tests {
             p.run(end);
             assert_eq!(p.game.hijack_steer, None, "{end}");
         }
+    }
+
+    /// Her entrance's door is there to open until it is torn off: then its
+    /// panel is hidden, its bone never, and she gets in and out without the
+    /// door's steps (0x8229DD28).
+    #[test]
+    fn she_opens_no_door_that_was_torn_off() {
+        use m2_engine::seats::{Entrance, EntranceParams, VehicleSeats};
+        const LEFT: u32 = 7;
+        let mut p = Play::new(&[]);
+        let h = hijacking(&mut p);
+        let v = &mut p.game.scene.vehicles[0];
+        crate::scene::tests::car_in_parts(v);
+        v.spec.seating = Some(std::sync::Arc::new(VehicleSeats {
+            entrances: vec![Entrance {
+                name: 1,
+                hardpoint: None,
+                params: EntranceParams {
+                    door: Some(LEFT),
+                    ..Default::default()
+                },
+            }],
+            doors: vec![Door {
+                name: LEFT,
+                kind: 0,
+                bone: 104,
+                axis: Vec3::Y,
+                open_angle: 1.0,
+                time_to_open: 0.5,
+                time_to_close: 0.5,
+                start_open: false,
+            }],
+            ..Default::default()
+        }));
+        let b = crate::boarding::Boarding::enter(0, None, Some(1));
+        let cos = |p: &Play| h.boarding_door(&p.game, &b).map(|(d, s)| s.cos(&d));
+        assert!(!h.torn_off(&p.game, &b));
+        assert_eq!(Step::enter(cos(&p)), Step::OpenToEnter);
+        assert_eq!(Step::exit(cos(&p)), Step::OpenToExit);
+        let v = &mut p.game.scene.vehicles[0];
+        let model = v.spec.damage.clone().unwrap();
+        (v.parts.as_mut().unwrap()).send(&model, 1, crate::scene::tests::HURT);
+        assert!(h.torn_off(&p.game, &b));
+        assert_eq!(Step::enter(cos(&p)), Step::Enter);
+        assert_eq!(Step::exit(cos(&p)), Step::Exit { door: false });
     }
 
     /// Scripts that end as `tankhijack` does (made up): thrown off, she is

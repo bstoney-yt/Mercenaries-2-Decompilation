@@ -1351,6 +1351,17 @@ impl Player {
         self.character.velocity = v;
         self.character.hold = dt;
         physics.move_character(&mut self.character, Vec3::ZERO, None, dt);
+        // A stagger can carry her over an edge. Her time off the ground
+        // runs on through it, so she is falling as it ends and may not
+        // fire ([`Self::lets_fire`]). From samples: `StaggerLong` leads on
+        // `Falling` to `InAir` `Fall`, neither of which allows weapons.
+        if d.stagger {
+            self.unsupported = if self.character.grounded {
+                0.0
+            } else {
+                self.unsupported + dt
+            };
+        }
         if d.time >= motion.1 {
             let moved = (self.character.position - d.start).with_y(0.0).length();
             eprintln!(
@@ -1600,6 +1611,43 @@ impl Player {
             .as_mut()
             .map(|(_, rig)| std::mem::take(&mut rig.posted))
             .unwrap_or_default()
+    }
+
+    /// Whether she is in a jump: its take-off, the air or its landing.
+    pub fn in_jump(&self) -> bool {
+        self.leap != Leap::No
+    }
+
+    /// Whether the action she is in lets her weapons fire: not a jump, a
+    /// fall or a landing. The one place it is decided; [`crate::combat`]
+    /// asks it once a step.
+    ///
+    /// From samples (the 360's own human state table): the third word is
+    /// `FALSE` in `JumpTakeoffMoving`, `JumpTakeoffStationary`, `Jump`,
+    /// `JumpLandMoving`, `JumpLandStationary`, `FallImpactLight` and
+    /// `FallImpactHeavy` (`Upright`), and in `Jump` and `Fall` (`InAir`),
+    /// as in the staggers. The two that do not move her play here as a
+    /// landing does; the long one a blast gives is
+    /// [`staggers_long`](Self::staggers_long)'s, which holds all her
+    /// weapons. It is `TRUE` in `ExitSwim`, which plays as a landing too.
+    /// What reads it is [`crate::combat::Trigger`]'s.
+    ///
+    /// Off a ledge the 360 is in `Fall` once her fall is faster than a
+    /// speed of the program's (0x820F9624, not read; 0x8217C4A8). Here it
+    /// is once she has been off the ground for the ledge's grace
+    /// ([`on_foot::LEDGE_GRACE`]; invented for this), so a step or a bump
+    /// does not break her fire. In a seat or in the water it is always
+    /// `true`: other handlers fire there, and what she may do in the water
+    /// is [`weapons_away`](Self::weapons_away)'s.
+    pub fn lets_fire(&self) -> bool {
+        if self.driving.is_some() || self.seated || self.swimming() {
+            return true;
+        }
+        match self.leap {
+            Leap::No => self.character.grounded || self.unsupported < on_foot::LEDGE_GRACE,
+            Leap::Land(_, clip) => Some(clip) == self.clips.swim_out,
+            Leap::Windup(..) | Leap::Air(_) => false,
+        }
     }
 
     /// Whether she is free to bash: not throwing, bashing or in a jump.
@@ -3302,7 +3350,25 @@ impl Player {
         self.driven.is_some_and(|d| d.stagger) || pending
     }
 
+    /// Whether a grenade (or a smoke) is being grabbed, held or thrown: the
+    /// jump button then does nothing, and is not kept for later.
+    ///
+    /// From samples (the 360's own human state table): `GrabGrenade`,
+    /// `HoldGrenade`, `ThrowGrenadeIdle` and `ThrowGrenadeRun`, `Upright`
+    /// and `Crouched`, have no transition for `JumpMoving` or
+    /// `JumpStationary`, the two messages the button posts (0x82434EC0 to
+    /// 0x82434EF8). `Upright`'s idle, reloads and jump landings have both;
+    /// no action of `Crouched` has either.
+    /// Inferred from that: no jump. It was not seen in the original.
+    fn grenade_keeps_her_down(&self) -> bool {
+        self.grabbing.is_some() || self.throwing.is_some()
+    }
+
     fn takes_off(&mut self, pressed: bool, bashing: bool) -> bool {
+        if self.grenade_keeps_her_down() {
+            self.jump_queued = false;
+            return false;
+        }
         if pressed && matches!(self.leap, Leap::Land(..)) {
             self.jump_queued = true;
         }
@@ -5335,6 +5401,42 @@ pub(crate) mod tests {
         assert!(p.human.is("Upright", "Jump"));
     }
 
+    /// The rows whose third word is `FALSE` hold her fire: the take-off,
+    /// the air, the landing and the fall. Climbing out of the water, a
+    /// seat and the water do not.
+    #[test]
+    fn a_jump_a_fall_and_a_landing_hold_her_fire() {
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.character.grounded = true;
+        assert!(p.lets_fire());
+        for leap in [
+            Leap::Windup(0.0, 7, 0.1),
+            Leap::Air(0.0),
+            Leap::Land(0.0, 3),
+        ] {
+            p.leap = leap;
+            assert!(!p.lets_fire(), "{leap:?}");
+        }
+        // Out of the water (`ExitSwim`).
+        p.clips.swim_out = Some(3);
+        assert!(p.lets_fire());
+        // Off a bump she fires on; off a ledge she falls.
+        p.leap = Leap::No;
+        p.character.grounded = false;
+        p.unsupported = on_foot::LEDGE_GRACE * 0.5;
+        assert!(p.lets_fire());
+        p.unsupported = on_foot::LEDGE_GRACE;
+        assert!(!p.lets_fire());
+        p.swim = Some(Swim {
+            since: 0.0,
+            stand: 1.8,
+        });
+        assert!(p.lets_fire());
+        p.swim = None;
+        p.driving = Some(0);
+        assert!(p.lets_fire());
+    }
+
     #[test]
     fn the_rise_starts_a_360_step_after_the_launch() {
         let mut rise = Some((0.0, 4, 5));
@@ -5900,6 +6002,23 @@ pub(crate) mod tests {
         assert!(in_the_air(true, step));
     }
 
+    /// With a grenade grabbed, held or thrown the jump button does nothing,
+    /// then or after; a press kept from a landing goes too.
+    #[test]
+    fn no_jump_with_a_grenade_in_hand() {
+        for (grabbing, throwing) in [(Some(0.1), None), (None, Some(0.1))] {
+            let mut p = Player::new(0.0, 0.0, 0.0, None);
+            p.character.grounded = true;
+            p.jump_queued = true;
+            (p.grabbing, p.throwing) = (grabbing, throwing);
+            assert_eq!(p.jump_step(true, false, 1.0, 0.02), (None, false));
+            assert_eq!(p.leap, Leap::No);
+            (p.grabbing, p.throwing) = (None, None);
+            assert!(!p.takes_off(false, false), "the press is not kept");
+            assert!(p.takes_off(true, false), "a new one jumps");
+        }
+    }
+
     #[test]
     fn a_spammed_jump_waits_for_the_last_landing() {
         let mut p = Player::new(0.0, 0.0, 0.0, None);
@@ -6050,10 +6169,9 @@ pub(crate) mod tests {
         assert!(!p.start_detonate());
     }
 
-    /// A grab's `createexplosiveprop` is 0.01 s in, before the first step
-    /// ends: met on that step, it puts the grenade in her hand.
-    #[test]
-    fn a_grabs_first_event_is_met_on_its_first_step() {
+    /// Gives her a body with a grab clip, half a second long, that puts the
+    /// grenade in her hand on its first step, and a hold clip.
+    pub(crate) fn give_grab(p: &mut Player) {
         use m2_assets::animation::{Clip, Event};
         let mut rig = crate::npc::tests::rig();
         let skeleton = m2_engine::Skeleton {
@@ -6082,9 +6200,6 @@ pub(crate) mod tests {
             clip(3, "hold", 0.4),
         ]);
         rig.skeleton = std::sync::Arc::new(skeleton);
-        let physics = ground();
-        let dt = 1.0 / 60.0;
-        let mut p = Player::new(0.0, 0.0, 0.0, None);
         p.model = Some((crate::npc::tests::empty_model(), rig));
         p.moves = crate::held::tests::moves();
         p.moves.grab_layers = Some(std::sync::Arc::new(
@@ -6092,6 +6207,16 @@ pub(crate) mod tests {
         ));
         p.moves.held[0].grab = [Some(1), None];
         p.moves.held[0].hold = [Some(2), None];
+    }
+
+    /// A grab's `createexplosiveprop` is 0.01 s in, before the first step
+    /// ends: met on that step, it puts the grenade in her hand.
+    #[test]
+    fn a_grabs_first_event_is_met_on_its_first_step() {
+        let physics = ground();
+        let dt = 1.0 / 60.0;
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        give_grab(&mut p);
         for _ in 0..usize::from(SETTLED) + 1 {
             p.update(&physics, Intent::default(), dt);
         }

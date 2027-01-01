@@ -974,6 +974,8 @@ pub struct Mission {
     host: ScriptHost,
     events: Events,
     world: Shared,
+    /// The PDA stops the game's time ([`Self::set_pda_paused`]).
+    pda_paused: bool,
     layers: BTreeMap<String, Vec<Entity>>,
     /// The regions of the static world (`layers_static`: the place names
     /// `poi_*`, the atmosphere's `rgn_atmo_*`), as opposed to a state
@@ -1173,6 +1175,7 @@ impl Mission {
             waiting_since: None,
             gates_by: BTreeMap::new(),
             streaming: None,
+            pda_paused: false,
             log,
             outbox: Vec::new(),
             flown: false,
@@ -1590,17 +1593,41 @@ impl Mission {
         self.events.set_game_paused(paused);
     }
 
+    /// Whether the PDA is open and has stopped the game's time from the
+    /// next [`Self::tick`] on. From the 360 code: the `PDA` state's enter
+    /// (0x82213070) sets the flag the streaming wait sets (0x83133EEB) and
+    /// its exit (0x822130A8) clears it, so the frame clock (0x82217EB0)
+    /// gives the game no time: its timers and clocks stand. The real clock
+    /// (0x82B7C730) runs on, and with it the interface, the posted events
+    /// and the scripts that wait on them.
+    pub fn set_pda_paused(&mut self, paused: bool) {
+        if std::mem::replace(&mut self.pda_paused, paused) != paused {
+            self.set_game_paused(paused);
+            self.world.borrow_mut().vo.hold(paused);
+        }
+    }
+
     /// Advances game time by `dt` seconds: fires the events that are due
     /// and carries out what their callbacks asked for.
     pub fn tick(&mut self, dt: f64) {
         let mut lap = crate::tick_phases::Lap::start();
         self.now += dt;
         let now = self.now;
-        let game_dt = if self.world_stopped() { 0.0 } else { dt };
+        let game_dt = if self.world_stopped() || self.pda_paused {
+            0.0
+        } else {
+            dt
+        };
+        // What the world does by itself, which the streaming wait leaves
+        // running here.
+        let world_dt = if self.pda_paused { 0.0 } else { dt };
         self.join_player();
         {
             let mut w = self.world.borrow_mut();
-            w.honk_heard = (w.honk_heard - dt as f32).max(0.0);
+            if self.pda_paused {
+                w.vo.wait(dt);
+            }
+            w.honk_heard = (w.honk_heard - world_dt as f32).max(0.0);
             w.pursuit.clock.step(game_dt as f32);
             // No time scale yet: game and real time run together, but for
             // the streaming wait, when game time stands.
@@ -1615,7 +1642,7 @@ impl Mission {
             let aware = w.music.aware;
             if let Some(c) = w
                 .music
-                .update(dt as f32, decay, aware, clocks, force, || draw)
+                .update(world_dt as f32, decay, aware, clocks, force, || draw)
             {
                 w.commands.push(c);
             }
@@ -1662,20 +1689,22 @@ impl Mission {
             let mut w = self.world.borrow_mut();
             w.update_hibernation();
             lap.mark("lua: hibernation");
-            w.tick_raw_clips(dt as f32);
-            w.tick_fades(dt as f32);
+            w.tick_raw_clips(world_dt as f32);
+            w.tick_fades(world_dt as f32);
             scripted = (
                 std::mem::take(&mut w.script_spawns),
                 std::mem::take(&mut w.script_removals),
             );
             let mut waves = std::mem::take(&mut w.heli_waves);
-            waves.update(dt as f32, &mut *w);
+            waves.update(world_dt as f32, &mut *w);
             w.heli_waves = waves;
             // The 360 ticks skirmishes from its road population update
             // (0x822639A0); here, with the scripts' world each tick.
-            let mut skirmishes = std::mem::take(&mut w.skirmishes);
-            skirmishes.tick(&mut *w);
-            w.skirmishes = skirmishes;
+            if !self.pda_paused {
+                let mut skirmishes = std::mem::take(&mut w.skirmishes);
+                skirmishes.tick(&mut *w);
+                w.skirmishes = skirmishes;
+            }
         }
         // The object scripts of what the scripts spawned and removed
         // since the last tick ([`OBJECT_SCRIPTS`]).
@@ -2915,9 +2944,12 @@ impl Mission {
         }
     }
 
-    /// The player died and is back on her feet: the hero module's
-    /// `OnDeath` sets its survival system up again once she is healthy.
-    pub fn player_died(&mut self) {
+    /// The player died: the hero module's `OnDeath`, as the engine calls
+    /// it of any object's script ([`crate::object_hooks`]). From the 360's
+    /// script (51728909): it ends her survival mode's red and heartbeat at
+    /// once, and sets its survival system up again as her health is next
+    /// over 5.
+    fn hero_died(&mut self) {
         self.log.push(format!("  t={:.1} player died", self.now));
         if let Err(e) = self.run("Hero.OnDeath(Player.GetCharacter(1))", "hero died") {
             self.log
@@ -3012,6 +3044,12 @@ impl Mission {
     /// runs ([`OBJECT_SCRIPTS`]) and the script has that hook
     /// ([`crate::object_hooks`]). A failure is logged.
     fn object_hook(&mut self, guid: u32, hook: &str, args: Vec<mlua::Value>) {
+        // Her own script is not in a record here: it is run by name, as
+        // her `OnActivate` is ([`HERO_ACTIVATE`]).
+        if guid == PLAYER && hook == ON_DEATH {
+            self.hero_died();
+            return;
+        }
         // A layer's entity has its record; one spawned in play has its
         // template's (noted as it was spawned, with the data its
         // template's record gives).
@@ -3158,10 +3196,31 @@ return true
         }
     }
 
-    /// The score changed under the HUD's scripts (the pause menu's
-    /// music): see [`crate::music::Music::heard`].
-    pub fn music_heard(&mut self, cue: Option<String>) {
-        self.world.borrow_mut().music.heard(cue);
+    /// The piece the score plays now ([`crate::music::Music::playing`]).
+    pub fn music_playing(&self) -> Option<String> {
+        self.world.borrow().music.playing().map(str::to_owned)
+    }
+
+    /// The score goes to the radios' own state as one begins
+    /// ([`crate::music::Music::enter_source`]); false when there is none.
+    pub fn enter_source_music(&self) -> bool {
+        let mut w = self.world.borrow_mut();
+        let source = w.misc.source_music;
+        source.is_some_and(|s| w.music.enter_source(s))
+    }
+
+    /// Whether the score is in the radios' own state.
+    pub fn in_source_music(&self) -> bool {
+        let w = self.world.borrow();
+        w.misc.source_music == Some(m2_assets::name_hash(w.music.state()))
+    }
+
+    /// Whether the score may move by itself (`Sound.SetDynamicMusic`), and
+    /// whether its action level stands as it is
+    /// (`Sound.LockActionLevelMusic`).
+    pub fn music_moves(&self) -> (bool, bool) {
+        let w = self.world.borrow();
+        (!w.music.fixed, w.music.action_locked)
     }
 
     /// The faction the score plays now (`freeplay_city`, `pmc`, ...).
@@ -4665,6 +4724,81 @@ mod tests {
             m.tick(1.0 / 60.0);
         }
         assert_eq!(fired(&m), (1, 1));
+    }
+
+    // 0x83133EEB, set as the PDA opens too (0x82213070).
+    #[test]
+    fn game_time_stands_while_the_pda_is_open() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.lua()
+            .load(
+                "game, real = 0, 0 \
+                 Event.Create(Event.TimerRelative, { 0.5 }, function() game = game + 1 end) \
+                 Event.Create(Event.TimerRelative, { 0.5, true }, function() real = real + 1 end)",
+            )
+            .exec()
+            .unwrap();
+        for (open, fired) in [(true, (0, 1)), (false, (1, 1))] {
+            m.set_pda_paused(open);
+            for _ in 0..60 {
+                m.tick(1.0 / 60.0);
+            }
+            let g = m.lua().globals();
+            let now: (i32, i32) = (g.get("game").unwrap(), g.get("real").unwrap());
+            assert_eq!(now, fired, "open: {open}");
+        }
+    }
+
+    /// What the world does by itself stands with the PDA open: her honk
+    /// heard, a fade, a clip and a skirmish; and a line being said waits.
+    #[test]
+    fn the_worlds_own_clocks_stand_while_the_pda_is_open() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.run(
+            r#"VO.Cue(0, "A", function(state) said = state end, {}, 1, true)"#,
+            "test",
+        )
+        .unwrap();
+        let line = m
+            .take_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                Command::Say { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        m.line_length(line, 2.0);
+        m.tick(0.5);
+        {
+            let mut w = m.world().borrow_mut();
+            w.honk_heard = 1.0;
+            w.fades.insert(0xF0, (1.0, false));
+            w.raw_clips.insert(0xF1, Some(1.0));
+            // Alone and with no object, it ends at its first tick.
+            w.skirmishes.points.push(crate::skirmish::Point {
+                object: 0xF2,
+                at: [0.0; 3],
+                formation: 1,
+                faction: 0,
+                spawned: false,
+                squad: Vec::new(),
+            });
+            w.skirmishes.fighting.push(0);
+        }
+        let run = |m: &mut Mission| {
+            for _ in 0..30 {
+                m.tick(0.1);
+            }
+            let said = m.lua().globals().contains_key("said").unwrap();
+            let w = m.world().borrow();
+            let clip = w.raw_clips[&0xF1].unwrap();
+            let fade = w.fades.contains_key(&0xF0);
+            (w.honk_heard, fade, clip == 1.0, w.skirmishes.ended, said)
+        };
+        m.set_pda_paused(true);
+        assert_eq!(run(&mut m), (1.0, true, true, 0, false));
+        m.set_pda_paused(false);
+        assert_eq!(run(&mut m), (0.0, false, false, 1, true));
     }
 
     // Solano's hijack (PmcCon004): the button that answered one prompt is

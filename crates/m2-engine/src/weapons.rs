@@ -26,8 +26,9 @@
 //! A vehicle's `PhysicalLink`s mount weapon templates at hardpoints under
 //! link names; each seat's template has a `ControllerWeapon` per weapon
 //! its rider fires (the link name, and its `Priority`: 0 the first), and
-//! the vehicle's `WeaponCoupling`s chain link names that fire in turn
-//! (a helicopter's rocket pods, one hardpoint after the next).
+//! the vehicle's `WeaponCoupling`s chain link names that fire in turn (a
+//! helicopter's rocket pods, one hardpoint after the next) or together (a
+//! pair of machine guns), by their `Type` ([`Coupling`]).
 
 use std::collections::HashMap;
 
@@ -98,7 +99,7 @@ const PICKUP_REFILL: u32 = 0xc867_d0d0;
 const PICKUP_AMOUNT: u32 = 0xa06b_3faa;
 /// `ControllerWeapon`'s link name (name unknown).
 const SEAT_WEAPON: u32 = 0x31e1_a9b0;
-/// `WeaponCoupling`'s link names: fired, then the one that fires next.
+/// `WeaponCoupling`'s link names: a weapon's, then the next one's.
 const COUPLE_FROM: u32 = 0x96a0_4514;
 const COUPLE_TO: u32 = 0xadfb_c57f;
 /// `Stimulus`' first field: a planted mine's reach, metres (the planted
@@ -1437,12 +1438,37 @@ pub struct Mount {
     pub hardpoint: u32,
 }
 
+/// A `WeaponCoupling` record (schema 0x823F1418): the weapon of link
+/// `next` is fired with that of link `link`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Coupling {
+    pub link: u32,
+    pub next: u32,
+    /// Its `Type` is 1: the chain it starts fires one weapon a shot, each
+    /// in its turn. Else every weapon of it fires at each shot
+    /// ([`mounted`]).
+    pub in_turn: bool,
+}
+
+/// Template `id`'s records in the `WeaponCoupling` table.
+fn couplings_of(table: &Table, id: u32) -> Vec<Coupling> {
+    (table.of_template(id).iter())
+        .filter_map(|r| {
+            Some(Coupling {
+                link: table.word(r, COUPLE_FROM)?,
+                next: table.word(r, COUPLE_TO)?,
+                in_turn: table.word(r, name_hash("Type")) == Some(1),
+            })
+        })
+        .collect()
+}
+
 /// What a vehicle fights with.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Armament {
     pub mounts: Vec<Mount>,
-    /// Link names that fire in turn: (fired, next).
-    pub couplings: Vec<(u32, u32)>,
+    /// Which link names fire with which, in turn or together.
+    pub couplings: Vec<Coupling>,
     /// Per seat (its `SeatLink` name hash: `seat_driver`): the link names
     /// its rider fires, first the `Priority` 0 one.
     pub seats: Vec<(u32, Vec<u32>)>,
@@ -1457,12 +1483,20 @@ impl Armament {
             .map_or(&[], |(_, l)| l.as_slice())
     }
 
-    /// The mounts fired as link `link`, in turn: it, then those its
-    /// couplings chain after it, each once.
+    /// Whether the weapons coupled to link `link`'s fire in turn: the
+    /// chain's first record says it for all of it (0x823FA280). True too
+    /// for a weapon coupled to none.
+    pub fn in_turn(&self, link: u32) -> bool {
+        let first = self.couplings.iter().find(|c| c.link == link);
+        first.is_none_or(|c| c.in_turn)
+    }
+
+    /// The mounts fired as link `link`: it, then those its couplings chain
+    /// after it, each once.
     pub fn group(&self, link: u32) -> Vec<Mount> {
         let mut names = vec![link];
         let mut at = link;
-        while let Some(&(_, next)) = self.couplings.iter().find(|(from, _)| *from == at) {
+        while let Some(&Coupling { next, .. }) = self.couplings.iter().find(|c| c.link == at) {
             if names.contains(&next) {
                 break;
             }
@@ -1496,25 +1530,47 @@ pub struct Mounted {
     pub nodes: Vec<Option<usize>>,
 }
 
+impl Mounted {
+    /// Seconds between its shots: its weapon's own ([`WeaponSpec::gap`])
+    /// shared out among the hardpoints that take turns, so two pods fire
+    /// twice as fast as one. From the 360 code: a chain's
+    /// `RuntimeAlternatingFire` counts its weapons (0x823FA280), and after
+    /// each shot waits the weapon's time between shots over that count
+    /// (`Gun_ShotLoop` 0x82283A10).
+    pub fn gap(&self) -> f32 {
+        self.weapon.gap() / self.nodes.len().max(1) as f32
+    }
+}
+
 /// What armament `arm` has each seat fire, on a model whose nodes' names
 /// hash to `nodes`.
+///
+/// Weapons coupled to fire in turn are one entry with a node each. Those
+/// coupled to fire together are an entry each, of the same seat and
+/// priority, all fired at a pull. From the 360 code: each is a weapon of
+/// its own, with its own clip and wait, and has the next one of its chain
+/// (the runtime weapon's +0x64, from 0x823F8D90) fire as it does
+/// (`Gun_ShotLoop` 0x82283A10).
 pub fn mounted(arm: &Armament, arms: &Arms, nodes: &[u32]) -> Vec<Mounted> {
     let mut out = Vec::new();
     for (seat, links) in &arm.seats {
         for (priority, &link) in links.iter().enumerate() {
             let group = arm.group(link);
-            let Some(weapon) = group.first().and_then(|m| arms.weapons.get(&m.weapon)) else {
-                continue;
-            };
-            out.push(Mounted {
-                seat: *seat,
-                priority,
-                weapon: weapon.clone(),
-                nodes: group
-                    .iter()
-                    .map(|m| nodes.iter().position(|&h| h == m.hardpoint))
-                    .collect(),
-            });
+            let at_once = if arm.in_turn(link) { group.len() } else { 1 };
+            for mounts in group.chunks(at_once.max(1)) {
+                let Some(weapon) = arms.weapons.get(&mounts[0].weapon) else {
+                    continue;
+                };
+                out.push(Mounted {
+                    seat: *seat,
+                    priority,
+                    weapon: weapon.clone(),
+                    nodes: mounts
+                        .iter()
+                        .map(|m| nodes.iter().position(|&h| h == m.hardpoint))
+                        .collect(),
+                });
+            }
         }
     }
     out
@@ -2015,16 +2071,7 @@ pub fn read(db: &Layer<'_>) -> Arms {
             if mounts.is_empty() {
                 return None;
             }
-            let couplings = couplings
-                .of_template(id)
-                .iter()
-                .filter_map(|r| {
-                    Some((
-                        couplings.word(r, COUPLE_FROM)?,
-                        couplings.word(r, COUPLE_TO)?,
-                    ))
-                })
-                .collect();
+            let couplings = couplings_of(&couplings, id);
             let mut seats: Vec<(u32, Vec<u32>)> = Vec::new();
             for r in seat_links.of_template(id) {
                 let (Some(seat), Some(name)) = (
@@ -2748,6 +2795,49 @@ mod tests {
         assert_eq!(minigun.rounds(60.0 / 900.0, false), 46);
     }
 
+    fn couple(link: u32, next: u32) -> Coupling {
+        Coupling {
+            link,
+            next,
+            in_turn: true,
+        }
+    }
+
+    // The record as the 360 reads it (0x823F1418): two link names and the
+    // enum of `LinkedFire` 0 and `AlternateFire` 1 (0x82283A10).
+    #[test]
+    fn a_coupling_record_says_whether_its_weapons_take_turns() {
+        use m2_assets::layer::{Component, Field};
+        let fields = ["PrimaryWeaponName", "SlaveWeaponName", "Type"];
+        let words = [1u32, 9, 1, 2, 1, 1, 9, 3, 4, 0];
+        let data: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let c = Component {
+            name: "WeaponCoupling",
+            hash: name_hash("WeaponCoupling"),
+            version: 1,
+            count: 2,
+            flags: 0,
+            record_size: 12,
+            fields: (fields.iter().enumerate())
+                .map(|(i, name)| Field {
+                    ty: 5,
+                    name_hash: name_hash(name),
+                    unk_0x08: 0,
+                    offset: 4 * i as u16,
+                    bit_shift: 0,
+                    bit_width: 0,
+                })
+                .collect(),
+            data: &data,
+            grouped: true,
+        };
+        let linked = Coupling {
+            in_turn: false,
+            ..couple(3, 4)
+        };
+        assert_eq!(couplings_of(&Table::of(&c), 9), [couple(1, 2), linked]);
+    }
+
     // A rocket pod chain: each pod once, in the coupling's order.
     #[test]
     fn coupled_mounts_fire_in_turn() {
@@ -2758,7 +2848,7 @@ mod tests {
         };
         let a = Armament {
             mounts: vec![m(1, 10), m(2, 20), m(3, 30), m(1, 10), m(9, 90)],
-            couplings: vec![(1, 2), (2, 3), (3, 1)],
+            couplings: vec![couple(1, 2), couple(2, 3), couple(3, 1)],
             seats: vec![(5, vec![1, 9])],
         };
         let g: Vec<u32> = a.group(1).iter().map(|m| m.hardpoint).collect();
@@ -2801,8 +2891,22 @@ mod tests {
         assert_eq!((m[0].seat, m[0].priority), (5, 0));
         assert_eq!(m[0].nodes, vec![Some(2), None, Some(0)]);
         assert_eq!(m[1].nodes, vec![None]);
-        // Three pods of 8 fired in turn hold 24 rounds between them.
+        // Three pods of 8 fired in turn hold 24 rounds between them, and
+        // fire three times as fast as one, 0.5 s between its own shots
+        // (0x823FA280, 0x82283A10).
         assert_eq!(AiClip::size(&m[0]), 24);
+        assert!((m[0].gap() - 0.5 / 3.0).abs() < 1e-6);
+        assert_eq!(m[1].gap(), 0.5);
+        // The same three coupled to fire together (the first record's
+        // `Type` says it): a weapon each, its own clip at its own rate.
+        let mut together = a.clone();
+        together.couplings[0].in_turn = false;
+        let m = mounted(&together, &arms, &[30, 99, 10]);
+        let seats: Vec<_> = m.iter().map(|m| (m.seat, m.priority)).collect();
+        assert_eq!(seats, [(5, 0), (5, 0), (5, 0), (5, 1)]);
+        let nodes: Vec<_> = m.iter().map(|m| m.nodes.as_slice()).collect();
+        assert_eq!(nodes, [[Some(2)], [None], [Some(0)], [None]]);
+        assert!(m.iter().all(|m| AiClip::size(m) == 8 && m.gap() == 0.5));
     }
 
     #[test]
