@@ -257,6 +257,29 @@ pub fn split_script_seats(
     (ours, scripts.into_iter().flatten().collect())
 }
 
+/// Whether getting into `ride` by `entrance` as `b`, she opens a door and
+/// pulls out who sits behind it: her own `Hijack` line is then due
+/// ([`crate::game::Game::car_remark_due`]). Asked before the seat is
+/// emptied.
+///
+/// From the 360 code (0x8229F440): with a rider in the seat the entrance
+/// gives her, she opens the entrance's `DoorName` if the vehicle has such a
+/// `Door` that is not open or gone (0x8229DD28), and only then speaks;
+/// with no door in the way (a motorbike) the rider is pulled off at once
+/// (0x822A3490) and he alone speaks. Those who get out of other seats
+/// by themselves don't count. Not ported: a door already open or gone.
+/// Inferred: without seat data, a driver put out counts.
+pub fn taken_through_door(ride: Ride<'_>, entrance: Option<u32>, b: &Boarding) -> bool {
+    let (Some(e), Some(s)) = (entrance, ride.seating) else {
+        return b.out.contains(&None)
+            && (ride.crew.iter()).any(|(seat, _)| seat.to_ascii_lowercase().contains("driver"));
+    };
+    let first = b.slid_from.or(b.seat);
+    let taken = b.out.contains(&first) && first.is_some_and(|f| ride.rider(f).is_some());
+    let door = s.entrance(e).and_then(|e| e.params.door);
+    taken && door.is_some_and(|name| s.doors.iter().any(|d| d.name == name))
+}
+
 /// Whether getting into `ride` by `entrance` only puts her aboard: the
 /// entrance's `EntranceParameters` `bBoarding` (bit 30 of the record's
 /// +0x18 flags, read at 0x823F1CA0). From the 360 code: once she is
@@ -508,6 +531,43 @@ mod tests {
         assert_eq!(b.seat, Some(name_hash("seat_driver")));
         assert_eq!(b.out, [Some(name_hash("seat_driver"))]);
         assert_eq!(b.slid_from, None);
+    }
+
+    // 0x8229F440, 0x8229DD28: her own line comes of a door she opens on
+    // someone; not of an empty seat, nor of a seat with no door.
+    #[test]
+    fn she_speaks_of_a_ride_taken_only_through_a_door_with_someone_behind() {
+        let mut s = m151();
+        let foe = crew(&[("seat_driver", "VZ Soldier")]);
+        let taken = |s: &VehicleSeats, riders: &[(String, String)], e: &str| {
+            let b = enter(s, riders, e).unwrap();
+            let ride = Ride {
+                seating: Some(s),
+                crew: riders,
+            };
+            taken_through_door(ride, Some(name_hash(e)), &b)
+        };
+        // No door, as on a motorbike.
+        assert!(!taken(&s, &foe, "entrance_driver"));
+        for e in &mut s.entrances {
+            e.params.door = Some(7);
+        }
+        // The entrance names one the vehicle doesn't have.
+        assert!(!taken(&s, &foe, "entrance_driver"));
+        s.doors.push(m2_engine::vehicle_door::Door {
+            name: 7,
+            kind: 0,
+            bone: 1,
+            axis: m2_math::glam::Vec3::Y,
+            open_angle: 1.0,
+            time_to_open: 0.3,
+            time_to_close: 0.3,
+            start_open: false,
+        });
+        assert!(taken(&s, &foe, "entrance_driver"));
+        assert!(!taken(&s, &[], "entrance_driver"), "empty");
+        // Into the empty seat beside him: he is put out as she slides over.
+        assert!(!taken(&s, &foe, "entrance_front_right"));
     }
 
     // 0x822D8F10: a passenger or gunner with a hostile boarder takes the

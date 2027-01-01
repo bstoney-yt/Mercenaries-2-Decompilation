@@ -2150,8 +2150,8 @@ pub struct ParkedVehicle {
     pub mg_fired: u32,
     /// Rounds her own fire has taken from each of its other mounted
     /// guns' clips ([`Self::take_round`]): weapon template, the nodes it
-    /// fires from, rounds.
-    pub mount_fired: Vec<(u32, Vec<Option<usize>>, u32)>,
+    /// fires from, its twin number ([`Self::coupled`]), rounds.
+    pub mount_fired: Vec<(u32, Vec<Option<usize>>, usize, u32)>,
     /// Damage it has taken, of its [`most_health`](Self::most_health).
     pub damage: f32,
     /// Damage taken since its AI driver last read it, as a share of its
@@ -2580,6 +2580,20 @@ impl ParkedVehicle {
         }
     }
 
+    /// Which of the nodes its lamps hang on are broken
+    /// ([`m2_engine::vehicle_lamps::broken`]).
+    fn broken_lamps(&self) -> Vec<u16> {
+        let (Some(dm), Some(p)) = (self.spec.damage.as_deref(), self.parts.as_ref()) else {
+            return Vec::new();
+        };
+        if p.untouched() {
+            return Vec::new();
+        }
+        (self.model.lamps_on())
+            .filter(|&n| m2_engine::vehicle_lamps::broken(dm, p, n))
+            .collect()
+    }
+
     /// Throws off the parts its state machine let go since last asked,
     /// from where it stands (`body`).
     pub fn throw_loose(&mut self, body: Mat4) {
@@ -2661,57 +2675,75 @@ impl ParkedVehicle {
         }
     }
 
-    /// The rounds left in mounted weapon `m`: of the clips of every
+    /// Whether mounted weapon `m`, number `twin` of those like it, is the
+    /// very gun [`Self::machine_gun`] counts: the same template at the same
+    /// nodes. One of its template elsewhere, or the next of a linked pair,
+    /// is a weapon object of its own on the 360, made with a clip of its own
+    /// (0x823F8D90).
+    fn is_machine_gun(&self, m: &m2_engine::weapons::Mounted, twin: usize) -> bool {
+        let round = m2_engine::weapons::Flight::Round;
+        let mut mounts = self.spec.armed.iter();
+        twin == 0
+            && self.machine_gun().is_some()
+            && mounts
+                .find(|o| o.weapon.flight() == round)
+                .is_some_and(|o| o.weapon.template == m.weapon.template && o.nodes == m.nodes)
+    }
+
+    /// The rounds left in mounted weapon `m`, number `twin` of those like it
+    /// ([`Self::coupled`]; 0 for one coupled to none like it): of the clips of every
     /// hardpoint it fires from ([`m2_engine::weapons::AiClip::size`]), as
     /// each is a weapon object of its own on the 360 and the HUD adds them
     /// up (0x8234D030). `None` for one without a clip
     /// ([`m2_engine::weapons::counts_rounds`]). The gun the driver's switch
     /// fires beside a tank's cannon is one weapon with one clip whichever
     /// seat fires it (on the 360 it is one linked object), so it shares
-    /// [`Self::machine_gun`]'s count.
-    pub fn rounds_of(&self, m: &m2_engine::weapons::Mounted) -> Option<u32> {
+    /// [`Self::machine_gun`]'s count ([`Self::is_machine_gun`]).
+    pub fn rounds_of(&self, m: &m2_engine::weapons::Mounted, twin: usize) -> Option<u32> {
         let w = &m.weapon;
         if !m2_engine::weapons::counts_rounds(w) {
             return None;
         }
-        if let Some((mg, left)) = self.machine_gun()
-            && mg.template == w.template
+        if let Some((_, left)) = self.machine_gun()
+            && self.is_machine_gun(m, twin)
         {
             return Some(left);
         }
         let fired = (self.mount_fired.iter())
-            .find(|(t, nodes, _)| *t == w.template && *nodes == m.nodes)
-            .map_or(0, |(_, _, n)| *n);
+            .find(|(t, nodes, k, _)| *t == w.template && *nodes == m.nodes && *k == twin)
+            .map_or(0, |(.., n)| *n);
         Some(m2_engine::weapons::AiClip::size(m).saturating_sub(fired))
     }
 
-    /// Takes one round from mounted weapon `m` for a shot of hers: false
+    /// Takes one round from mounted weapon `m` (number `twin` of those like
+    /// it: [`Self::rounds_of`]) for a shot of hers: false
     /// when it has none left (it doesn't fire). A weapon whose rounds
     /// aren't counted always fires.
     ///
     /// From the 360 code: `Gun_ShotLoop` (0x82283A10) fires only while
     /// the clip holds a round and takes one a shot, for vehicle guns and
     /// launchers as for hers.
-    pub fn take_round(&mut self, m: &m2_engine::weapons::Mounted) -> bool {
-        match self.rounds_of(m) {
+    pub fn take_round(&mut self, m: &m2_engine::weapons::Mounted, twin: usize) -> bool {
+        match self.rounds_of(m, twin) {
             None => return true,
             Some(0) => return false,
             Some(_) => {}
         }
         let template = m.weapon.template;
-        if (self.machine_gun()).is_some_and(|(mg, _)| mg.template == template) {
+        if self.is_machine_gun(m, twin) {
             self.mg_fired += 1;
-        } else if let Some((_, _, n)) =
-            (self.mount_fired.iter_mut()).find(|(t, nodes, _)| *t == template && *nodes == m.nodes)
+        } else if let Some((.., n)) = (self.mount_fired.iter_mut())
+            .find(|(t, nodes, k, _)| *t == template && *nodes == m.nodes && *k == twin)
         {
             *n += 1;
         } else {
-            self.mount_fired.push((template, m.nodes.clone(), 1));
+            self.mount_fired.push((template, m.nodes.clone(), twin, 1));
         }
         true
     }
 
-    /// Reloads mounted weapon `m`, every hardpoint of it: only for a user
+    /// Reloads mounted weapon `m` (number `twin` of those like it), every
+    /// hardpoint of it: only for a user
     /// whose ammunition is endless.
     ///
     /// From the 360 code: a mounted weapon starts with a full clip and no
@@ -2719,12 +2751,13 @@ impl ParkedVehicle {
     /// once and with those coupled to it (0x822853F8), only if its
     /// `MaxAmmoReserve` is -1 or its user is in the endless set 0x83657F28
     /// (0x8227F600). From samples: no vehicle's weapon has the -1.
-    pub fn reload_mount(&mut self, m: &m2_engine::weapons::Mounted) {
+    pub fn reload_mount(&mut self, m: &m2_engine::weapons::Mounted, twin: usize) {
         let template = m.weapon.template;
-        if (self.machine_gun()).is_some_and(|(mg, _)| mg.template == template) {
+        if self.is_machine_gun(m, twin) {
             self.mg_fired = 0;
         }
-        (self.mount_fired).retain(|(t, nodes, _)| *t != template || *nodes != m.nodes);
+        (self.mount_fired)
+            .retain(|(t, nodes, k, _)| *t != template || *nodes != m.nodes || *k != twin);
     }
 
     /// An ammunition pickup's rearm: every gun of the vehicle full again,
@@ -2751,6 +2784,24 @@ impl ParkedVehicle {
         }
     }
 
+    /// Whether whoever rides armed seat `seat` ([`crate::combat::armed_seats`]'
+    /// index) has a weapon to fire: the seat's own, or a tank driver's
+    /// cannon. Not the driver of a jeep whose gun is its gunner's. A
+    /// vehicle whose templates link no weapon but which has a main gun
+    /// leaves that to its driver (the port's stand-in).
+    ///
+    /// From the 360 code: in a seat only the weapon the seat names counts,
+    /// for the HUD and the trigger alike (`Inventory_GetVehicleWeapon`
+    /// 0x8228EAE8, 0x8242E7A0). From the 360's templates: a gun jeep's
+    /// driver's seat names none, its gunner's does.
+    pub fn seat_fires(&self, seat: usize) -> bool {
+        if seat == 0 && (self.spec.cannon() || self.spec.armed.is_empty()) {
+            return self.spec.has_gun();
+        }
+        let name = crate::combat::armed_seats(self).get(seat).copied();
+        name.is_some_and(|name| self.spec.armed.iter().any(|m| m.seat == name))
+    }
+
     /// The weapon of hers in armed seat `seat` ([`crate::combat::armed_seats`]'
     /// index) that the HUD counts, the one the switch at `switch` picks
     /// ([`Self::switched_gun`]); with its rounds left and clip size. `None` for a tank
@@ -2769,7 +2820,39 @@ impl ParkedVehicle {
             return None;
         }
         let m = self.seat_mount(seat, switch)?;
-        Some((&m.weapon, self.rounds_of(m)?))
+        Some((&m.weapon, self.coupled_rounds(m)?))
+    }
+
+    /// The weapons of seat `seat` (its name) and `priority`, all fired at a
+    /// pull ([`m2_engine::weapons::mounted`]), each with its twin number:
+    /// how many before it are the same weapon at the same nodes. Two whose
+    /// hardpoints the model lacks are told apart only by that, and each has
+    /// a clip of its own.
+    pub fn coupled(
+        &self,
+        seat: u32,
+        priority: usize,
+    ) -> Vec<(&m2_engine::weapons::Mounted, usize)> {
+        let mut out: Vec<(&m2_engine::weapons::Mounted, usize)> = Vec::new();
+        for m in &self.spec.armed {
+            if m.seat == seat && m.priority == priority {
+                let like = |o: &m2_engine::weapons::Mounted| {
+                    o.weapon.template == m.weapon.template && o.nodes == m.nodes
+                };
+                let twin = out.iter().filter(|(o, _)| like(o)).count();
+                out.push((m, twin));
+            }
+        }
+        out
+    }
+
+    /// The rounds left in mounted weapon `m` and those coupled to fire
+    /// together with it, added up as the HUD does (0x8234D030); `None` for
+    /// one whose rounds aren't counted ([`Self::rounds_of`]).
+    pub fn coupled_rounds(&self, m: &m2_engine::weapons::Mounted) -> Option<u32> {
+        (self.coupled(m.seat, m.priority).into_iter())
+            .map(|(o, twin)| self.rounds_of(o, twin))
+            .sum()
     }
 
     /// The weapon armed seat `seat` fires with the switch at `switch`,
@@ -3199,7 +3282,7 @@ impl Scene {
                 + vec(&v.aims)
                 + v.fake_wheels.as_ref().map_or(0, vec)
                 + vec(&v.mount_fired)
-                + v.mount_fired.iter().map(|(_, n, _)| vec(n)).sum::<u64>()
+                + v.mount_fired.iter().map(|(_, n, ..)| vec(n)).sum::<u64>()
                 + vec(&v.loose)
                 + v.loose.iter().map(|l| vec(&l.hidden)).sum::<u64>();
         }
@@ -5160,6 +5243,20 @@ impl Scene {
                     (Some(p), Some(dm)) if !p.untouched() => Some(p.hidden(dm)),
                     _ => None,
                 };
+                let broken = v.broken_lamps();
+                if broken != v.model.broken_lamps {
+                    let names: Vec<u32> = (broken.iter())
+                        .filter(|n| !v.model.broken_lamps.contains(n))
+                        .filter_map(|&n| v.spec.node_names.get(usize::from(n)).copied())
+                        .collect();
+                    if !names.is_empty() {
+                        eprintln!(
+                            "lamps: {} of vehicle {i} broken, dark from now on: {names:08x?}",
+                            v.spec.label
+                        );
+                    }
+                    v.model.broken_lamps = broken;
+                }
                 queue.moved(true);
                 for l in &v.loose {
                     v.model.draw_hiding(queue, l.world(), &l.hidden);
@@ -6134,6 +6231,80 @@ pub(crate) mod tests {
         assert!(!v.engine_on(true));
         let crewed = parked(Some(1), None);
         assert!(crewed.engine_on(false));
+    }
+
+    /// The message that hurts [`car_in_parts`]' parts.
+    pub(crate) const HURT: u32 = 0x11;
+
+    /// Gives `v` two parts: a rear quarter (node 1; its panel 2 holds the
+    /// lamp 3), which [`HURT`] dents, and a door (its bone 4, as the 360's
+    /// models have it; its panel 5), which it takes off. Node `n` is named
+    /// `100 + n`.
+    pub(crate) fn car_in_parts(v: &mut super::ParkedVehicle) {
+        use m2_assets::model::{Node, PartMachine, PartStates, STATE_INTACT, StateActs};
+        use m2_engine::vehicle_damage::{DamageModel, PartDamage};
+        let parents = [None, Some(0), Some(1), Some(2), Some(0), Some(4)];
+        let nodes: Vec<Node> = (100..)
+            .zip(parents)
+            .map(|(name_hash, parent)| Node {
+                name_hash,
+                parent,
+                ..Default::default()
+            })
+            .collect();
+        let part = |node: u16, hurt: Vec<(u16, bool)>| PartMachine {
+            node: Some(node),
+            states: vec![(STATE_INTACT, vec![(node + 1, true)]), (0x22, hurt)],
+            starts: [None; 2],
+            acts: vec![
+                StateActs {
+                    on: vec![(HURT, 0x22)],
+                    ..StateActs::default()
+                },
+                StateActs::default(),
+            ],
+        };
+        let model = DamageModel {
+            states: PartStates {
+                switchable: vec![2, 5],
+                machines: vec![part(1, vec![(2, true)]), part(4, Vec::new())],
+                ..PartStates::default()
+            },
+            rest: vec![m2_math::glam::Mat4::IDENTITY; nodes.len()],
+            nodes,
+            boxes: vec![None; 2],
+        };
+        v.spec.node_names = (100..106).collect();
+        v.spec.node_parents = parents.to_vec();
+        v.parts = Some(PartDamage::new(&model, &Default::default()));
+        v.spec.damage = Some(std::sync::Arc::new(model));
+    }
+
+    /// Drawn, a car whose rear quarter is dented has that quarter's lamp
+    /// told broken to its model, which keeps it dark however it brakes.
+    #[test]
+    fn a_dented_cars_lamp_is_broken_as_it_is_drawn() {
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = super::Scene::new(&mut backend).unwrap();
+        scene.world = Some(m2_engine::World::by_hand(Default::default()).unwrap());
+        let mut cpu = m2_engine::osprey::model();
+        cpu.lamp_nodes = [vec![3], Vec::new(), Vec::new()];
+        let mut car = parked(None, None);
+        car_in_parts(&mut car);
+        let mut materials = m2_engine::MaterialCache::new();
+        car.model = m2_engine::GpuModel::upload(&mut backend, &mut materials, &cpu).unwrap();
+        scene.vehicles.push(car);
+        let mut broken = |scene: &mut super::Scene| {
+            let (mut queue, view) = (m2_render::DrawQueue::new(), m2_render::View::default());
+            let fight = crate::combat::Combat::default();
+            scene.draw(&mut backend, &mut queue, &view, &fight).unwrap();
+            scene.vehicles[0].model.broken_lamps.clone()
+        };
+        assert!(broken(&mut scene).is_empty(), "whole");
+        let v = &mut scene.vehicles[0];
+        let model = v.spec.damage.clone().unwrap();
+        v.parts.as_mut().unwrap().send(&model, 0, HURT);
+        assert_eq!(broken(&mut scene), [3]);
     }
 
     pub(crate) fn parked(spot: Option<u32>, guid: Option<u32>) -> super::ParkedVehicle {

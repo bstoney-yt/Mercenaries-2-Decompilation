@@ -111,8 +111,9 @@ the fault was within reach in play. It was reproduced by test, not in play.
   `HeroMultiplier` above when this was written. They do since 2026-12-29:
   [shell-damage-distance.md](shell-damage-distance.md). The play check below
   counts and logs hits without them.
-- The island's own placed buildings (no state layer) are still worn whole.
-  So are state layer objects not labelled `Building`.
+- Objects not labelled `Building` are still worn whole, unless a part of theirs
+  has a row of its own. The island's own placed buildings are worn by part
+  since 2026-12-30: [structure-damage-rows.md](structure-damage-rows.md).
 - A state layer's `Building` that explodes (its template leaves a blast on
   dying, `SpawnOnDeath`) is worn whole too, and so is one none of whose shapes
   stands on a part with health. The 360 asks neither: what it wears by part is

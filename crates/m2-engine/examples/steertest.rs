@@ -161,6 +161,8 @@ fn start(spec: &VehicleSpec) -> (Physics, VehicleId) {
         .rest_on(Vec3::new(0.0, 0.0, -2500.0), 0.0, |_| Some(0.0))
         .expect("rests on a plane");
     let id = p.add_vehicle_turned(spec, rest.position + Vec3::Y * 0.2, rest.rotation);
+    // The player's: driven by its wheels (an AI's isn't).
+    p.set_player_aboard(id, true);
     for _ in 0..(2.0 / DT) as usize {
         p.drive(id, VehicleControls::default());
         p.step(DT);

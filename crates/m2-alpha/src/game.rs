@@ -412,6 +412,11 @@ pub struct Game {
     /// The scripts seated her in the vehicle she is in (the start's boat), rather
     /// than she getting in herself: no remark on it ([`car_remark`]).
     pub scripts_seated: bool,
+    /// The vehicle she got into last by taking the seat from its rider
+    /// through a door ([`crate::ride::taken_through_door`]): her remark on
+    /// it is due ([`Game::car_remark_due`]). `None` for one whose seat was
+    /// empty.
+    pub robbed: Option<usize>,
     /// The scripts' context action she stands at (`Pg.AddContextAction`:
     /// an HQ exit, a starter's talk), its object and prompt, as the
     /// mission last found it; the use key takes it before anything else.
@@ -840,6 +845,7 @@ impl Game {
             actions: Vec::new(),
             action_clip: None,
             scripts_seated: false,
+            robbed: None,
         }
     }
 
@@ -2188,9 +2194,15 @@ impl Game {
                             // Seated: she no longer waits to land (people
                             // wait on that, and she may have hopped out and
                             // back in before the ground streamed).
-                            if let Some((i, b, _)) = boarding {
+                            if let Some((i, b, boarded_by)) = boarding {
                                 player.landed = true;
                                 let v = &mut scene.vehicles[i];
+                                let door = crate::ride::taken_through_door(
+                                    crate::ride::Ride::of(v),
+                                    boarded_by,
+                                    &b,
+                                );
+                                self.robbed = door.then_some(i);
                                 let (ours, scripts) = crate::ride::split_script_seats(
                                     crate::ride::Ride::of(v),
                                     v.guid,
@@ -2296,6 +2308,7 @@ impl Game {
                             // Wheels turned the positive way steer left.
                             steer,
                             brake: intent.hold_jump,
+                            foot_brake: 0.0,
                             parked: false,
                         },
                     );
@@ -2895,6 +2908,7 @@ impl Game {
                 }
                 let mut seed = self.gunships.random();
                 let hers = p.driving.and_then(|i| self.scene.vehicles.get(i)?.id);
+                self.gunships.disguised_as = self.scene.people.disguised_as;
                 self.gunships.fly(
                     &mut world.physics,
                     &mut self.scene.vehicles,
@@ -2925,6 +2939,7 @@ impl Game {
                 };
                 self.pursuers.people =
                     query_people(&self.scene.people, &self.scene.riders, &self.scene.vehicles);
+                self.pursuers.disguised_as = self.scene.people.disguised_as;
                 self.pursuers.drive(
                     &mut world.physics,
                     &mut self.scene.vehicles,
@@ -3742,7 +3757,7 @@ impl Game {
             for s in &self.combat.struck {
                 scene.people.stimuli.impact(s.at, None);
             }
-            for i in std::mem::take(&mut self.combat.wrecked_now) {
+            for (i, by_her) in std::mem::take(&mut self.combat.wrecked_now) {
                 let Some(v) = scene.vehicles.get(i) else {
                     continue;
                 };
@@ -3753,12 +3768,13 @@ impl Game {
                 let side = v.crew.iter().find_map(|(a, b)| {
                     crate::npc::faction_of(a).or_else(|| crate::npc::faction_of(b))
                 });
-                scene.people.vehicle_destroyed(
-                    at.transform_point3(Vec3::ZERO),
-                    vehicle_words(&v.spec.kind, v.spec.mass),
-                    hers,
-                    side,
-                );
+                let words = vehicle_words(&v.spec.kind, v.spec.mass);
+                let hostile = side.is_some_and(|f| scene.people.hostile_to_pmc(f));
+                self.combat
+                    .remark_wreck(&v.spec.label, by_her, words.clone(), hostile);
+                scene
+                    .people
+                    .vehicle_destroyed(at.transform_point3(Vec3::ZERO), words, hers, side);
                 let near = at
                     .transform_point3(Vec3::ZERO)
                     .distance(player.character.position)
@@ -4726,7 +4742,7 @@ impl Game {
                     &w.physics,
                     &self.scene.people,
                     &self.scene.vehicles,
-                    p,
+                    (p, self.combat.seat),
                     self.on_foot,
                     self.combat.manned.as_ref(),
                 )
@@ -4758,7 +4774,7 @@ impl Game {
                         &self.scene.people,
                         v,
                         entrance,
-                    ))
+                    )?)
                 };
                 let key = db.localized_keys(&spec.label, spec.model).first().copied();
                 Some((
@@ -4982,7 +4998,11 @@ impl Game {
             return;
         };
         let db = &world.index.template_db;
-        let out = take_seat(&mut self.scene.vehicles[i])
+        let out = take_seat(&mut self.scene.vehicles[i]);
+        // No entrance is known here, so whether a door is in the way is not
+        // either (inferred: one is).
+        self.robbed = (!out.is_empty()).then_some(i);
+        let out = out
             .into_iter()
             .map(|who| {
                 let model = db.get(&who).and_then(|t| t.model);
@@ -5005,6 +5025,9 @@ impl Game {
     /// the use key. The hijack's scripts see to its driver alone. Those the
     /// contract's scripts seated are left to the mission ([`Self::taken`]).
     pub(crate) fn foes_get_out(&mut self, i: usize) {
+        // An action hijack has the one thrown out speak, not her
+        // (`Vehicle.HijackComplete` 0x82347AD8 to 0x822F2EC8).
+        self.robbed = None;
         let Some(v) = self.scene.vehicles.get_mut(i) else {
             return;
         };
@@ -8915,7 +8938,10 @@ fn shown_key(db: &Templates, t: u32, or: Option<u32>) -> Option<u32> {
 /// for its prompt ([`crate::action_prompt::vehicle_action`]): the seat it
 /// gives her (before any slide over, as `0x82299D68`), the entrance's
 /// `bLadder`, the template's physics, whether it rides on two wheels,
-/// and its crew and whether they are hostile to her. The 360 asks the
+/// and its crew and whether they are hostile to her. `None` where it gives
+/// her no seat: the 360 offers nothing there (`Player_PickUseAction`,
+/// 0x82432F68), as at the bed of a gun truck whose gunner is aboard, a seat
+/// not hijackable. The 360 asks the
 /// vehicle's own standing with the players (`0x822F08D0`, below -33);
 /// the alpha asks whether its riders' factions fight her.
 fn approach(
@@ -8923,12 +8949,12 @@ fn approach(
     people: &crate::npc::People,
     v: &ParkedVehicle,
     entrance: Option<u32>,
-) -> crate::action_prompt::Approach {
+) -> Option<crate::action_prompt::Approach> {
     use m2_engine::world::VehicleKind;
     let ride = crate::ride::Ride::of(v);
     let labels = db.vehicle_labels_for(&v.spec.label, v.spec.model);
-    let seat = crate::ride::board(ride, entrance, crate::ride::car_or_truck(&labels), people)
-        .and_then(|b| b.slid_from.or(b.seat));
+    let b = crate::ride::board(ride, entrance, crate::ride::car_or_truck(&labels), people)?;
+    let seat = b.slid_from.or(b.seat);
     let ladder = entrance
         .and_then(|e| ride.seating?.entrance(e))
         .is_some_and(|e| e.params.ladder);
@@ -8947,7 +8973,7 @@ fn approach(
         } else {
             VehicleKind::Car
         }));
-    crate::action_prompt::Approach {
+    Some(crate::action_prompt::Approach {
         role: ride.role(seat),
         ladder,
         physics,
@@ -8957,7 +8983,7 @@ fn approach(
             .crew
             .iter()
             .any(|(_, who)| crate::npc::faction_of(who).is_some_and(|f| people.fights_for(f))),
-    }
+    })
 }
 
 /// The name the game shows for template `t` (or, without one, for `or`):
@@ -9032,8 +9058,16 @@ pub fn car_remark(kind: Option<m2_engine::world::VehicleKind>, scripts_seated: b
 
 impl Game {
     /// Whether her getting into the vehicle she now drives earns her
-    /// vehicle remark ([`car_remark`]).
+    /// vehicle remark: a car she got into herself ([`car_remark`]), whose
+    /// rider she pulled out through a door ([`Game::robbed`]).
+    ///
+    /// From the 360 code: she says a `Hijack` line only where 0x8229F440
+    /// starts to open the door of a seat someone sits in (the post at
+    /// 0x8229F65C; not for an action hijack, 0x822A3098). An empty vehicle
+    /// posts nothing. Before, any car she got into did.
     pub fn car_remark_due(&self) -> bool {
+        let driving = self.scene.player.as_ref().and_then(|p| p.driving);
+        let robbed = driving.is_some() && driving == self.robbed;
         let kind = self
             .scene
             .player
@@ -9042,7 +9076,21 @@ impl Game {
             .and_then(|i| self.scene.vehicles.get(i))
             .zip(self.scene.world.as_ref())
             .and_then(|(v, w)| w.index.template_db.get(&v.spec.label)?.vehicle);
-        car_remark(kind, self.scripts_seated)
+        let due = car_remark(kind, self.scripts_seated) && robbed;
+        eprintln!(
+            "voice: the player is in a vehicle ({kind:?}), {}: {}",
+            if robbed {
+                "its rider pulled out through a door"
+            } else {
+                "nobody pulled out through a door"
+            },
+            if due {
+                "a line may be said"
+            } else {
+                "no line is due"
+            }
+        );
+        due
     }
 }
 
@@ -9051,11 +9099,12 @@ fn has_driver(crew: &[(String, String)]) -> bool {
         .any(|(seat, _)| seat.to_ascii_lowercase().contains("driver"))
 }
 
-/// The point the crosshair is on: aboard a vehicle with a gun
-/// ([`m2_engine::VehicleSpec::has_gun`]) that is no wreck, at the emplaced
-/// gun she mans, or on foot with her weapons in hand.
+/// The point the crosshair is on: in a vehicle's seat (`seat`) that fires
+/// a weapon ([`ParkedVehicle::seat_fires`]), the vehicle no wreck; at the
+/// emplaced gun she mans; or on foot with her weapons in hand.
 ///
-/// From the 360 code: with no weapon in hand the reticle is told the type
+/// From the 360 code: in a seat only the seat's weapon counts, so the
+/// driver of a gun jeep has none (0x8234F338, 0x8228EAE8), and with no weapon in hand the reticle is told the type
 /// `None` (0x8234F458), which the HUD's script hides it on;
 /// `Human.DisableWeapons` (0x823252E0) leaves her none. The scripts'
 /// `Player.SetAimMode` (0x8233FEE0) stores a flag only the on-foot input was
@@ -9065,7 +9114,7 @@ fn crosshair_point(
     physics: &Physics,
     people: &crate::npc::People,
     vehicles: &[ParkedVehicle],
-    p: &Player,
+    (p, seat): (&Player, usize),
     on_foot: bool,
     manned: Option<&combat::Manned>,
 ) -> Option<Vec3> {
@@ -9075,7 +9124,7 @@ fn crosshair_point(
     match p.driving {
         Some(i) => vehicles
             .get(i)
-            .filter(|v| v.spec.has_gun() && !v.wrecked)
+            .filter(|v| v.seat_fires(seat) && !v.wrecked)
             .map(|v| Combat::aim_point(physics, people, p, v.id)),
         None if on_foot && p.landed && !p.holstered => {
             Some(Combat::aim_point(physics, people, p, None))
@@ -10438,6 +10487,80 @@ pub fn scope_next(
 
 #[cfg(test)]
 mod tests {
+    /// Behind a jeep like the Raven: with a gunner of a faction at peace
+    /// with her in the bed, whose seat can't be hijacked, that entrance gives
+    /// her no seat and nothing is offered; with the bed empty its gun is.
+    #[test]
+    fn a_manned_guns_entrance_offers_nothing() {
+        use m2_engine::seats::{Entrance, EntranceParams, EntranceToSeatRow, Seat, VehicleSeats};
+        use m2_math::glam::Vec3;
+        let hash = m2_assets::name_hash;
+        let seat = |name: &str, entrance: &str, driver: bool| Seat {
+            name: hash(name),
+            hardpoint: None,
+            driver,
+            gunner: !driver,
+            hijackable: driver,
+            player_use: true,
+            toss_speed: -1.0,
+            min_ditch_speed: 5.0,
+            die_action: Default::default(),
+            rows: vec![EntranceToSeatRow {
+                link_name: hash(entrance),
+                can_enter: true,
+                can_exit: true,
+            }],
+            links: Vec::new(),
+            turret: None,
+            flags: Default::default(),
+            camera: None,
+        };
+        let entrance = |name: &str| Entrance {
+            name: hash(name),
+            hardpoint: None,
+            params: EntranceParams::default(),
+        };
+        let mut spec = crate::npc::tests::tank(Default::default());
+        spec.kind = "car".into();
+        spec.entrances = vec![
+            (entrance("entrance_driver"), Vec3::new(2.0, 0.0, 1.0)),
+            (entrance("entrance_gunner"), Vec3::new(0.0, 0.0, -3.5)),
+        ];
+        spec.seating = Some(std::sync::Arc::new(VehicleSeats {
+            seats: vec![
+                seat("seat_driver", "entrance_driver", true),
+                seat("seat_gunner", "entrance_gunner", false),
+            ],
+            entrances: spec.entrances.iter().map(|e| e.0).collect(),
+            ..Default::default()
+        }));
+        let mut scene = crate::Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+        let mut world = m2_engine::World::by_hand(Default::default()).unwrap();
+        let id = world.physics.add_vehicle(&spec, Vec3::ZERO, 0.0);
+        (scene.vehicles).push(crate::traffic::tests::parked(spec, id, 0x90));
+        scene.world = Some(world);
+        // Behind it, looking its way.
+        let mut her = crate::player::Player::new(0.0, 0.0, -4.0, None);
+        her.landed = true;
+        her.yaw = 0.0;
+        her.character.position = Vec3::new(0.0, 0.0, -4.0);
+        scene.player = Some(her);
+        let camera = crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+        let mut game = super::Game::new(scene, camera);
+        game.on_foot = true;
+        let mut offered = |crew: &[(&str, &str)]| {
+            game.scene.vehicles[0].crew = crew
+                .iter()
+                .map(|&(s, w)| (s.to_owned(), w.to_owned()))
+                .collect();
+            let info = game.hud_info(None);
+            (info.action.map(|a| a.0), info.can_enter.is_some())
+        };
+        let use_it = crate::action_prompt::Action::Use.kind();
+        assert_eq!(offered(&[]), (Some(use_it), true), "the empty gun");
+        assert_eq!(offered(&[("seat_gunner", "OC Soldier")]), (None, false));
+    }
+
     /// AllCon002's shelling, whose owner is China: the soldier a shell
     /// hurts, the one hurt by what it sets off, the vehicle and the prop it
     /// wears down are none of hers and nobody is provoked. A shell of hers,
@@ -11803,15 +11926,18 @@ mod tests {
     /// they stand. Synthetic templates.
     #[test]
     fn a_vehicle_without_a_gun_has_no_crosshair() {
-        let db = crate::combat::tests::gun_templates(&[
+        let mut db = crate::combat::tests::gun_templates(&[
             ("Jeep Gun", 1, Some(600.0), true),
             ("Jeep Softtop", 1, None, false),
             ("Tank (Bare)", 2, None, false),
             ("Tank (Full)", 2, Some(45.0), true),
         ]);
+        let gun = crate::combat::tests::gun(1, 300, false);
+        db.arms.weapons.insert(1, gun);
         for (kind, label, model, shown) in [
             ("car", "Jeep Softtop", 1, false),
-            ("car", "Jeep Gun", 1, true),
+            // Its gun is its gunner's (playtest item 31).
+            ("car", "Jeep Gun", 1, false),
             ("tank", "Tank (Full)", 2, true),
             ("tank", "vz_veh_tank", 2, true),
             ("tank", "vz_veh_other", 3, true),
@@ -11827,13 +11953,15 @@ mod tests {
             let mut p = Player::new(0.0, 0.0, 0.0, None);
             let people = crate::npc::People::default();
             let at = |v: &[ParkedVehicle], p: &Player, on_foot| {
-                super::crosshair_point(&physics, &people, v, p, on_foot, None)
+                super::crosshair_point(&physics, &people, v, (p, 0), on_foot, None)
             };
             p.landed = true;
             assert!(at(&vehicles, &p, true).is_some(), "on foot");
             assert!(at(&vehicles, &p, false).is_none(), "flying the camera");
             p.driving = Some(0);
             assert_eq!(at(&vehicles, &p, true).is_some(), shown, "{label}");
+            let gunner = super::crosshair_point(&physics, &people, &vehicles, (&p, 1), true, None);
+            assert_eq!(gunner.is_some(), label == "Jeep Gun", "{label}'s gunner");
             vehicles[0].wrecked = true;
             assert!(at(&vehicles, &p, true).is_none(), "{label} wrecked");
         }
@@ -11881,7 +12009,7 @@ mod tests {
         // It turns no further than 0.1 rad off +x; she looks along +z.
         m.facing = std::f32::consts::FRAC_PI_2;
         m.yaw = (-0.1, 0.1);
-        let at = |p: &Player, m| super::crosshair_point(&physics, &people, &[], p, true, m);
+        let at = |p: &Player, m| super::crosshair_point(&physics, &people, &[], (p, 0), true, m);
         let aimed = at(&p, Some(&m)).expect("a reticle at the gun");
         let along = (aimed - m.pivot).normalize();
         assert!(along.x > 0.9, "along the gun: {along}");
@@ -12567,6 +12695,53 @@ mod tests {
         assert!(chasing < -0.05, "the pursuit's again, it turned {chasing}");
     }
 
+    // Disguised as the VZ, she is not chased by a car of theirs a soldier
+    // took; the disguise gone, she is again.
+    #[test]
+    fn a_soldiers_chase_stops_while_she_passes_for_his_faction() {
+        const DT: f32 = 1.0 / 60.0;
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        let mut world = m2_engine::World::by_hand(Default::default()).expect("a world");
+        world.physics = crate::npc::tests::ground();
+        let spec = crate::npc::tests::tank(Default::default());
+        // Facing +z, she is to its left (+x).
+        let at = Vec3::new(-30.0, 0.1, 0.0);
+        let id = world.physics.add_vehicle(&spec, at, 0.0);
+        let mut v = crate::traffic::tests::parked(spec, id, 0x77);
+        v.spot = Some((0x77, at, 0.0));
+        game.scene.vehicles.push(v);
+        game.scene.world = Some(world);
+        game.pursuers.commandeer(0x77, "Vza", "x".into(), at);
+        // How far it turns to her in a second, half a second after her
+        // disguise changed.
+        let turned = |game: &mut Game, disguise: Option<&'static str>| {
+            game.scene.people.set_disguise(disguise);
+            let facing = |game: &Game| {
+                let physics = &game.scene.world.as_ref().unwrap().physics;
+                let z = (physics.vehicle_transform(id).unwrap()).transform_vector3(Vec3::Z);
+                z.x.atan2(z.z)
+            };
+            for _ in 0..30 {
+                game.step(Intent::default(), DT);
+            }
+            assert_eq!(game.gunships.disguised_as, disguise);
+            let before = facing(game);
+            for _ in 0..30 {
+                game.step(Intent::default(), DT);
+            }
+            facing(game) - before
+        };
+        let chasing = turned(&mut game, None);
+        assert!(chasing > 0.02, "it turned {chasing}");
+        let fooled = turned(&mut game, Some("Vza"));
+        assert!(fooled.abs() < 0.01, "fooled, it turned {fooled}");
+        let world = game.scene.world.as_ref().unwrap();
+        let speed = world.physics.vehicle_velocity(id).length();
+        assert!(speed < 0.5, "fooled, it still does {speed} m/s");
+        let again = turned(&mut game, None);
+        assert!(again > 0.02, "after, it turned {again}");
+    }
+
     // A car an AI steers each tick turns its front wheels all the way over;
     // one nobody drives has its inputs cleared.
     #[test]
@@ -13188,6 +13363,186 @@ mod tests {
             assert!(!car_remark(Some(kind), false), "{kind:?}");
         }
         assert!(!car_remark(None, false));
+    }
+
+    // 0x8229F440: her `Hijack` line comes of a rider pulled out, not of
+    // getting in (playtest of 2026-12-29, 46: "POLICE!" on getting back on
+    // her own bike).
+    #[test]
+    fn an_empty_car_earns_no_car_remark() {
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        let mut index = m2_engine::WorldIndex::default();
+        let info = m2_engine::world::TemplateInfo {
+            model: None,
+            vehicle: Some(m2_engine::world::VehicleKind::Car),
+            engine: None,
+            person: false,
+            human: false,
+        };
+        let car = crate::hijack::tests::truck(0x50, &[("seat_driver", "Civ Driver")]);
+        let label = m2_engine::world::member_stem(&car.spec.label).to_ascii_lowercase();
+        index.template_db.by_name.insert(label, info);
+        game.scene.vehicles = vec![car];
+        game.scene.world = Some(World::by_hand(index).unwrap());
+        let get_in = |game: &mut Game| {
+            game.scene.player.as_mut().unwrap().driving = Some(0);
+            game.take_from_driver(0);
+            game.car_remark_due()
+        };
+        assert!(get_in(&mut game), "its driver pulled out");
+        // Off it and back on: nobody is there any more.
+        assert!(!get_in(&mut game), "empty");
+        // An action hijack: only the one thrown out speaks.
+        game.robbed = Some(0);
+        game.foes_get_out(0);
+        assert!(!game.car_remark_due(), "an action hijack");
+    }
+
+    // The same by the use key, as in play: the rider is asked after before
+    // the seat is emptied. Off the car and on again, nobody is there; with
+    // no door in the way (a motorbike) only the rider speaks.
+    #[test]
+    fn the_use_key_earns_her_car_remark_only_through_a_door_with_a_rider() {
+        use m2_engine::CollisionShape;
+        use m2_engine::seats::{Entrance, EntranceParams, EntranceToSeatRow, Seat, VehicleSeats};
+        use m2_engine::world::{TemplateInfo, VehicleKind};
+        let (seat, way, door) = (m2_assets::name_hash("seat_driver"), 5, 7);
+        for has_door in [true, false] {
+            let mut index = m2_engine::WorldIndex::default();
+            let info = TemplateInfo {
+                model: None,
+                vehicle: Some(VehicleKind::Car),
+                engine: None,
+                person: false,
+                human: false,
+            };
+            index.template_db.by_name.insert("test".into(), info);
+            let mut world = World::by_hand(index).unwrap();
+            let ground = CollisionShape::cuboid(Vec3::new(100.0, 5.0, 100.0));
+            let below = Vec3::Y * -5.0;
+            (world.physics).add_static(StaticKey::Cell(1), &ground, below, Quat::IDENTITY);
+            let mut car = crate::hijack::tests::truck(0x50, &[("seat_driver", "Civ Driver")]);
+            assert_eq!(car.spec.label, "test");
+            let entrance = Entrance {
+                name: way,
+                hardpoint: None,
+                params: EntranceParams {
+                    door: has_door.then_some(door),
+                    ..EntranceParams::default()
+                },
+            };
+            let at_door = Vec3::new(-2.0, 0.5, 0.0);
+            car.spec.entrances = vec![(entrance, at_door)];
+            car.spec.seating = Some(std::sync::Arc::new(VehicleSeats {
+                seats: vec![Seat {
+                    name: seat,
+                    hardpoint: None,
+                    driver: true,
+                    gunner: false,
+                    hijackable: true,
+                    player_use: true,
+                    toss_speed: -1.0,
+                    min_ditch_speed: 5.0,
+                    rows: vec![EntranceToSeatRow {
+                        link_name: way,
+                        can_enter: true,
+                        can_exit: true,
+                    }],
+                    links: Vec::new(),
+                    turret: None,
+                    flags: Default::default(),
+                    die_action: Default::default(),
+                    camera: None,
+                }],
+                entrances: vec![entrance],
+                turrets: Vec::new(),
+                couplings: Vec::new(),
+                doors: vec![m2_engine::vehicle_door::Door {
+                    name: door,
+                    kind: 0,
+                    bone: 1,
+                    axis: Vec3::Y,
+                    open_angle: 1.0,
+                    time_to_open: 0.3,
+                    time_to_close: 0.3,
+                    start_open: false,
+                }],
+            }));
+            car.id = Some((world.physics).add_vehicle(&car.spec, Vec3::Y * 0.1, 0.0));
+            let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+            game.scene.vehicles = vec![car];
+            game.scene.world = Some(world);
+            game.on_foot = true;
+            let use_key = |game: &mut Game| {
+                let asked = Intent {
+                    use_pressed: true,
+                    ..Intent::default()
+                };
+                game.step(asked, 1.0 / 60.0);
+            };
+            let driving = |game: &Game| game.scene.player.as_ref().unwrap().driving;
+            let get_in = |game: &mut Game| {
+                let her = game.scene.player.as_mut().unwrap();
+                her.character.position = Vec3::new(-2.3, 0.1, 0.0);
+                use_key(game);
+                assert_eq!(driving(game), Some(0), "she is in");
+                assert!(game.scene.vehicles[0].crew.is_empty());
+                game.car_remark_due()
+            };
+            assert_eq!(get_in(&mut game), has_door, "from its driver");
+            for _ in 0..600 {
+                if driving(&game).is_none() {
+                    break;
+                }
+                if game.boarding.is_some() {
+                    game.step(Intent::default(), 1.0 / 60.0);
+                } else {
+                    use_key(&mut game);
+                }
+            }
+            assert_eq!(driving(&game), None, "she is out");
+            assert!(!get_in(&mut game), "empty");
+        }
+    }
+
+    // 0x822882C0: `Destroy` is said by who did it, and only a hostile
+    // vehicle has a line in any hero's table (44).
+    #[test]
+    fn a_step_remarks_only_on_a_foes_vehicle_she_wrecked() {
+        use crate::combat::Remark;
+        use m2_engine::chatter_lines::TargetWord;
+        let said = |by_her: bool, relation: f32| {
+            let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+            game.scene.player.as_mut().unwrap().landed = true;
+            let relations = [(("Oil", crate::npc::PMC), relation)];
+            // The templates' own, which the step would else read anew.
+            let authored = [("VZ".to_owned(), "OC".to_owned(), -100.0)];
+            game.scene.people.set_authored_relations(&authored);
+            (game.scene.people).set_relations(relations.into_iter().collect());
+            let mut world = World::by_hand(m2_engine::WorldIndex::default()).unwrap();
+            let mut v = crate::hijack::tests::truck(0x50, &[("seat_driver", "OC Soldier")]);
+            v.id = Some((world.physics).add_vehicle(&v.spec, Vec3::new(40.0, 0.1, 0.0), 0.0));
+            v.wrecked = true;
+            game.scene.vehicles = vec![v];
+            game.scene.world = Some(world);
+            game.on_foot = true;
+            game.combat.wrecked_now.push((0, by_her));
+            game.step(Intent::default(), 1.0 / 60.0);
+            assert!(game.combat.wrecked_now.is_empty());
+            // Whose it was is asked before its crew are put out of it to die
+            // (0x822A5D98), which happens in the same step.
+            assert!(game.scene.vehicles[0].crew.is_empty());
+            game.combat.take_remarks()
+        };
+        assert_eq!(said(false, -100.0), [], "another's");
+        assert_eq!(said(true, 0.0), [Remark::Wreck], "no foe's");
+        let foes = said(true, -10.0);
+        let [Remark::Kill(words)] = &foes[..] else {
+            panic!("{foes:?}");
+        };
+        for w in [TargetWord::Vehicle, TargetWord::Enemy] {
+            assert!(words.contains(&w.hash()), "{w:?}");
+        }
     }
 
     #[test]
