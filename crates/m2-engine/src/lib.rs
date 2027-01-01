@@ -85,6 +85,7 @@ pub mod initial_velocity;
 pub mod ladder;
 pub mod lights;
 pub mod lip_sync;
+pub mod magazine;
 pub mod material_anim;
 pub mod melee;
 pub mod memory;

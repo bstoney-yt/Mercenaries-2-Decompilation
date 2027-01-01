@@ -1267,8 +1267,24 @@ impl WeaponModel {
         if loaded || self.round.is_empty() {
             self.model.draw(queue, at);
         } else {
-            self.model.draw_hiding(queue, at, &self.round);
+            // And without what its whole model hides.
+            let whole = self.model.hidden_as(false);
+            let hidden: Vec<bool> = (self.round.iter().enumerate())
+                .map(|(i, &r)| r || whole.get(i).copied().unwrap_or(false))
+                .collect();
+            self.model.draw_hiding(queue, at, &hidden);
         }
+    }
+
+    /// Whether it is drawn without some of itself, its loaded round,
+    /// unless `loaded`: by what [`Self::draw`] queues.
+    pub fn draws_less(&self, loaded: bool) -> bool {
+        let queued = |loaded| {
+            let mut queue = m2_render::DrawQueue::new();
+            self.draw(&mut queue, Mat4::IDENTITY, loaded);
+            queue.len()
+        };
+        queued(loaded) < queued(true)
     }
 }
 
@@ -1299,6 +1315,8 @@ pub struct Arsenal {
     pub back: [Option<usize>; 2],
     pub spine: Option<usize>,
     pub neck: Option<usize>,
+    /// Each gun template's magazine's model ([`m2_engine::magazine::read`]).
+    pub magazines: std::collections::HashMap<u32, u32>,
 }
 
 impl Arsenal {
@@ -1333,19 +1351,26 @@ impl Arsenal {
         points: (Vec3, Option<Case>),
         rig: Option<&Rig>,
     ) {
-        let w = Some(self.hold(name == "mgl", model, points, rig));
-        match name {
-            "ak47" => self.rifle = w,
-            "rpg" => self.rpg = w,
-            "rocket" => self.rocket = w,
-            "grenade" => self.grenade = w,
-            "mgl" => self.launcher = w,
-            "40mm" => self.round = w,
-            "m4" => self.carbine = w,
-            "detonator" => self.designator = w,
-            "bullpup" => self.bullpup = w,
-            _ => {}
+        let w = self.hold(name == "mgl", model, points, rig);
+        if let Some(place) = self.named(name) {
+            *place = Some(w);
         }
+    }
+
+    /// Where the weapon added as `name` ([`Self::add`]) is kept.
+    fn named(&mut self, name: &str) -> Option<&mut Option<WeaponModel>> {
+        Some(match name {
+            "ak47" => &mut self.rifle,
+            "rpg" => &mut self.rpg,
+            "rocket" => &mut self.rocket,
+            "grenade" => &mut self.grenade,
+            "mgl" => &mut self.launcher,
+            "40mm" => &mut self.round,
+            "m4" => &mut self.carbine,
+            "detonator" => &mut self.designator,
+            "bullpup" => &mut self.bullpup,
+            _ => return None,
+        })
     }
 
     /// Adds the hand weapon whose model name hashes to `hash`.
@@ -1361,14 +1386,11 @@ impl Arsenal {
         self.by_model.insert(hash, w);
     }
 
-    /// The model of gun `gun`: its own model, else the one of the alpha's
-    /// it stands in for.
     /// Sets the round's nodes ([`round_nodes`]) of the weapon added as
     /// `name` ([`Self::add`]) or of model `hash` ([`Self::add_model`]).
     pub fn set_round(&mut self, name: Option<&str>, hash: Option<u32>, round: Vec<bool>) {
         let w = match (name, hash) {
-            (Some("rpg"), _) => self.rpg.as_mut(),
-            (Some("mgl"), _) => self.launcher.as_mut(),
+            (Some(n), _) => self.named(n).and_then(|w| w.as_mut()),
             (_, Some(h)) => self.by_model.get_mut(&h),
             _ => None,
         };
@@ -1377,6 +1399,8 @@ impl Arsenal {
         }
     }
 
+    /// The model of gun `gun`: its own model, else the one of the alpha's
+    /// it stands in for.
     pub fn of_gun(&self, gun: &Rifle) -> Option<&WeaponModel> {
         gun.model_hash
             .and_then(|h| self.by_model.get(&h))
@@ -1487,14 +1511,25 @@ impl Arsenal {
         .or(self.rifle.as_ref())
     }
 
+    /// The gun model a magazine falling out is drawn from, and its nodes
+    /// left out of it: all but the part that falls. `None` when nothing
+    /// of it is drawn.
+    pub fn thrown(&self, f: &crate::magazine::Falling) -> Option<(&WeaponModel, Vec<bool>)> {
+        let w = self.of_model(f.gun)?;
+        let states = w.model.part_states.as_ref()?;
+        let rest = m2_engine::magazine::all_but_the_thrown(&states.0, &states.1)?;
+        Some((w, rest))
+    }
+
     /// The weapon model of hash `h`, if it is loaded.
-    fn of_model(&self, h: u32) -> Option<&WeaponModel> {
+    pub fn of_model(&self, h: u32) -> Option<&WeaponModel> {
         self.by_model.get(&h).or_else(|| {
             [
                 &self.rifle,
                 &self.carbine,
                 &self.bullpup,
                 &self.rpg,
+                &self.rocket,
                 &self.launcher,
             ]
             .into_iter()
@@ -3155,6 +3190,8 @@ pub struct Combat {
     pub rifle_rounds: Rounds,
     /// Seconds until the rifle's new clip is in, while she changes it.
     changing: Option<f32>,
+    /// What shows of her guns' magazines ([`crate::magazine`]).
+    pub magazines: crate::magazine::Magazines,
     /// Grenades she has to throw.
     pub grenades: u32,
     /// She holds the satellite designator instead of her weapon
@@ -3802,6 +3839,7 @@ impl Default for Combat {
             hero_damage: HeroDamage::default(),
             rifle_rounds: Rounds::of(RIFLE_CLIP + RIFLE_SPARE, RIFLE_CLIP),
             changing: None,
+            magazines: Default::default(),
             grenades: MAX_GRENADES,
             designator: false,
             to_throw: false,
@@ -4827,6 +4865,54 @@ impl Combat {
     /// Whether her clip is being changed (a reload under way).
     pub fn reloading(&self) -> bool {
         self.changing.is_some()
+    }
+
+    /// Her clips' events `posted` move the magazine of the gun in her
+    /// hands (`holding`: on foot, it is up and she may use it, so not
+    /// while a blast staggers her), `dt` seconds on ([`crate::magazine`]).
+    fn step_magazine(&mut self, f: &Field<'_>, posted: &[String], holding: bool, dt: f32) {
+        let (gun, r) = if self.weapon == Weapon::Rifle {
+            (&self.rifle, Some(self.rifle_rounds))
+        } else {
+            (&self.launcher, self.launcher_rounds)
+        };
+        let held = gun.template.filter(|_| holding && !self.designator);
+        let held = held.and_then(|template| {
+            Some(crate::magazine::Gun {
+                template,
+                magazine: *f.arsenal.magazines.get(&template)?,
+                // From the 360 code (0x82280FF8): just its clip's size.
+                full: r.is_some_and(|r| r.clip == gun.clip.max(1)),
+            })
+        });
+        let thrown = || {
+            let w = f.arsenal.of_gun(gun)?;
+            let (_, rig) = f.player.model.as_ref()?;
+            let at = f.arsenal.in_hand(
+                w,
+                f.player.model_matrix(),
+                &rig.posed().0,
+                (f.arsenal.hand, f.arsenal.attach),
+                rig.two_handed,
+            )?;
+            let velocity = f.player.character.velocity;
+            Some(crate::magazine::Falling::new(w.model.hash, at, velocity))
+        };
+        let reloading = f.player.reloading.is_some();
+        self.magazines.step(dt, held, reloading, posted, thrown);
+    }
+
+    /// Whether the gun in her rifle's or launcher's place (`slot`) is
+    /// drawn with its round: its magazine only while it is in
+    /// ([`crate::magazine`]). An RPG with no clip shows no rocket either;
+    /// `clip` is its clip's size, so one just fired still shows it
+    /// (docs/fidelity/gaps/reload-magazine.md).
+    pub fn shows_round(&self, slot: Weapon) -> bool {
+        let gun = match slot {
+            Weapon::Rifle => &self.rifle,
+            _ => &self.launcher,
+        };
+        (slot != Weapon::Rpg || gun.clip > 0) && !self.magazines.is_out(gun.template)
     }
 
     pub fn scope(&self) -> Option<m2_engine::binocular_camera::ZoomParams> {
@@ -5871,6 +5957,7 @@ impl Combat {
             eprintln!("event: her reload is done ({posted:?})");
             self.clip_changed();
         }
+        self.step_magazine(f, &posted, on_foot && !f.player.holstered, dt);
         // `createexplosiveprop`: the explosive appears in her hand
         // ([`HeldItem`]); it stays there while she grabs, holds or throws,
         // and is gone once none of those is under way.
@@ -17352,6 +17439,104 @@ pub(crate) mod tests {
         hit.expect("the wall is struck").round
     }
 
+    /// Her clip's events, read in the fight's own step, take the magazine
+    /// of the gun she holds out of it (it falls from where the gun is, at
+    /// her speed), put the new one in her left hand and then in the gun
+    /// (`Weapon_OnAnimEvent` 0x8227E8E0); a gun that links no magazine,
+    /// as a pistol, shows nothing of it.
+    #[test]
+    fn a_reloads_events_move_the_magazine_of_the_gun_she_holds() {
+        const GUN: u32 = 0x8000_0021;
+        const MODEL: u32 = 0xbb21;
+        for linked in [true, false] {
+            let mut rig = rig();
+            rig.skeleton = std::sync::Arc::new(Skeleton {
+                name_hashes: vec![RIGHT_HAND],
+                parents: vec![None],
+                rest: vec![m2_engine::anim::Local {
+                    translation: Vec3::Y,
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                }],
+                inverse_bind: vec![Mat4::IDENTITY],
+            });
+            let mut gun = crate::npc::tests::empty_model();
+            gun.hash = MODEL;
+            let mut arsenal = Arsenal::default();
+            arsenal.add_model(MODEL, gun, (Vec3::ZERO, None), None);
+            arsenal.hand = Some(0);
+            if linked {
+                arsenal.magazines.insert(GUN, 77);
+            }
+            let body = Some((crate::npc::tests::empty_model(), rig));
+            let mut player = Player::new(3.0, 5.0, 0.0, body);
+            player.landed = true;
+            player.reloading = Some((0, 0.1));
+            player.character.velocity = Vec3::X * 4.0;
+            let mut combat = Combat {
+                rifle: Rifle {
+                    template: Some(GUN),
+                    model_hash: Some(MODEL),
+                    ..Rifle::default()
+                },
+                ..Combat::default()
+            };
+            let mut physics = Physics::new();
+            let mut people = People::default();
+            let mut step = |event: &str, broken_off: Option<Rounds>| {
+                if let Some(r) = broken_off {
+                    player.reloading = None;
+                    combat.rifle_rounds = r;
+                }
+                let (_, rig) = player.model.as_mut().unwrap();
+                rig.posted.push(event.to_owned());
+                let mut field = Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut [],
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                };
+                combat.step(&mut field, Trigger::default(), 1.0 / 60.0);
+                let m = &combat.magazines;
+                let shows = (m.is_out(Some(GUN)), m.in_hand(), m.falling().len());
+                (shows, m.falling().first().copied())
+            };
+            let (shows, fell) = step("weaponejectmag", None);
+            assert_eq!(shows, (linked, None, usize::from(linked)));
+            let from = Vec3::new(3.0, 1.0, 5.0);
+            if let Some(fell) = fell {
+                assert_eq!(fell.gun, MODEL);
+                let at = fell.at.w_axis.truncate();
+                assert!((at.with_y(1.0) - from).length() < 1e-3, "{at}");
+            }
+            let new = linked.then_some(77);
+            let (shows, fell) = step("weaponcreatemag", None);
+            assert_eq!(shows, (linked, new, usize::from(linked)));
+            if let Some(fell) = fell {
+                let went = fell.at.w_axis.x - from.x;
+                assert!((went - 4.0 / 60.0).abs() < 1e-3, "at her speed: {went}");
+            }
+            assert_eq!(
+                step("weapondestroymag", None).0,
+                (linked, None, usize::from(linked))
+            );
+            assert_eq!(
+                step("weaponshowmag", None).0,
+                (false, None, usize::from(linked))
+            );
+            // Broken off, it is in again only with a clip of just its size
+            // (0x82280FF8): not with the last few rounds, none to spare.
+            let size = Rifle::default().clip;
+            step("weaponejectmag", None);
+            let few = Rounds { clip: 5, stored: 0 };
+            assert_eq!(step("", Some(few)).0.0, linked);
+            let full = Rounds { clip: size, ..few };
+            assert!(!step("", Some(full)).0.0);
+        }
+    }
+
     // 0x82296940: a shell's own damage falls by its `DamageDropoff` a metre
     // past `DamageDropoffStart`, never under `DamageMinimum`, whoever fires
     // it, and with a blast or without.
@@ -21875,6 +22060,60 @@ pub(crate) mod tests {
             dt,
         );
         assert!(player.bashing.is_some(), "free again");
+    }
+
+    /// A blast's stagger breaks a reload off as any other end before its
+    /// time does (`WeaponUser_OnState` 0x82280FF8): the new magazine is
+    /// gone from her hand at once, and the gun has none until its clip is
+    /// full.
+    #[test]
+    fn a_blasts_stagger_breaks_a_reload_off_with_the_magazine_out() {
+        const GUN: u32 = 0x8000_0021;
+        let (mut physics, mut player) = crate::player::tests::stagger_scene();
+        let mut arsenal = Arsenal::default();
+        arsenal.magazines.insert(GUN, 77);
+        let mut people = People::default();
+        let mut combat = Combat {
+            rifle: Rifle {
+                template: Some(GUN),
+                ..Rifle::default()
+            },
+            changing: Some(0.5),
+            ..Combat::default()
+        };
+        let size = combat.rifle.clip;
+        combat.rifle_rounds.clip = 5;
+        player.reloading = Some((3, 0.1));
+        let (_, rig) = player.model.as_mut().unwrap();
+        rig.posted = vec!["weaponejectmag".into(), "weaponcreatemag".into()];
+        let dt = 1.0 / 60.0;
+        let mut step = |combat: &mut Combat, player: &mut Player| {
+            let mut field = Field {
+                physics: &mut physics,
+                player,
+                people: &mut people,
+                vehicles: &mut [],
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            combat.step(&mut field, Trigger::default(), dt);
+            player.update(&physics, Default::default(), dt);
+            (
+                combat.magazines.is_out(Some(GUN)),
+                combat.magazines.in_hand(),
+            )
+        };
+        assert_eq!(step(&mut combat, &mut player), (true, Some(77)));
+        assert!(player.stagger(&crate::player::tests::blast(Vec3::Z), false));
+        let mut steps = 0;
+        while steps == 0 || player.driven.is_some() {
+            assert_eq!(step(&mut combat, &mut player), (true, None), "{steps}");
+            steps += 1;
+            assert!(steps < 120, "it ends");
+        }
+        assert_eq!(step(&mut combat, &mut player), (true, None), "after it");
+        combat.rifle_rounds.clip = size;
+        assert_eq!(step(&mut combat, &mut player), (false, None));
     }
 
     /// Taking up or putting down someone she carries, her weapons and a
