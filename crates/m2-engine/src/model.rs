@@ -865,6 +865,7 @@ impl MaterialCache {
                 .and_then(|t| self.uploaded(t))
                 .map_or(0, |t| t.flags),
             depth_fade: fade.map(|f| f.0),
+            shadow_only: flags::shadow_only(material.flags),
             ..MaterialDesc::default()
         };
         let tinted = debug_tint(material, desc.texture.is_some());
@@ -1175,9 +1176,39 @@ pub mod flags {
     pub const CUT_OUT: u16 = 0x0008;
     /// Both faces drawn: hair, wires, plants, helmets' visors.
     pub const TWO_SIDED: u16 = 0x0010;
+    /// Casts a shadow. From the 360 code: the material loader 0x8256DD60
+    /// keeps it as bit 8, and the models' shadow lists (0x821C9CD8,
+    /// 0x821CB1C8, 0x821CBD88) take only materials with it. They fill draw
+    /// list 0, as `TerrainMeshRenderable::RenderShadow` (0x821F56C8) does.
+    /// Read here only beside [`NOT_IN_COLOUR`]: the port has every solid
+    /// surface cast (docs/fidelity/gaps/leaf-cards-and-wreck-smoke.md).
+    pub const CASTS: u16 = 0x0080;
+    /// Never drawn in colour or depth: stand-ins for a tree's crown or a
+    /// building that only cast its shadow. From the 360 code: the loader
+    /// keeps it as bit 10, and the models' colour lists (0x821C98D0,
+    /// 0x821CADD8, 0x821CBC90, 0x821C9BF0) and depth lists (0x821CA040,
+    /// 0x821CB5F8) leave out materials with it. From samples: 42 materials
+    /// of 39 models have it, all but two with [`CASTS`].
+    pub const NOT_IN_COLOUR: u16 = 0x0200;
     /// Never drawn: every material carrying it is coloured with the
     /// default normal map.
     pub const HIDDEN: u16 = 0x0800;
+
+    /// Whether a model's material of `flags` is drawn in no pass at all.
+    pub fn undrawn(flags: u16) -> bool {
+        flags & HIDDEN != 0 || flags & (NOT_IN_COLOUR | CASTS) == NOT_IN_COLOUR
+    }
+
+    /// Whether a model's material of `flags` is drawn into shadows alone.
+    pub fn shadow_only(flags: u16) -> bool {
+        !undrawn(flags) && flags & NOT_IN_COLOUR != 0
+    }
+}
+
+/// Whether the surfaces of material `m` of `materials` are drawn in any
+/// pass ([`flags::undrawn`]).
+fn in_some_pass(materials: &[Material], m: usize) -> bool {
+    materials.get(m).is_none_or(|m| !flags::undrawn(m.flags))
 }
 
 /// Whether to draw `material` solid magenta, to find a surface on screen:
@@ -2453,12 +2484,7 @@ impl CpuModel {
                     .material_ranges
                     .iter()
                     .filter(|r| r.start_index + r.index_count() <= group.indices.len() as u32)
-                    .filter(|r| {
-                        model
-                            .materials
-                            .get(r.material as usize)
-                            .is_none_or(|m| m.flags & flags::HIDDEN == 0)
-                    })
+                    .filter(|r| in_some_pass(&model.materials, r.material as usize))
                     .map(|r| (r.start_index, r.index_count(), r.material as usize))
                     .collect();
                 let (ranges, indices, topology, members) = if geometry.kind == GeometryKind::Tiny {
@@ -3031,7 +3057,7 @@ impl GpuModel {
         // their base texture.
         if std::env::var("M2_LOG_FOLIAGE").as_deref() == Ok("on") {
             for m in &cpu.materials {
-                if m.flags & flags::HIDDEN == 0
+                if !flags::undrawn(m.flags)
                     && base_texture(m).is_none_or(|t| materials.texture(t).is_none())
                 {
                     eprintln!(
@@ -4389,6 +4415,39 @@ mod tests {
         assert!(backend.material(b).double_sided);
         cache.set_double_sided(&mut backend, false).unwrap();
         assert!(!backend.material(b).double_sided);
+    }
+
+    /// The 360's colour and depth lists leave out a material of flag
+    /// 0x0200, its shadow list takes one of 0x0080 (0x821C98D0,
+    /// 0x821CA040, 0x821C9CD8): a tree's crown stand-in (0x0298) only
+    /// casts, one that doesn't even cast is drawn nowhere, and its leaves
+    /// (0x0418, 0x0098) are drawn.
+    #[test]
+    fn a_stand_in_that_only_casts_is_kept_out_of_the_colour_picture() {
+        let mut backend = NullBackend::new();
+        let mut cache = MaterialCache::new();
+        let of = |flags: u16| Material {
+            flags,
+            ..material(u32::from(flags), 0)
+        };
+        let materials: Vec<Material> = [0x0298, 0x0288, 0x0280, 0x0200, 0x0800, 0x0418, 0x0098, 0]
+            .into_iter()
+            .map(of)
+            .collect();
+        let made: Vec<(bool, bool)> = (0..materials.len())
+            .map(|m| {
+                let id = cache.material(&mut backend, &materials[m]).unwrap();
+                (
+                    in_some_pass(&materials, m),
+                    backend.material(id).shadow_only,
+                )
+            })
+            .collect();
+        let (casts, nowhere, drawn) = ((true, true), (false, false), (true, false));
+        assert_eq!(
+            made,
+            [casts, casts, casts, nowhere, nowhere, drawn, drawn, drawn]
+        );
     }
 
     #[test]

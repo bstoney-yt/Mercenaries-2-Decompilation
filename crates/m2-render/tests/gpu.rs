@@ -1161,6 +1161,89 @@ fn objects_shadow_what_the_sun_lights_behind_them() {
     assert!(s.abs_diff(l) <= 2, "unshadowed {s}, {l}");
 }
 
+/// A stand-in that only casts (the game's material flag 0x0200) shades the
+/// ground as a drawn one does, and is not in the picture itself.
+#[test]
+fn a_shadow_only_surface_casts_and_is_not_seen() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    let blend = BlendMode::Masked { cutoff: 0.5 };
+    for (id, blend, shadow_only) in [
+        (1, BlendMode::Opaque, false),
+        (2, blend, false),
+        (3, blend, true),
+        (4, BlendMode::Opaque, true),
+    ] {
+        let desc = MaterialDesc {
+            blend,
+            shadow_only,
+            double_sided: true,
+            // The cards red over the white ground.
+            color: if id == 1 {
+                [1.0; 4]
+            } else {
+                [1.0, 0.0, 0.0, 1.0]
+            },
+            ..MaterialDesc::default()
+        };
+        b.set_material(MaterialId(id), &desc).unwrap();
+    }
+    let mut v = View::perspective(
+        Vec3::new(0.0, 6.0, -6.0),
+        Vec3::new(0.0, -1.0, 1.0),
+        60f32.to_radians(),
+        1.0,
+        0.1,
+        100.0,
+    );
+    v.lighting.sun_direction = Vec3::new(1.0, -1.0, 0.0);
+    let up = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let ground = Mat4::from_scale(Vec3::splat(10.0)) * up;
+    let slab = Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0)) * up;
+    let at = |p: Vec3| {
+        let c = (v.projection * v.view).project_point3(p);
+        (
+            ((c.x * 0.5 + 0.5) * SIZE as f32) as u32,
+            ((0.5 - c.y * 0.5) * SIZE as f32) as u32,
+        )
+    };
+    let mut frame = |slab_material: Option<u32>| {
+        b.begin_frame(&v).unwrap();
+        b.draw(&draw(vb, ib, 1, ground)).unwrap();
+        if let Some(m) = slab_material {
+            b.draw(&draw(vb, ib, m, slab)).unwrap();
+        }
+        b.end_frame().unwrap();
+        b.read_pixels().unwrap()
+    };
+    let bare = frame(None);
+    let shadow = at(Vec3::new(2.0, 0.0, 0.0));
+    let card = at(Vec3::new(-0.5, 2.0, 0.0));
+    let red = |rgba: &[u8], (x, y)| i32::from(pixel(rgba, x, y)[0]);
+    let seen = frame(Some(2));
+    assert_ne!(
+        pixel(&seen, card.0, card.1),
+        pixel(&bare, card.0, card.1),
+        "a drawn card shows"
+    );
+    for m in [3, 4] {
+        let only = frame(Some(m));
+        assert!(
+            red(&only, shadow) + 40 < red(&bare, shadow),
+            "material {m} casts"
+        );
+        assert!(
+            (red(&only, shadow) - red(&seen, shadow)).abs() <= 2,
+            "material {m} casts as a drawn one"
+        );
+        assert_eq!(
+            pixel(&only, card.0, card.1),
+            pixel(&bare, card.0, card.1),
+            "material {m} is not seen"
+        );
+    }
+}
+
 /// Draws out of view leave the depth, world and glow passes but not the
 /// shadows': the picture is the same to the byte for fewer draws.
 #[test]

@@ -217,6 +217,9 @@ pub struct MaterialDesc {
     pub water_fade: f32,
     /// Fades alpha out with view depth ([`DepthFade`]).
     pub depth_fade: Option<DepthFade>,
+    /// Drawn into the shadow maps alone, never in colour or depth: a
+    /// stand-in that only casts (the game's material flag 0x0200).
+    pub shadow_only: bool,
 }
 
 /// Alpha scaled by view depth (metres along the view, not the distance):
@@ -334,6 +337,7 @@ impl Default for MaterialDesc {
             water_waves: 1.0,
             water_fade: 8.0,
             depth_fade: None,
+            shadow_only: false,
         }
     }
 }
