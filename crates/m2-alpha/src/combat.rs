@@ -9328,6 +9328,16 @@ impl Combat {
         }
     }
 
+    /// What the `gunships` and the `pursuers` ask of their guns this frame.
+    pub fn ask_guns(
+        &mut self,
+        gunships: &crate::gunships::Gunships,
+        pursuers: &crate::pursuers::Pursuers,
+    ) {
+        self.pilot_shots = gunships.shots.clone();
+        self.pilot_shots.extend(pursuers.shots.iter().copied());
+    }
+
     /// AI pilots' guns ([`pilot_shots`](Self::pilot_shots)): each fires
     /// its first mount's weapon at the point its pilot asks, each round
     /// strayed in its own cone ([`Combat::fire_mount`]), as her gunners' rounds are

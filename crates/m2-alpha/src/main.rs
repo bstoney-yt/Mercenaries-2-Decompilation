@@ -152,6 +152,7 @@ mod prompt_row;
 mod props;
 mod puppet;
 mod pursuers;
+mod pursuit_gun_check;
 mod raised_vehicle_check;
 mod raw;
 mod reinforce;
@@ -415,6 +416,9 @@ struct Options {
     /// `--crew-gun-check`: which guns of crewed vehicles fire at her
     /// ([`crew_gun_check`]).
     crew_gun_check: bool,
+    /// `--pursuit-gun-check`: whether the gun of a pursuit's jeep is fired by
+    /// its gunner alone ([`pursuit_gun_check`]).
+    pursuit_gun_check: bool,
     /// `--mounted-gun-check`: whether the wager's three mounted guns are
     /// drawn and show their reticles, and hers after ([`mounted_gun_check`]).
     mounted_gun_check: bool,
@@ -1301,6 +1305,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--vehicle-round-check" => o.vehicle_round_check = true,
             "--vehicle-sounds-check" => o.vehicle_sounds_check = true,
             "--gunner-wander-check" => o.gunner_wander_check = true,
+            "--pursuit-gun-check" => o.pursuit_gun_check = true,
             "--coupled-guns-check" => o.coupled_guns_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
@@ -2683,6 +2688,13 @@ fn run(
             anyhow::bail!("--crew-gun-check needs the game (--install)");
         };
         let pass = crew_gun_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.pursuit_gun_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--pursuit-gun-check needs the game (--install)");
+        };
+        let pass = pursuit_gun_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.mounted_gun_check {

@@ -2956,10 +2956,7 @@ impl Game {
                     &hints,
                     dt,
                 );
-                self.combat.pilot_shots = self.gunships.shots.clone();
-                self.combat
-                    .pilot_shots
-                    .extend(self.pursuers.shots.iter().copied());
+                self.combat.ask_guns(&self.gunships, &self.pursuers);
                 self.combat.pilot_view = Some((self.camera.position, self.camera.forward()));
                 // Soldiers' pauses are doubled while out of her view
                 // (0x822F0098).
