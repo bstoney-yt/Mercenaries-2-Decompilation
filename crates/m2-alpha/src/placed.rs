@@ -227,6 +227,9 @@ pub struct Placed {
     /// 360 code: a seat with a rider is taken (0x8229CD10), and its
     /// entrance unusable (0x8229E040).
     pub taken: HashSet<u32>,
+    /// Tests: how many times a template was asked what it is.
+    #[cfg(test)]
+    asked: std::cell::Cell<usize>,
     /// Seconds to the next look over the props ([`SYNC_EVERY`]).
     wait: f32,
 }
@@ -341,9 +344,23 @@ impl Placed {
             return Counts::default();
         }
         self.wait = SYNC_EVERY;
+        // Few of the props up are any of these, and many share a template:
+        // each template is asked after once, and only what counts is kept
+        // (#1759: twice a second, copying all of 89,000 props and asking
+        // after each took 12 to 14 ms; this takes 1.4).
+        let mut kinds: HashMap<u32, Option<Kind>> = HashMap::new();
         let shown: HashMap<u32, (u32, Vec3, Quat)> = props
             .shown()
             .filter(|(_, p)| !p.wrecked && p.template != 0)
+            .filter(|(e, p)| {
+                let asked = || {
+                    #[cfg(test)]
+                    self.asked.set(self.asked.get() + 1);
+                    kind(templates, p.template)
+                };
+                kinds.entry(p.template).or_insert_with(asked).is_some()
+                    || self.known.contains_key(e)
+            })
             .map(|(e, p)| (e, (p.template, p.position, p.rotation)))
             .collect();
         self.known.retain(|e, (kind, t)| {
@@ -359,7 +376,7 @@ impl Placed {
             if self.known.contains_key(&e) {
                 continue;
             }
-            let Some(kind) = kind(templates, t) else {
+            let Some(kind) = kinds.get(&t).copied().flatten() else {
                 continue;
             };
             self.known.insert(e, (kind, t));
@@ -953,6 +970,30 @@ mod tests {
         assert_eq!(kind(&db, 0x8000_a277), Some(Kind::Pickup));
         assert_eq!(kind(&db, 0x8000_a278), Some(Kind::Crate));
         assert_eq!(kind(&db, 0x1234), None);
+    }
+
+    /// #1759: every prop up was asked after in full twice a second.
+    #[test]
+    fn a_look_over_the_props_asks_after_each_template_once() {
+        let db = db();
+        let mut props = Props::default();
+        let bounds = (Vec3::ZERO, Vec3::ONE);
+        for e in 1..=300 {
+            let t = [0x1234, 0x1235, 0x8000_6ea9][e as usize % 3];
+            props.show_box_for_test(e, Vec3::X * e as f32, t, bounds);
+        }
+        props.show_box_for_test(301, Vec3::ZERO, 0x8000_855d, bounds);
+        let mut placed = Placed::default();
+        let taken = placed.sync(&props, &mut Flights::default(), &db, SYNC_EVERY);
+        assert_eq!((taken.pickups, taken.crates, taken.emplaced), (100, 1, 0));
+        assert!(placed.is_pickup(2) && !placed.is_pickup(3));
+        assert_eq!(placed.asked.get(), 4);
+        // One gone is let go of, the rest kept.
+        props.hide(&mut Physics::new(), [2]);
+        let taken = placed.sync(&props, &mut Flights::default(), &db, SYNC_EVERY);
+        assert_eq!((taken.pickups, taken.crates), (0, 0));
+        assert!(!placed.is_pickup(2) && placed.is_pickup(5));
+        assert_eq!(placed.known.len(), 100);
     }
 
     #[test]

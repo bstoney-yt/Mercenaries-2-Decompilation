@@ -1595,10 +1595,14 @@ impl SentOff {
         })
     }
 
-    /// The parts sent off as `pieces`, each a body by its own shape.
+    /// The parts sent off as `pieces`, each a body by its own shape, or a
+    /// falling point if it is too small ([`is_point`](Self::is_point)).
     pub fn of_pieces(pieces: Loose) -> Self {
+        let across = |p: &LoosePiece| p.extent().max_element();
         Self {
-            small: vec![false; pieces.pieces.len()],
+            small: (pieces.pieces.iter())
+                .map(|p| across(p) < DEBRIS_BODY_MIN)
+                .collect(),
             bodied: vec![true; pieces.pieces.len()],
             pieces,
         }
