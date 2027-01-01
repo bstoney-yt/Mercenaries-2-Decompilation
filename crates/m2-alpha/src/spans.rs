@@ -6,6 +6,7 @@
 //! its own time, so the parts don't add up to the whole.
 
 use std::cell::RefCell;
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 thread_local! {
@@ -123,9 +124,60 @@ pub fn describe(spent: &[(&'static str, Duration)], span: f32, most: usize) -> S
         .join(", ")
 }
 
+/// Logs a line as `eprintln!` does, but in one write. `eprintln!` writes
+/// each piece between its values on its own, as standard error keeps
+/// nothing back: once finding what a blast reaches was cheaper, 31 of the
+/// 37 ms of a step 30 bombs went off in were the lines for what broke
+/// (#1759, a made-up city of 4,000 props, to a file). For lines that come
+/// many to a step.
+macro_rules! say {
+    ($($line:tt)*) => {
+        $crate::spans::write_line(format_args!($($line)*))
+    };
+}
+pub(crate) use say;
+
+/// Writes [`say!`]'s `line`.
+pub fn write_line(line: std::fmt::Arguments<'_>) {
+    let line = format!("{line}\n");
+    let _ = Log.write_all(line.as_bytes());
+}
+
+/// Standard error, what each write holds written at once.
+struct Log;
+
+impl Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        WRITES.set(WRITES.get() + 1);
+        eprint!("{}", String::from_utf8_lossy(bytes));
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the writes [`say!`]'s lines have taken.
+    pub static WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_said_is_one_write() {
+        let before = WRITES.get();
+        say!("{} of {}, {:.1}", 1, 2, 3.0);
+        assert_eq!(WRITES.get() - before, 1);
+        // Written as `eprintln!` writes, the same line takes many.
+        let _ = writeln!(Log, "{} of {}, {:.1}", 1, 2, 3.0);
+        assert!(WRITES.get() - before > 4);
+    }
 
     #[test]
     fn spans_sum_by_name_longest_first() {
