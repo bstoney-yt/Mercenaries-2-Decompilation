@@ -207,6 +207,18 @@ fn pursue(spec: &VehicleSpec, crew: &[(String, String)]) -> Option<Seen> {
 mod tests {
     use super::*;
 
+    // The check's own scene, with a stand-in for the game's helicopter: it
+    // fires for its pilot alone (0x822B1250) and sinks without him
+    // (0x821A1DC0).
+    #[test]
+    fn a_pursuits_helicopter_falls_silent_with_its_pilot() {
+        let mut spec = crate::combat::tests::gunship(0.0).spec;
+        spec.tuning.flight = Some(m2_engine::tuning::FlightTuning::DEFAULT);
+        let crew = [("seat_driver".to_owned(), "VZ Soldier".to_owned())];
+        let seen = pursue(&spec, &crew).expect("in play");
+        assert!(seen.holds(), "{seen:?}");
+    }
+
     /// The check passes a helicopter that fires for its pilot alone and
     /// sinks without him: not one that fires or flies on, nor one that
     /// never fired.

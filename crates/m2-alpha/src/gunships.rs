@@ -468,7 +468,9 @@ impl Gunships {
     /// where it comes in as soon as its vehicle has loaded, its pilot then
     /// attacking her (at `her`, moving `her_velocity`) and asking its gun
     /// to fire ([`shots`](Self::shots)); leaving, it flies on 1000 m the
-    /// way it heads. Leaving or not, one past the pursuit's leash for a
+    /// way it heads. With its pilot shot nobody steers it or fires, but for
+    /// her if she is in it: it drifts ahead and sinks ([`let_go`]).
+    /// Leaving or not, one past the pursuit's leash for a
     /// helicopter (400 m from her, `Pursuer_CheckRange` 0x82236588, run
     /// each pursuit tick whether a pursuit is under way or not) is taken
     /// off the pursuit and removed, but for its slot if she sits in it (body
@@ -556,6 +558,21 @@ impl Gunships {
                     g.template
                 );
                 drop.push(i);
+                continue;
+            }
+            // Its pilot shot: his mind alone steered it and fired his guns.
+            // Ours keeps its leash and its place in the pursuit's count. The
+            // 360 does while anyone is aboard; one with nobody in it goes to
+            // the waiting list and frees its place (0x82236588, 0x82236F80;
+            // `docs/fidelity/gaps/helicopter-pilot-shot.md`). Those flown for
+            // an order have their own check
+            // ([`check_pilots`](Self::check_pilots)).
+            if g.ordered.is_none() && !crate::combat::manned(v, name_hash("seat_driver")) {
+                let aboard = hers == Some(id);
+                physics.set_ai_pilot(id, !aboard);
+                if !aboard {
+                    let_go(physics, id);
+                }
                 continue;
             }
             let velocity = physics.vehicle_velocity(id);
@@ -688,6 +705,23 @@ impl Gunships {
     }
 }
 
+/// Leaves the gunship `id` with nobody at its stick. From the 360 code:
+/// the tasks that steer a helicopter and fire its pilot's guns go on only
+/// for a mind in his kind of seat (0x822B1250, 0x822AF0E0, 0x822AEDB8); his
+/// way out of it zeroes the climb, turn, ahead and sideways inputs
+/// (0x8229EA68, 0x8218C018); and with no driver (0x8218C370) the physics
+/// pushes the stick ahead, sideways and down (0x821A1DC0, which
+/// [`Physics::set_driver`] turns on). Its handling stays the AI's: a
+/// player aboard alone changes that (0x8218BF90, 0x8218C1F0). Inferred:
+/// that this starts at the shot, where the 360's pilot holds the seat until
+/// his death's clip is over.
+fn let_go(physics: &mut Physics, id: m2_engine::VehicleId) {
+    physics.set_driver(id, None);
+    physics.drive(id, crate::game::driverless_controls());
+    physics.strafe(id, 0.0);
+    physics.fly(id, 0.0);
+}
+
 /// A pilot for `spec`, by its own tuning.
 fn pilot_of(spec: &m2_engine::VehicleSpec) -> HeliPilot {
     let t = &spec.tuning;
@@ -707,6 +741,7 @@ pub fn lost_her(unseen: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use m2_math::glam::Mat4;
 
     /// A pursuit's gunship past its leash leaves its slot and the world.
     #[test]
@@ -750,6 +785,7 @@ mod tests {
         let from = Vec3::new(0.0, 40.0, 0.0);
         assert_eq!(g.send("Vza", "x".into(), from, Vec3::Z), entity);
         let mut v = crate::scene::tests::parked(Some(entity), None);
+        v.crew = vec![("seat_driver".into(), "VZ Soldier".into())];
         let id = physics.add_vehicle(&v.spec, from, 0.0);
         v.id = Some(id);
         g.out[0].pilot = Some(pilot_of(&v.spec));
@@ -775,6 +811,158 @@ mod tests {
         assert!(run(&mut g, Some("Chi"), a).0 > 0);
         g.out[0].ordered = Some((1, Duty::AtHer));
         assert!(run(&mut g, Some("Vza"), a).0 > 0);
+    }
+
+    const DT: f32 = 1.0 / 60.0;
+
+    /// A pursuit's helicopter sent at her (at the origin) over a flat
+    /// field, its pilot and its gunner aboard.
+    struct Chase {
+        g: Gunships,
+        physics: Physics,
+        vehicles: [ParkedVehicle; 1],
+        /// Whether she is in it.
+        hers: bool,
+    }
+
+    impl Chase {
+        fn new() -> Self {
+            let mut g = Gunships::default();
+            let from = Vec3::new(0.0, 60.0, 150.0);
+            let entity = g.send("Vza", "Alouette3".into(), from, Vec3::ZERO);
+            let mut v = crate::combat::tests::gunship(0.0);
+            v.spot = Some((entity, from, 0.0));
+            // Slower with an AI's handling than with its own.
+            let slow = FlightTuning {
+                climb: FlightTuning::DEFAULT.climb * 0.5,
+                forward: FlightTuning::DEFAULT.forward * 0.5,
+                ..FlightTuning::DEFAULT
+            };
+            v.spec.tuning.flight = Some(FlightTuning::DEFAULT);
+            v.spec.tuning.flight_ai = Some(slow);
+            v.crew = ["seat_driver", "seat_gunner"]
+                .map(|s| (s.to_owned(), "VZ Soldier".to_owned()))
+                .to_vec();
+            Self {
+                g,
+                physics: crate::npc::tests::ground(),
+                vehicles: [v],
+                hers: false,
+            }
+        }
+
+        /// One step of its pilot, the shots he asks for.
+        fn fly(&mut self) -> usize {
+            let hers = self.vehicles[0].id.filter(|_| self.hers);
+            let (her, still) = (Vec3::ZERO, Vec3::ZERO);
+            let all = &mut self.vehicles;
+            (self.g).fly(&mut self.physics, all, her, still, hers, || 0.5, DT);
+            self.g.shots.len()
+        }
+
+        /// Flies it for `ticks`; the shots asked for.
+        fn run(&mut self, ticks: usize) -> usize {
+            let mut shots = 0;
+            for _ in 0..ticks {
+                shots += self.fly();
+                self.physics.step(DT);
+            }
+            shots
+        }
+
+        fn empty(&mut self, seat: &str) {
+            self.vehicles[0].crew.retain(|(s, _)| s != seat);
+        }
+
+        fn id(&self) -> m2_engine::VehicleId {
+            self.vehicles[0].id.unwrap()
+        }
+
+        fn place(&self) -> Mat4 {
+            self.physics.vehicle_transform(self.id()).unwrap()
+        }
+    }
+
+    // From the 360 code: a pursuit's helicopter is steered and its pilot's
+    // guns fired by his mind alone (0x822B1250, 0x822AF0E0, 0x822AEDB8: only
+    // in his kind of seat); his way out of it zeroes the four inputs
+    // (0x8229EA68, 0x8218C018), and with no driver the stick is pushed
+    // ahead, sideways and down (0x821A1DC0, 0x8218C370). It keeps the AI's
+    // handling, no player being aboard (0x8218BF90, 0x8218C1F0).
+    #[test]
+    fn a_gunship_whose_pilot_is_shot_falls_silent_and_sinks() {
+        let (mut ours, mut free) = (Chase::new(), Chase::new());
+        assert!(ours.run(900) > 0, "its pilot never fired");
+        free.run(900);
+        assert_eq!(ours.place(), free.place(), "the same flight so far");
+        ours.empty("seat_driver");
+        let from = ours.place().w_axis.y;
+        for tick in 0..240 {
+            assert_eq!(ours.fly(), 0, "nobody fires, tick {tick}");
+            ours.physics.step(DT);
+            // The same one with its stick let go and nobody at it.
+            let id = free.id();
+            free.physics.set_driver(id, None);
+            free.physics.drive(id, Default::default());
+            free.physics.strafe(id, 0.0);
+            free.physics.fly(id, 0.0);
+            free.physics.step(DT);
+            assert_eq!(ours.place(), free.place(), "tick {tick}");
+        }
+        let (m, v) = (ours.place(), ours.physics.vehicle_velocity(ours.id()));
+        assert!(m.w_axis.y < from - 2.0, "from {from} m to {}", m.w_axis.y);
+        assert!(v.y < -0.5 && v.with_y(0.0).length() > 0.5, "{v}");
+        // Still one of the pursuit's, its gunner being aboard (0x82236588).
+        assert_eq!(ours.g.out("Vza"), 1);
+    }
+
+    /// Nothing changes with its pilot alive: shot, the gunner beside him
+    /// neither stops its guns nor moves it.
+    #[test]
+    fn a_gunship_flies_and_fires_on_without_its_gunner() {
+        let (mut whole, mut short) = (Chase::new(), Chase::new());
+        whole.run(300);
+        short.run(300);
+        short.empty("seat_gunner");
+        let (a, b) = (whole.run(900), short.run(900));
+        assert!(a > 0 && a == b, "{a} shots with him, {b} without");
+        assert_eq!(whole.place(), short.place());
+        assert!(short.place().w_axis.y > 10.0, "it stays up");
+    }
+
+    /// With her at its controls they are hers: it climbs as she asks, on its
+    /// own handling, as with a player aboard (0x8218BF90, 0x8218C1F0).
+    #[test]
+    fn a_gunship_she_flies_is_left_to_her() {
+        let (mut ours, mut free) = (Chase::new(), Chase::new());
+        ours.run(300);
+        free.run(300);
+        ours.vehicles[0].crew.clear();
+        ours.hers = true;
+        let from = ours.place().w_axis.y;
+        for tick in 0..120 {
+            for c in [&mut ours, &mut free] {
+                let (id, p) = (c.id(), &mut c.physics);
+                p.set_driver(id, Some(m2_engine::Driver::Player));
+                p.drive(id, Default::default());
+                p.strafe(id, 0.0);
+                p.fly(id, 1.0);
+            }
+            assert_eq!(ours.fly(), 0);
+            let id = free.id();
+            free.physics.set_ai_pilot(id, false);
+            ours.physics.step(DT);
+            free.physics.step(DT);
+            assert_eq!(ours.place(), free.place(), "tick {tick}");
+        }
+        assert!(ours.place().w_axis.y > from + 2.0);
+        // Out of it again, nobody has it: an empty one's AI handling.
+        ours.hers = false;
+        for _ in 0..240 {
+            assert_eq!(ours.fly(), 0);
+            ours.physics.step(DT);
+        }
+        assert!(ours.physics.vehicle_velocity(ours.id()).y < -0.5);
     }
 
     /// JetCon001's attack helicopter: the scripts' own, flown at her for
