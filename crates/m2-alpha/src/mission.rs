@@ -64,6 +64,7 @@ use crate::support::{self, FALLBACK_AFTER, Kind};
 #[cfg(test)]
 mod pda_pause;
 mod script_buttons;
+pub(crate) mod starter_check;
 pub use script_buttons::{play_tick, selection};
 
 /// The scripts run ten times a second.
@@ -9978,6 +9979,16 @@ fn is_spawn(world: &m2_engine::World, guid: u32) -> bool {
     world.index.spawns.iter().any(|s| s.entity == guid)
 }
 
+/// The prop of the scene (a building, no vehicle) that `guid` came in
+/// aboard as a starter: the PMC HQ's interior for Fiona, an outpost piece
+/// for a recruit. None for one of an army (an emplaced gun's gunner).
+fn starter_of(mission: &Mission, props: &crate::props::Props, guid: u32) -> Option<u32> {
+    let w = mission.world().borrow();
+    let from = *w.crew_riders.get(&guid)?;
+    let name = &w.objects.get(&guid)?.name;
+    (props.get(from).is_some() && crate::npc::faction_of(name).is_none()).then_some(from)
+}
+
 /// Those following her ride with her (inferred: the engine's `Follow`
 /// role boards the leader's vehicle; the scripts board a follower only
 /// for the transit helicopter, `MrxFollow` on `transitStart`): one within
@@ -12546,6 +12557,20 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             eprintln!("people: {guid:08x} made in their seat ({seated:?}) in {vehicle:#x}");
             return false;
         }
+        // A prop's starter back in the seat they came in (Fiona at her desk
+        // after a talk): seated by `Hijacks::seat_prop_riders`, which says
+        // where they are. As a passenger besides, they were put at the
+        // building's origin each step ([`ride_along`]) and at the desk
+        // again each frame, and the icon over them flickered. From the 360
+        // code: seating links them to the seat's owner by the seat's node
+        // (0x8229B580), and there the linked objects' pass puts them
+        // (`LinkPlace_Children` 0x8225D6E8).
+        Command::EnterVehicle { guid, vehicle, .. }
+            if starter_of(mission, &game.scene.props, *guid) == Some(*vehicle) =>
+        {
+            eprintln!("people: {guid:08x} sits down again on prop {vehicle:#x}");
+            return false;
+        }
         // Anyone else they seat in a vehicle that isn't hers rides in it.
         // Before, they were taken for followers: gone from play and, 15 s
         // on, set down at her side; one not in play yet stayed out of it
@@ -12653,8 +12678,12 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                         // put at a hardpoint): comes in there, or moves if
                         // in play. Any other of theirs on foot (a soldier
                         // delivery's, set down): brought into play there.
+                        // A prop's starter out of their seat (the PMC HQ's
+                        // Fiona) is stood by [`People::stand_scripted`].
                         if is_spawn(world, *guid) {
                             scene.people.put(*guid, at);
+                        } else if starter_of(mission, &scene.props, *guid).is_some() {
+                            scene.people.move_standing(*guid, at);
                         } else if (seated(mission, *guid) || !scene.people.move_scripted(*guid, at))
                             && let Some((template, model)) =
                                 scripted_person(mission, &world.index.template_db, *guid)

@@ -1284,8 +1284,8 @@ impl Props {
         self.make_body(physics, entity);
     }
 
-    /// Tests: `entity` shown at `at`, its model loaded (an empty one).
-    #[cfg(test)]
+    /// Tests and `--starter-talk-check`: `entity` shown at `at`, its model
+    /// loaded (an empty one).
     pub(crate) fn show_for_test(&mut self, entity: u32, at: Vec3) {
         let model = 0x7e57_0000 | entity;
         self.shown.insert(
@@ -1303,7 +1303,7 @@ impl Props {
         self.models.insert(
             model,
             Some(PropModel {
-                gpu: crate::npc::tests::empty_model(),
+                gpu: crate::npc::empty_model(),
                 collision: None,
                 wreck: None,
                 breakup: None,
