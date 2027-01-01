@@ -2956,10 +2956,7 @@ impl Game {
                     &hints,
                     dt,
                 );
-                self.combat.pilot_shots = self.gunships.shots.clone();
-                self.combat
-                    .pilot_shots
-                    .extend(self.pursuers.shots.iter().copied());
+                self.combat.ask_guns(&self.gunships, &self.pursuers);
                 self.combat.pilot_view = Some((self.camera.position, self.camera.forward()));
                 // Soldiers' pauses are doubled while out of her view
                 // (0x822F0098).
@@ -12495,6 +12492,151 @@ mod tests {
         assert_eq!(game.combat.gun_states_for_test(), 0);
         assert!(game.scene.people.npcs[0].board_to.is_none());
         assert!(game.stow.is_none() && game.aimed.is_none());
+    }
+
+    /// The frames in which guns go off in `frames` of the game's own step,
+    /// with a pursuit's vehicle of `kind`, those of `crew` aboard (seat,
+    /// who), held 30 m behind her and facing her, its gunner's machine gun
+    /// firing 450 a minute in bursts of 3 s with 0.5 s between. She is on
+    /// foot, or `driving`.
+    fn pursuit_gun(
+        kind: crate::pursuers::Kind,
+        crew: &[(&str, &str)],
+        driving: bool,
+        frames: usize,
+    ) -> Vec<usize> {
+        let mut game = pursued(kind, crew, driving);
+        fired_on_her(&mut game, frames)
+    }
+
+    /// The scene of [`pursuit_gun`]: the pursuit's vehicle is the first.
+    fn pursued(kind: crate::pursuers::Kind, crew: &[(&str, &str)], driving: bool) -> Game {
+        use crate::pursuers::Kind;
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        game.on_foot = true;
+        let mut world = World::by_hand(m2_engine::WorldIndex::default()).unwrap();
+        world.physics = crate::npc::tests::ground();
+        let her = Vec3::Z * 30.0;
+        let mut gun = crate::combat::tests::gun(2, 300, false);
+        gun.hint = Some(m2_engine::weapons::FireHint {
+            min_range: 0.0,
+            range: 75.0,
+            angle: 2,
+            on: 3.0,
+            off: 0.5,
+            on_close: 3.0,
+            off_close: 0.5,
+            against: [3, 1, 0, 0],
+            kinds: [3, 1],
+            single: false,
+        });
+        let mut spec = crate::npc::tests::tank(Default::default());
+        if kind != Kind::Tank {
+            (spec.kind, spec.tracked) = ("car".to_owned(), false);
+        }
+        // Hers is low and short, so that the lines to her run over it.
+        let mut own = spec.clone();
+        (own.kind, own.tracked) = ("car".to_owned(), false);
+        own.bounds = (Vec3::new(-0.8, 0.0, -1.0), Vec3::new(0.8, 0.8, 1.0));
+        own.hull = own.bounds;
+        for w in &mut own.wheels {
+            w.centre = Vec3::new(0.7 * w.centre.x.signum(), 0.4, 0.7 * w.centre.z.signum());
+        }
+        spec.armed = vec![m2_engine::weapons::Mounted {
+            seat: m2_assets::name_hash("seat_gunner"),
+            priority: 0,
+            nodes: Vec::new(),
+            weapon: gun,
+        }];
+        let entity = sent(&mut game, kind);
+        let id = world.physics.add_vehicle(&spec, Vec3::Y * 0.1, 0.0);
+        let mut v = crate::traffic::tests::parked(spec, id, entity);
+        (v.guid, v.spot) = (None, Some((entity, Vec3::ZERO, 0.0)));
+        v.crew = (crew.iter())
+            .map(|&(seat, who)| (seat.to_owned(), who.to_owned()))
+            .collect();
+        game.scene.vehicles.push(v);
+        let player = game.scene.player.as_mut().unwrap();
+        player.character.position = her;
+        player.landed = true;
+        if driving {
+            let id = world.physics.add_vehicle(&own, her + Vec3::Y * 0.1, 0.0);
+            let mut hers = crate::traffic::tests::parked(own, id, 0x90);
+            (hers.guid, hers.spot) = (None, Some((0x90, her, 0.0)));
+            game.scene.vehicles.push(hers);
+            (player.driving, player.seated) = (Some(1), true);
+        }
+        game.scene.world = Some(world);
+        game
+    }
+
+    /// The frames of `frames` in which a round leaves a gun, once for each.
+    fn fired_on_her(game: &mut Game, frames: usize) -> Vec<usize> {
+        let mut shots = Vec::new();
+        for frame in 0..frames {
+            // She outlives it, and it stays where it is.
+            game.combat.hp = game.combat.max_hp;
+            let world = game.scene.world.as_mut().unwrap();
+            for (v, z) in game.scene.vehicles.iter_mut().zip([0.0, 30.0]) {
+                v.damage = 0.0;
+                let id = v.id.expect("in play");
+                let at = Vec3::new(0.0, 0.1, z);
+                (world.physics).place_vehicle(id, at, m2_math::glam::Quat::IDENTITY);
+            }
+            game.step(Intent::default(), 1.0 / 60.0);
+            let heard = game.combat.take_sounds();
+            let rounds = heard
+                .iter()
+                .filter(|s| matches!(s, crate::combat::Sound::Shot { .. }));
+            shots.extend(rounds.map(|_| frame));
+        }
+        shots
+    }
+
+    const PURSUIT_CREW: [(&str, &str); 2] =
+        [("seat_driver", "VZ Soldier"), ("seat_gunner", "VZ Soldier")];
+
+    // From the 360 code: a gunner's mind has one fire control, at its
+    // +0x5C, run once a think by its task (0x822B7C10 -> 0x822C95D8); a
+    // pursuit gives its people a goal and fires nothing itself
+    // (0x82236F80). So the gun of a pursuit's vehicle fires no faster than
+    // it can, in one gunner's bursts.
+    #[test]
+    fn a_pursuits_gun_is_fired_by_its_gunner_alone() {
+        use crate::pursuers::Kind;
+        for (kind, driving) in [
+            (Kind::Car, false),
+            (Kind::Car, true),
+            (Kind::Tank, false),
+            (Kind::Tank, true),
+            (Kind::Boat, false),
+        ] {
+            let shots = pursuit_gun(kind, &PURSUIT_CREW, driving, 600);
+            let what = format!("{kind:?}, driving {driving}: {} rounds", shots.len());
+            // 450 a minute: eight frames from one to the next.
+            let least = shots.windows(2).map(|w| w[1] - w[0]).min();
+            assert!(least.is_some_and(|l| l >= 8), "{what}, {least:?} apart");
+            // 10 s of 3 s bursts and pauses of 0.5 s, or of 1 s unseen.
+            assert!((45..=68).contains(&shots.len()), "{what}");
+        }
+    }
+
+    // From the 360 code: a mind's weapon slots are filled from the seat it
+    // sits in (0x822EE6D8), and the fire control fires what is in them
+    // (0x822C95D8): with nobody at it, a pursuit's gun is silent, from the
+    // start or once its gunner is shot ([`crate::hijack`] takes him off the
+    // crew).
+    #[test]
+    fn a_pursuits_gun_falls_silent_with_its_gunner() {
+        use crate::pursuers::Kind;
+        for kind in [Kind::Car, Kind::Tank, Kind::Boat] {
+            let empty = pursuit_gun(kind, &PURSUIT_CREW[..1], false, 300);
+            assert_eq!(empty, [], "{kind:?}: nobody was ever at it");
+            let mut game = pursued(kind, &PURSUIT_CREW, false);
+            assert!(!fired_on_her(&mut game, 120).is_empty(), "{kind:?}");
+            game.scene.vehicles[0].crew.remove(1);
+            assert_eq!(fired_on_her(&mut game, 300), [], "{kind:?}: he is dead");
+        }
     }
 
     /// A vehicle's gunners aim by their own templates' values, which play
