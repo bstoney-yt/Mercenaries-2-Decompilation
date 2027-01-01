@@ -8671,7 +8671,9 @@ pub(crate) struct Watched {
 }
 
 /// Puts a vehicle where it stands: false while what it stands on hasn't
-/// loaded. A boat on the sea floats on it.
+/// loaded. A boat over water, the sea's or a river's or pool's, is put as
+/// deep as it floats there, level: **invented**, the 360 makes it where its
+/// layer has it.
 ///
 /// One a layer placed (`authored`: its `Transform`'s whole turn) is put
 /// **as authored**, at `at` turned by `authored`, with no fit to the ground
@@ -8729,9 +8731,10 @@ pub(crate) fn place(
                 .map(|(d, _)| top.y - d)
         })
     };
-    // Level, as deep as it floats, where the seabed is under its keel (or
-    // hasn't loaded).
-    let float = physics.sea_at(at.x, at.z).filter(|&water| {
+    // Level, as deep as it floats, where the bed is under its keel (or
+    // hasn't loaded), on a river or pool as on the sea: put on a river's
+    // bed, its floats would throw it up from there.
+    let float = physics.water_at(at.x, at.z).filter(|&water| {
         let keel = water - float_depth(&v.spec) + v.spec.hull.0.y;
         v.spec.is_boat() && ground(at).is_none_or(|h| h < keel)
     });
@@ -11849,6 +11852,44 @@ mod tests {
         // Nor is a layer's dropped into the sea, all round it loaded.
         physics.set_water(0.5);
         assert!(!super::place(&mut physics, &mut off, over, 0.0, up));
+    }
+
+    // VzaCon001's moat and PmcCon004's river: a boat the layers put there
+    // starts on that water, not on its bed.
+    #[test]
+    fn a_boat_on_a_river_above_the_sea_is_placed_afloat() {
+        use m2_math::glam::{Quat, Vec3};
+        let place = |bed: f32| {
+            let mut physics = m2_engine::Physics::new();
+            physics.set_water(-36.0);
+            physics.set_inland(std::sync::Arc::new(m2_assets::water::WaterHeights {
+                columns: 2,
+                rows: 2,
+                cell: 64.0,
+                origin: [-32.0, -32.0],
+                heights: vec![14.0; 4],
+                wet: Vec::new(),
+            }));
+            physics.add_static(
+                m2_engine::StaticKey::Cell(1),
+                &m2_engine::CollisionShape::cuboid(Vec3::new(50.0, 0.5, 50.0)),
+                Vec3::new(0.0, bed - 0.5, 0.0),
+                Quat::IDENTITY,
+            );
+            physics.step(1.0 / 60.0);
+            let mut v = crate::scene::tests::parked(None, None);
+            v.spec.kind = m2_engine::vehicle::BOAT.into();
+            let at = Vec3::new(3.0, 13.0, -2.0);
+            let put = super::Put::Authored(Quat::IDENTITY);
+            assert!(super::place(&mut physics, &mut v, at, 0.0, put));
+            let y = physics.vehicle_transform(v.id.unwrap()).unwrap().w_axis.y;
+            (y, 14.0 - super::float_depth(&v.spec))
+        };
+        let (y, want) = place(4.0);
+        assert!((y - want).abs() < 1e-3, "{y}, want {want}");
+        // Ground over its keel: on it, as before.
+        let (y, _) = place(14.0);
+        assert!(y >= 14.0, "{y}");
     }
 
     // The bail-out prompt's height (0x8242FA70): the lesser of the height
