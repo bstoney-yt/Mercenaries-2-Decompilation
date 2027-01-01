@@ -6345,14 +6345,14 @@ fn make_decals(world: &World, props: &Props, combat: &mut Combat) {
 /// The mark round `s` leaves on the fixed object it struck, if any.
 ///
 /// From the 360 code (`Projectile_HitTest` 0x82296940 into `Decal_Project`
-/// 0x821E59A8, in this order): none on an object that takes no decals, or
+/// 0x821E59A8, in this order): none of a round that has met the water,
+/// which doesn't ask for one; none on an object that takes no decals, or
 /// none of this round's `DamageKey`; then none once the frame has had its
 /// two small ones, a hit that goes on to leave no mark counting as well;
 /// none on the terrain; then one for each surface met near the hit, its
 /// texture by that surface and the round's key, in the table for a hit
 /// that harms what it struck or the one for a hit that does not.
-/// Without the tables (not loaded, not the original's case) the game's
-/// generic marks.
+/// Without the tables (not loaded, not the original's case) none.
 fn mark(
     world: &World,
     props: &Props,
@@ -6363,6 +6363,10 @@ fn mark(
     let (Some(key), Some(along)) = (s.key, s.flew) else {
         return;
     };
+    // What it struck lies under the water's surface: it met that first.
+    if (world.physics.water_at(s.at.x, s.at.z)).is_some_and(|w| s.at.y < w) {
+        return;
+    }
     let db = &world.index.template_db;
     let template = match key {
         StaticKey::Object(i) | StaticKey::Member(i, _) => {
@@ -6388,12 +6392,12 @@ fn mark(
         .triangles_of(key, s.at, kind.reach, decals::PER_PART);
     for (surface, vertices) in decals::cut_marks(&found, s.at, along, kind) {
         let keys = *decals::keys_for(harms, &&db.decal_keys, &&db.harmless_decal_keys);
-        let texture = match (keys, &db.decal_table) {
-            (Some(keys), Some(table)) => decals::texture_for(keys, table, surface, s.kind),
-            _ if kind.large => Some(crate::decal_draw::LARGE_TEXTURE),
-            _ => Some(crate::decal_draw::SMALL_TEXTURE),
+        let (Some(keys), Some(table)) = (keys, &db.decal_table) else {
+            return;
         };
-        let Some(texture) = texture else { continue };
+        let Some(texture) = decals::texture_for(keys, table, surface, s.kind) else {
+            continue;
+        };
         decals.keep(
             kind,
             Decal {
@@ -10727,6 +10731,35 @@ mod tests {
         assert_eq!(small(vec![wall(), wall(), wall()]), 2);
         assert_eq!(small(vec![ground()]), 0);
         assert_eq!(small(vec![ground(), wall(), wall()]), 1);
+    }
+
+    /// From the 360 code: a round that has met the water asks for no mark
+    /// (flag 0x20000000 of its +0x9C, 0x82296940), so what it strikes
+    /// under the surface has none, nor counts it towards the frame's two.
+    #[test]
+    fn a_round_into_the_water_marks_nothing_under_it() {
+        let (mut world, props) = marked_wall(("CONCRETE", "CONCRETE"));
+        world.physics.set_water(2.0);
+        let low = || into_wall(WALL, "Bullet", 1.0);
+        let dry = || {
+            let mut s = low();
+            s.at.y = 3.0;
+            s
+        };
+        let small = |strikes: Vec<_>| marks_of(&world, &props, strikes).0.len();
+        assert_eq!(small(vec![low()]), 0);
+        assert_eq!(small(vec![low(), low(), dry()]), 1);
+    }
+
+    /// A table that did not load shows: no mark, rather than a generic one
+    /// that looks like it worked.
+    #[test]
+    fn without_its_table_a_round_leaves_no_mark() {
+        let (mut world, props) = marked_wall(("CONCRETE", "CONCRETE"));
+        let index = std::sync::Arc::get_mut(&mut world.index).unwrap();
+        index.template_db.harmless_decal_keys = None;
+        let got = marks_of(&world, &props, vec![into_wall(WALL, "Bullet", 1.0)]);
+        assert_eq!(got, (vec![], vec![]));
     }
 
     /// From the 360 code: an object with `DisableDecals` takes none, one

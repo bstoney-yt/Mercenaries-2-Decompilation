@@ -14,6 +14,7 @@ later. Other surfaces, other weapons, look and size were not measured.
 | What | Original | Source | Port |
 |---|---|---|---|
 | Who asks for a mark | Each round that hits anything but water (`Projectile_HitTest` 0x82296940, at 0x82296F7C) | Recovered code | Each round or rocket that hits a fixed object or prop; a blow does not |
+| A round that has met the water | Asks for none (flag 0x20000000 of its +0x9C) | Recovered code (0x82296940) | None where it struck under the water's surface. A round ends in the sea, but one step could reach past the surface |
 | Object with `DisableDecals` | None | Recovered code (0x821E59A8, store 0x83655974) | Same |
 | Object whose `DisableDamageEffect` names the round's `DamageKey` with `DisableDecal`, not `Strict` | None of that round's | Recovered code (store 0x83655A88); data: about 800 templates for `Rocket`, 12 for `RocketLarge`, 1 for `Bullet` | Same |
 | Small marks a frame | 2, counted before the surface is looked up, so a hit that leaves none counts | Recovered code (counter 0x82C2A5C0) | Same, for hits on fixed objects |
@@ -41,6 +42,8 @@ concrete, ceramic, asphalt and rock share one texture.
   keep to one winding. (Inferred)
 - As a part of an object breaks off, marks on what is left stay. (Inferred)
 - A mark lies 1 cm off its surface. (Invented)
+- If the tables don't load, rounds leave no mark. (Invented; not the
+  original's case)
 - The 360 mirrors the texture on every other triangle of a strip. Not copied.
 
 ## Not done
