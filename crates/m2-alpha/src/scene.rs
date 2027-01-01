@@ -5370,7 +5370,7 @@ impl Scene {
                 }
                 // Coming up, it is seen through; its shadow and the
                 // weapons on it are whole from the start.
-                v.model.tint[3] = self.spawn_fades.vehicle(i);
+                v.model.tint[3] = 1.0;
                 if let Some(drawn) = &mut self.drawn_opacity
                     && !v.model.is_unloaded()
                 {
@@ -5663,7 +5663,7 @@ impl Scene {
             queue.place("rider", i as u64, &[r.frame]);
             // They come up with the vehicle they ride.
             if r.prop.is_none() {
-                k.model.tint[3] = self.spawn_fades.riders(r.vehicle);
+                k.model.tint[3] = 1.0;
             }
             if let Some(drawn) = &mut self.drawn_opacity
                 && r.prop.is_none()
