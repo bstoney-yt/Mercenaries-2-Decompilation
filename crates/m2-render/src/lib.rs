@@ -56,7 +56,7 @@ pub use pipeline_work::PipelineWork;
 pub use queue::{DrawQueue, Places, Primitive, QueueError, SubmitStats};
 pub use texture::{
     BlendMode, DepthFade, DetailMap, Emissive, GroundFade, MaterialDesc, NormalMap, Reflection,
-    Specular, TerrainLayer, TextureDesc, TextureFormat, generate_mips,
+    Specular, TerrainLayer, TextureDesc, TextureFormat, extend_mips, generate_mips,
 };
 
 /// The size the world is drawn at in a window of `window` pixels: `asked`

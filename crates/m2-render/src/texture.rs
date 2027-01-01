@@ -73,13 +73,23 @@ impl TextureDesc {
 /// Builds the rest of a mip chain below an RGBA8 image with a 2x2 box
 /// filter. Returns every level including the top one.
 pub fn generate_mips(width: u32, height: u32, rgba: &[u8]) -> Vec<Vec<u8>> {
+    extend_mips(width, height, vec![rgba.to_vec()])
+}
+
+/// Completes a mip chain whose first levels are given (`levels`, the top
+/// one first): the levels given are kept as they are, and each missing
+/// one below is a 2x2 box filter of the one above it. Returns every
+/// level. An empty or already full chain comes back as it is.
+pub fn extend_mips(width: u32, height: u32, mut levels: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     let desc = TextureDesc {
         width,
         height,
         format: TextureFormat::Rgba8Srgb,
     };
-    let mut levels = vec![rgba.to_vec()];
-    for level in 1..desc.full_chain_len() {
+    if levels.is_empty() {
+        return levels;
+    }
+    for level in levels.len() as u32..desc.full_chain_len() {
         let (pw, ph) = desc.mip_size(level - 1);
         let (w, h) = desc.mip_size(level);
         let prev = &levels[level as usize - 1];
@@ -383,6 +393,22 @@ mod tests {
         let mips = generate_mips(2, 2, &rgba);
         assert_eq!(mips.len(), 2);
         assert_eq!(mips[1], vec![128, 128, 128, 255]);
+    }
+
+    // A chain given in part keeps its own levels; only the ones below the
+    // last given are filtered, from that last one.
+    #[test]
+    fn a_partial_chain_keeps_its_own_levels() {
+        let top = vec![0u8; 4 * 4 * 4];
+        let own = vec![90u8; 2 * 2 * 4];
+        let mips = extend_mips(4, 4, vec![top.clone(), own.clone()]);
+        assert_eq!(mips.len(), 3);
+        assert_eq!(mips[0], top);
+        assert_eq!(mips[1], own);
+        assert_eq!(mips[2], vec![90; 4]);
+        assert!(extend_mips(4, 4, Vec::new()).is_empty());
+        let full = extend_mips(4, 4, vec![top.clone()]);
+        assert_eq!(extend_mips(4, 4, full.clone()), full);
     }
 
     #[test]
