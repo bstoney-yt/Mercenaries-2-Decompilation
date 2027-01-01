@@ -60,10 +60,7 @@ impl Cascades {
     /// for sunlight travelling along `sun` (pointing down). `None` when the
     /// sun is at or below the horizon.
     pub fn new(view: &View, sun: Vec3, distance: f32) -> Option<Self> {
-        let dir = sun.try_normalize()?;
-        if dir.y > -0.02 || distance <= 0.0 {
-            return None;
-        }
+        let dir = crate::frustum::casting_sun(sun, distance)?;
         let up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
         let light = Mat4::look_at_rh(Vec3::ZERO, dir, up);
         let view_proj = view.projection * view.view;

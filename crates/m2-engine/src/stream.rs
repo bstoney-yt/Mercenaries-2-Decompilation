@@ -2537,7 +2537,13 @@ impl World {
     /// Queues terrain, scatter, sea and the placed models in range of
     /// `eye`. Call inside the backend's frame: scatter stores its instance
     /// transforms on it.
-    /// Placed models `casters` takes are queued out of `frustum` too.
+    ///
+    /// Placed models out of `frustum` are queued too where their shadows
+    /// fall into it (`casters`, the 360's own second gathering). Grass and
+    /// scrub are not: the 360's cast none at all (the shadow entry of
+    /// `ScrubRend`'s table, 0x820CB9B0, does nothing). Nor are the trees' far
+    /// stand-ins: the 360 draws into its shadow maps those its camera sees
+    /// (`Trees_DrawPrep` 0x821EF1F0, `Trees_DrawShadow` 0x821EF3E8).
     pub fn draw(
         &mut self,
         backend: &mut dyn RenderBackend,
@@ -5399,6 +5405,36 @@ mod tests {
                 .1
                 .contains("is loaded, its fade distance 1 m now of 200 m")
         );
+    }
+
+    /// 0x821B6A98, 0x821C57A8 (playtest item 35): a placed object beside the
+    /// view is drawn while its shadow falls into it, and not when the light
+    /// falls the other way.
+    #[test]
+    fn an_object_beside_the_view_is_drawn_for_its_shadow() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        let mut model = model_with(5, 7);
+        model.bounds = (Vec3::new(-3.0, 0.0, -3.0), Vec3::new(3.0, 9.0, 3.0));
+        stand_one(&mut world, &send, &mut backend, &mut materials, model);
+        // It stands at the origin, 20 m to the left and 10 m ahead.
+        let eye = Vec3::new(20.0, 2.0, 10.0);
+        let mut v = m2_render::View::perspective(eye, Vec3::NEG_Z, 1.0, 1.0, 0.1, 500.0);
+        let frustum = Frustum::from_view_proj(v.projection * v.view);
+        assert!(!frustum.sees(Vec3::Y * 4.5, 6.2));
+        let mut drawn = |casters: &Casters| {
+            backend.begin_frame(&Default::default()).unwrap();
+            let mut queue = DrawQueue::default();
+            (world.draw(&mut backend, &mut queue, eye, &frustum, casters)).unwrap();
+            backend.end_frame().unwrap();
+            world.stats.objects_drawn
+        };
+        v.lighting.sun_direction = Vec3::new(1.0, -1.0, 0.0);
+        assert_eq!(drawn(&Casters::of(&v, 0.0)), 1);
+        v.lighting.sun_direction = Vec3::new(-1.0, -1.0, 0.0);
+        assert_eq!(drawn(&Casters::of(&v, 0.0)), 0);
+        assert_eq!(drawn(&Casters::none()), 0);
     }
 
     /// A world of trees of one species (fade 200 m) at `places`, its model

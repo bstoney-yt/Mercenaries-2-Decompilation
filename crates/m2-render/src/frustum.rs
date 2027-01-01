@@ -1,7 +1,9 @@
 //! A view's sides, to leave out what lies outside them, and what outside
-//! them is drawn into the shadow maps all the same ([`Casters`]).
+//! them still casts a shadow into view ([`Casters`]).
 
 use m2_math::glam::{Mat4, Vec3, Vec4, Vec4Swizzles};
+
+use crate::backend::View;
 
 /// The four side planes of a view's frustum, facing in. Near and far are
 /// left out: distance limits what is drawn already, and so the planes
@@ -39,7 +41,28 @@ impl Frustum {
     }
 }
 
-/// What out of view is drawn into the shadow maps.
+/// The way the sunlight that casts shadows travels in `view`; `None` when
+/// shadows are off or the sun is at or below the horizon.
+pub(crate) fn casting_sun(sun: Vec3, distance: f32) -> Option<Vec3> {
+    let way = sun.try_normalize()?;
+    (way.y <= -0.02 && distance > 0.0).then_some(way)
+}
+
+/// What casts a shadow into a view, in the view or not: asked of what
+/// [`Frustum::sees`] leaves out, so that a shadow doesn't go when what
+/// casts it leaves the screen.
+///
+/// From the 360 code. Its frame gathers what is seen and what casts
+/// apart, each with bounds of its own (0x821B6A98, `CollectVisibleObjects`
+/// then `CollectShadowCasters`). A caster's bounds are its own and the same
+/// moved along the sunlight as far as the light goes in coming down twice
+/// its radius, and further by what it stands above ten metres under the
+/// ground below the camera (0x821C57A8, that ground from a ray in
+/// 0x821C0150). They are held against the camera's own sides, and the far
+/// one where the shadows end (0x82569110, 0x82568EA0, 0x82568AC8).
+///
+/// Ours: a sphere and its sweep stand in for the 360's box and its sixteen
+/// corners, which takes the same casters and a few more.
 #[derive(Clone, Copy, Debug)]
 pub struct Casters(Taken);
 
@@ -47,9 +70,48 @@ pub struct Casters(Taken);
 enum Taken {
     None,
     All,
+    Sunlit(Sunlit),
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Sunlit {
+    /// The view's four sides, its near side and where shadows end, facing
+    /// in.
+    sides: [Vec4; 6],
+    /// The way the light travels.
+    sun: Vec3,
+    /// Ten metres under the ground below the camera.
+    floor: f32,
+}
+
+/// How far under the ground below the camera shadows are followed, metres
+/// (360 data, 0x820BAEEC, read in 0x821C57A8).
+const UNDER_GROUND: f32 = 10.0;
+
 impl Casters {
+    /// The casters of `view`, over ground at height `ground` below its
+    /// camera. None when nothing casts: shadows off, or no sun.
+    pub fn of(view: &View, ground: f32) -> Self {
+        let l = &view.lighting;
+        let sun = casting_sun(
+            l.shadow_direction.unwrap_or(l.sun_direction),
+            l.shadow_distance,
+        );
+        let Some(sun) = sun else { return Self::none() };
+        Self(Taken::Sunlit({
+            let [a, b, c, d] = Frustum::from_view_proj(view.projection * view.view).0;
+            let ahead = -view.view.inverse().z_axis.truncate().normalize_or_zero();
+            let eye = ahead.dot(view.eye());
+            let near = ahead.extend(-eye - view.near);
+            let far = (-ahead).extend(eye + view.near + l.shadow_distance);
+            Sunlit {
+                sides: [a, b, c, d, near, far],
+                sun,
+                floor: ground - UNDER_GROUND,
+            }
+        }))
+    }
+
     /// No casters: only what is seen is drawn.
     pub fn none() -> Self {
         Self(Taken::None)
@@ -60,8 +122,93 @@ impl Casters {
         Self(Taken::All)
     }
 
-    /// Whether the sphere at `_centre` of `_radius` is drawn for its shadow.
-    pub fn reach(&self, _centre: Vec3, _radius: f32) -> bool {
-        matches!(self.0, Taken::All)
+    /// Whether the shadow of the sphere at `centre` of `radius` may fall
+    /// in the view.
+    pub fn reach(&self, centre: Vec3, radius: f32) -> bool {
+        let s = match &self.0 {
+            Taken::None => return false,
+            Taken::All => return true,
+            Taken::Sunlit(s) => s,
+        };
+        let down = 2.0 * radius + (centre.y - s.floor).max(0.0);
+        let swept = s.sun * (down / -s.sun.y);
+        (s.sides.iter()).all(|p| {
+            let n = p.xyz();
+            n.dot(centre) + p.w + n.dot(swept).max(0.0) >= -radius
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Looking along -z from 2 m up, 90 degrees wide and high, the light
+    /// falling at 45 degrees towards +x.
+    fn view() -> View {
+        let eye = Vec3::Y * 2.0;
+        let mut v = View::perspective(eye, Vec3::NEG_Z, 90f32.to_radians(), 1.0, 0.1, 1000.0);
+        v.lighting.sun_direction = Vec3::new(1.0, -1.0, 0.0);
+        v.lighting.shadow_distance = 200.0;
+        v
+    }
+
+    /// 0x821C57A8: what stands off to the side the sun is on shades the
+    /// ground in view; the same on the other side does not.
+    #[test]
+    fn what_is_out_of_view_casts_into_it_down_the_sunlight() {
+        let v = view();
+        let seen = Frustum::from_view_proj(v.projection * v.view);
+        let casts = Casters::of(&v, 0.0);
+        let (sunward, lee) = (Vec3::new(-16.0, 5.0, -10.0), Vec3::new(16.0, 5.0, -10.0));
+        for at in [sunward, lee] {
+            assert!(!seen.sees(at, 2.0), "{at} is out of view");
+        }
+        assert!(casts.reach(sunward, 2.0));
+        assert!(!casts.reach(lee, 2.0));
+        // Behind the camera the light goes past, unless it is low and falls
+        // ahead.
+        let behind = Vec3::new(0.0, 5.0, 10.0);
+        assert!(!casts.reach(behind, 2.0));
+        let mut ahead = v;
+        ahead.lighting.shadow_direction = Some(Vec3::new(0.0, -0.2, -1.0));
+        assert!(Casters::of(&ahead, 0.0).reach(behind, 2.0));
+    }
+
+    /// The light is followed down twice the radius, and on to ten metres
+    /// under the ground below the camera from what stands higher.
+    #[test]
+    fn a_shadow_is_followed_to_under_the_ground() {
+        let v = view();
+        // 40 m to the side at 10 m ahead: 28 m short of the view's edge
+        // (slanted by the 45 degrees, its 2 m radius reaches 2.8).
+        let at = |up: f32| Vec3::new(-40.0, up, -10.0);
+        let casts = Casters::of(&v, 0.0);
+        assert!(!casts.reach(at(12.0), 2.0), "down 26 m");
+        assert!(casts.reach(at(14.0), 2.0), "down 28 m");
+        // Over higher ground it stops sooner, over lower it goes on.
+        assert!(!Casters::of(&v, 10.0).reach(at(14.0), 2.0));
+        assert!(Casters::of(&v, -10.0).reach(at(4.0), 2.0));
+        // Under that ground, twice the radius still.
+        let low = Vec3::new(-100.0, -50.0, -50.0);
+        assert!(casts.reach(low, 20.0));
+        assert!(!casts.reach(low - Vec3::X * 50.0, 20.0));
+    }
+
+    /// 0x82569110: the far side stands where the shadows end.
+    #[test]
+    fn nothing_casts_past_the_shadows_or_without_them() {
+        let mut v = view();
+        let casts = |v: &View, at: Vec3| Casters::of(v, 0.0).reach(at, 2.0);
+        assert!(casts(&v, Vec3::new(0.0, 2.0, -200.0)));
+        assert!(!casts(&v, Vec3::new(0.0, 2.0, -203.0)));
+        let near = Vec3::new(-16.0, 5.0, -10.0);
+        assert!(casts(&v, near));
+        assert!(!Casters::none().reach(near, 2.0));
+        v.lighting.shadow_distance = 0.0;
+        assert!(!casts(&v, near));
+        v.lighting.shadow_distance = 200.0;
+        v.lighting.sun_direction = Vec3::new(1.0, 0.1, 0.0);
+        assert!(!casts(&v, near));
     }
 }

@@ -249,6 +249,14 @@ pub enum Casting {
     Everything,
 }
 
+/// Whether what is out of view is drawn into the shadow maps where its shadow
+/// falls into it ([`Casters`]). `M2_UNSEEN_CASTERS=off` leaves it out, as
+/// before playtest item 35, to compare the frame rate.
+fn unseen_cast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M2_UNSEEN_CASTERS").map_or(true, |v| v != "off"))
+}
+
 /// For `hero`: the name hashes of the clips in blocks everyone shares or
 /// in the hero's own group, and of those in the own group.
 fn hero_clips(source: &AssetSource<BufReader<File>>, hero: Hero) -> (HashSet<u32>, HashSet<u32>) {
@@ -5213,7 +5221,12 @@ impl Scene {
             // Who is in view steps every frame, the rest every third
             // ([`npc::OffScreen`]).
             self.people.view = Some(frustum);
+            // What is out of view still casts the shadows that fall into it.
             let casters = match self.casting {
+                Casting::Played if unseen_cast() => {
+                    let ground = world.physics.terrain_height(eye.x, eye.z);
+                    Casters::of(view, ground.unwrap_or(world.settings.sea_level))
+                }
                 Casting::Played | Casting::Seen => Casters::none(),
                 Casting::Everything => Casters::all(),
             };
@@ -6864,6 +6877,34 @@ pub(crate) mod tests {
         assert_eq!(loco_gait(jen, 12.0), Gait::FullSprint);
         // No sprint past the run (people's): the run goes on.
         assert_eq!(loco_gait([1.2, 2.5, 5.0, -1.0], 9.0), Gait::Sprint);
+    }
+
+    /// What stands beside the view casts into it down the sunlight; with
+    /// the sun on the other side it is not drawn (0x821B6A98,
+    /// 0x821C57A8; playtest item 35).
+    #[test]
+    fn what_is_beside_the_view_is_drawn_for_its_shadow() {
+        let mut backend = m2_render::RecordingBackend::new();
+        let mut scene = Scene::new(&mut backend).unwrap();
+        let beside = Vec3::new(-20.0, 4.0, -10.0);
+        (scene.props).show_drawn_for_test(&mut backend, 1, beside, 2.0);
+        scene.world = Some(World::by_hand(Default::default()).unwrap());
+        let mut drawn = |sun: Vec3| {
+            let mut view = View::perspective(Vec3::Y * 2.0, Vec3::NEG_Z, 1.0, 1.0, 0.1, 500.0);
+            view.lighting.sun_direction = sun;
+            backend.take_commands();
+            backend.begin_frame(&view).unwrap();
+            let mut queue = DrawQueue::new();
+            let fight = combat::Combat::default();
+            scene.draw(&mut backend, &mut queue, &view, &fight).unwrap();
+            queue.flush(&view, &mut backend).unwrap();
+            backend.end_frame().unwrap();
+            let its = |d: &&DrawCall| d.world.w_axis.truncate() == beside;
+            backend.draws().filter(its).count()
+        };
+        assert!(drawn(Vec3::new(1.0, -1.0, 0.0)) > 0, "it casts into view");
+        assert_eq!(drawn(Vec3::new(-1.0, -1.0, 0.0)), 0, "it casts away");
+        assert_eq!(drawn(Vec3::new(1.0, 0.5, 0.0)), 0, "no sun");
     }
 
     /// She stands at the 360's 0.1 m/s (its squared speed against 0.01,
