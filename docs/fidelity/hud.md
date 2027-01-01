@@ -96,8 +96,9 @@ flag false when the player gets out. The defaults are 100 and 100.
 passes seven values:
 
 1. **Standing:** -90, 0 or 90, from the person under the aim (0x82457AE8
-   answers 0 for -90 and 2 for 90). Reading it as the target's standing
-   toward the player is inferred. It goes back to 0 when there is no target.
+   answers 0 for -90 and 2 for 90). It is the relation toward the player:
+   0 below -33, 2 above 33, else 1 (0x822F08D0, 0x822F0A70). It goes back to
+   0 when there is no target.
 2. **x, y:** only while the player uses a seat's weapon: where a 500 m ray along
    that weapon hits (0x82167400), put on the screen (0x821B9BC0).
    Otherwise nil, nil, so on foot the reticle stays where the layout puts
@@ -341,7 +342,6 @@ the minimap's engine side and the port checklist for them.
 
 ## Still open
 
-- What 0x82457AE8 answers (the reticle's -90, 0 or 90).
 - The ammo factor (+0x26 of the weapon's record) and the ammo kinds (top
   bits of +0x26 of the object record).
 - What the Flash movies do with what the scripts send them

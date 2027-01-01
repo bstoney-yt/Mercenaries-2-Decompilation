@@ -108,8 +108,9 @@ one from 21 km/h comes to 42.
   handbrake (car +0x50 over 0.1: pushes, a turn, less damping about the up
   axis). Its extra gravity needs half the wheels down, where the port's needs
   more than half.
-- Not ported: her car's own push along its axles (0x8219C7A8, in place of
-  0x8219C518), with its wheel spin (`DonutSidePower`, `DonutBoost`). In
+- Not ported in full: her car's own push along its axles (0x8219C7A8, in
+  place of 0x8219C518, which every other car has since
+  [car-push-with-no-player.md](car-push-with-no-player.md)), with its wheel spin (`DonutSidePower`, `DonutBoost`). In
   reverse it fades by `ReverseMaxSpeed`.
 - Not measured: other bikes, cars, keys, the left side, 70 km/h and over.
 

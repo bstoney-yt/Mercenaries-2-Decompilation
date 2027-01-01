@@ -169,6 +169,7 @@ fn run(spec: &VehicleSpec, count: usize, loose: bool) {
                     throttle: if drive && speed < 15.0 { 1.0 } else { 0.0 },
                     steer: 0.0,
                     brake: !drive,
+                    foot_brake: 0.0,
                     parked: !drive,
                 },
             );

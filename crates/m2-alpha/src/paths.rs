@@ -443,6 +443,7 @@ fn steer(forward: Vec3, here: Vec3, to: Vec3, top: f32, speed: f32) -> (VehicleC
         throttle: ((want - speed) / want.max(1.0)).clamp(-1.0, 1.0),
         steer: (off / FULL_LOCK).clamp(-1.0, 1.0),
         brake: speed > want * 1.3,
+        foot_brake: 0.0,
         parked: false,
     };
     (controls, want, off)

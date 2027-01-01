@@ -970,8 +970,10 @@ pub const CIVILIAN_WOMEN: [u32; 2] = [0x3a6e_c728, 0xc46b_cecf];
 /// vehicle (or any) with `Self` second. Inferred from those keys: her
 /// kill is a `Destroy` of the dead by her, her going down a `Destroy` of
 /// herself, a hit a `Damage` of her by an enemy, getting into a vehicle a
-/// `Hijack`. A wreck isn't mapped: the port keeps no side for a vehicle
-/// to name it by.
+/// `Hijack`. An enemy's vehicle she wrecks is a `Destroy` as well, its
+/// victim's words holding `Enemy`, which is the sets' `Hostile` (both ask
+/// whether the relation is below 0: 0x82254450). Any other wreck has no
+/// set in any hero's table, so nothing is said of it.
 pub fn hero_event(remark: &Remark) -> Option<(u32, m2_engine::chatter_lines::Facts)> {
     use m2_engine::chatter_lines::{DAMAGE, DESTROY, Facts, HIJACK, TargetWord};
     let me = vec![TargetWord::Myself.hash()];
@@ -979,6 +981,7 @@ pub fn hero_event(remark: &Remark) -> Option<(u32, m2_engine::chatter_lines::Fac
         Remark::Kill(victim) => (
             DESTROY,
             Facts {
+                hostile: victim.contains(&TargetWord::Enemy.hash()).then_some(true),
                 target: victim.clone(),
                 second: me,
                 ..Facts::default()
@@ -1020,8 +1023,16 @@ pub fn hero_event(remark: &Remark) -> Option<(u32, m2_engine::chatter_lines::Fac
 
 /// The hero's lines for what happens to them, by cue (a line, or a group
 /// of variants to pick from) in their voice set ([`Hero::voice_set`]),
-/// chosen by reading their subtitles.
+/// chosen by reading their subtitles. Stand-ins for a hero whose chatter
+/// table isn't read; none for a vehicle's wreck: those that were here are
+/// lines for one kind of victim (Chris's `edea2685` for a soldier of the
+/// oil company he killed, Mattias's `1da2d5ed` for a hostile APC), and
+/// were said at every wreck.
 pub fn hero_cues(hero: Hero, remark: &Remark) -> &'static [u32] {
+    let vehicle = m2_engine::chatter_lines::TargetWord::Vehicle.hash();
+    if matches!(remark, Remark::Kill(victim) if victim.contains(&vehicle)) {
+        return &[];
+    }
     match hero {
         Hero::Jennifer => jennifer_cues(remark),
         Hero::Mattias => mattias_cues(remark),
@@ -1043,8 +1054,7 @@ fn mattias_cues(remark: &Remark) -> &'static [u32] {
             0xdfcf_36d9,
             0xd488_2edc,
         ],
-        // He has a line for wrecking a vehicle.
-        Remark::Wreck => &[0x1da2_d5ed],
+        Remark::Wreck => &[],
         // His group of pain grunts, and short lines about being hit.
         Remark::Hurt => &[
             0x67f1_8134,
@@ -1076,8 +1086,7 @@ fn chris_cues(remark: &Remark) -> &'static [u32] {
             0x813f_807f,
             0xedea_2685,
         ],
-        // No line for wrecking a vehicle: a kill line said to anyone.
-        Remark::Wreck => &[0xedea_2685],
+        Remark::Wreck => &[],
         Remark::Hurt => &[
             0x2707_1f3c,
             0x8598_39a3,
@@ -1101,9 +1110,7 @@ fn jennifer_cues(remark: &Remark) -> &'static [u32] {
         // Two about dead Venezuelan troops (everyone she fights here) and
         // two said to anyone.
         Remark::Kill(_) => &[0xdcad_44ab, 0x02af_bf14, 0x5157_a743, 0x8eee_b3db],
-        // There is no line for wrecking a vehicle: one of the kill lines
-        // that suits it.
-        Remark::Wreck => &[0x8eee_b3db],
+        Remark::Wreck => &[],
         // Her group of pain grunts, and short lines about being hit.
         Remark::Hurt => &[
             0x559f_e5ef,
@@ -7342,6 +7349,62 @@ pub(crate) mod tests {
         assert!(ui.find("ui_signal_ding_up").is_none());
         assert!(named_loop("sfx_survival_lp") && !named_loop("ui_HUD_Objective_New"));
     }
+    // Playtest of 2026-12-29, 44: `edea2685` is one of Chris's lines for a
+    // soldier of the oil company he killed (his table's `Destroy` set with
+    // that person and `Self`), and was said at every wreck.
+    #[test]
+    fn a_wrecked_vehicle_gets_no_line_meant_for_a_person() {
+        use m2_assets::chatter::{ChatterLine, ChatterSet, ChatterTable, NO_KEY};
+        use m2_engine::chatter_lines::{DESTROY, TargetWord, faction_word, matching};
+        let (me, oc) = (TargetWord::Myself.hash(), faction_word("OC").unwrap());
+        let hostile = m2_assets::name_hash("Hostile");
+        let set = |keys: [u32; 6], id| ChatterSet {
+            keys,
+            lines: vec![ChatterLine {
+                id,
+                weight: 1.0,
+                missions: [0; 3],
+                flags: 0x19,
+                second: 100.0,
+            }],
+        };
+        let table = ChatterTable {
+            version: 3,
+            sets: vec![
+                set([DESTROY, oc, me, NO_KEY, NO_KEY, NO_KEY], 0xedea_2685),
+                // Mattias's.
+                set(
+                    [
+                        DESTROY,
+                        TargetWord::Apc.hash(),
+                        NO_KEY,
+                        NO_KEY,
+                        hostile,
+                        NO_KEY,
+                    ],
+                    0x1da2_d5ed,
+                ),
+            ],
+        };
+        let ids = |words: &[u32]| {
+            let (event, facts) = hero_event(&Remark::Kill(words.to_vec())).unwrap();
+            let sets = matching(&table, event, &facts);
+            sets.iter().map(|s| s.lines[0].id).collect::<Vec<_>>()
+        };
+        let (vehicle, foe) = (TargetWord::Vehicle.hash(), TargetWord::Enemy.hash());
+        let (car, apc) = (TargetWord::Car.hash(), TargetWord::Apc.hash());
+        assert_eq!(ids(&[TargetWord::Soldier.hash(), oc]), [0xedea_2685]);
+        assert_eq!(ids(&[vehicle, car, foe]), []);
+        assert_eq!(ids(&[vehicle, apc, foe]), [0x1da2_d5ed]);
+        assert_eq!(ids(&[vehicle, apc]), [], "no foe's");
+        // Nor by the stand-ins, with no table read.
+        for hero in [Hero::Chris, Hero::Mattias, Hero::Jennifer] {
+            assert!(hero_cues(hero, &Remark::Wreck).is_empty(), "{hero}");
+            let wreck = Remark::Kill(vec![vehicle, car, foe]);
+            assert!(hero_cues(hero, &wreck).is_empty(), "{hero}");
+        }
+    }
+
     #[test]
     fn her_remarks_find_her_tables_sets_by_their_keys() {
         use m2_assets::chatter::{ChatterLine, ChatterSet, ChatterTable, NO_KEY};

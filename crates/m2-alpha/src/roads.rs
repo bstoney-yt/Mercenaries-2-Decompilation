@@ -1275,11 +1275,15 @@ impl RoadTraffic {
                     throttle: if s > speed { 1.0 } else { 0.0 },
                     steer,
                     brake: brake > 0.0 || handbrake,
+                    foot_brake: brake,
                     ..VehicleControls::default()
                 }
             } else if want < road_driver::HOLD {
+                // The 360 posts throttle 0, then brake 1 (0x822AB04C,
+                // 0x822AB058). Invented: the handbrake, which it lets go.
                 VehicleControls {
                     brake: true,
+                    foot_brake: 1.0,
                     ..VehicleControls::default()
                 }
             } else {
@@ -2554,6 +2558,93 @@ mod tests {
             t.cars.insert(entity, car);
         }
         vehicles
+    }
+
+    // Its brake held at 1 for a car ahead (reactions 1, 2 and 5 post it,
+    // 0x822AB358, 0x822AB488), one rolling back gets no push from its engine
+    // (0x8219C648), though its throttle opens; on its handbrake alone
+    // (reaction 3) it does, as 0x8219C518 doesn't read that.
+    #[test]
+    fn a_car_braking_for_one_ahead_gets_no_push_as_it_rolls_back() {
+        let roads = [one_way(10, &[(0.0, -100.0), (0.0, 100.0)], 0)];
+        let pushed = |reaction: u8| {
+            let mut physics = crate::npc::tests::ground();
+            let mut t = RoadTraffic::default();
+            t.index(&roads, &[]);
+            let car = Car {
+                road: 0,
+                forward: true,
+                next: 1,
+                lane: 0,
+            };
+            let places = [(car, (0.0, 0.0), 0.0), (car, (0.0, 15.0), 0.0)];
+            let vehicles = cars_at(&mut t, &mut physics, &places);
+            for _ in 0..60 {
+                physics.step(1.0 / 60.0);
+            }
+            let ids = [0, 1].map(|k: usize| vehicles[k].id.unwrap());
+            for _ in 0..2 {
+                physics.set_vehicle_velocity(ids[0], Vec3::Z * -0.5);
+                physics.set_vehicle_velocity(ids[1], Vec3::Z * -3.0);
+                physics.step(1.0 / 60.0);
+            }
+            assert!(physics.vehicle_speed(ids[0]) < -0.1);
+            let react = ReactState { reaction, count: 0 };
+            t.reactions
+                .insert(BASE, (react, VehicleControls::default()));
+            t.drive(&mut physics, &vehicles, &roads, None, None, 1.0 / 60.0);
+            assert_eq!(t.reactions[&BASE].0.reaction, reaction);
+            physics.vehicle_drive_force(ids[0]).0
+        };
+        assert_eq!(pushed(1), 0.0, "stopping");
+        assert!(pushed(3) > 1000.0, "on its handbrake {}", pushed(3));
+    }
+
+    // It holds with something in its way (it wants 0 m/s, under
+    // `road_driver::HOLD`): the 360 posts brake 1 there (0x822AB058), so
+    // its engine gives it no push (0x8219C648), whichever way it still
+    // rolls. The same car with its way clear is pushed.
+    #[test]
+    fn a_car_that_holds_gets_no_push_whichever_way_it_rolls() {
+        let roads = [one_way(10, &[(0.0, -100.0), (0.0, 100.0)], 0)];
+        let pushed = |walled: bool, rolls: f32| {
+            let mut physics = crate::npc::tests::ground();
+            let mut t = RoadTraffic::default();
+            t.index(&roads, &[]);
+            let car = Car {
+                road: 0,
+                forward: true,
+                next: 1,
+                lane: 0,
+            };
+            let vehicles = cars_at(&mut t, &mut physics, &[(car, (0.0, 0.0), 0.0)]);
+            if walled {
+                physics.add_static(
+                    StaticKey::Object(9),
+                    &m2_engine::CollisionShape::cuboid(Vec3::new(4.0, 3.0, 0.5)),
+                    Vec3::new(0.0, 1.5, 5.0),
+                    Quat::IDENTITY,
+                );
+            }
+            for _ in 0..60 {
+                physics.step(1.0 / 60.0);
+            }
+            let id = vehicles[0].id.unwrap();
+            for _ in 0..2 {
+                physics.set_vehicle_velocity(id, Vec3::Z * rolls);
+                physics.step(1.0 / 60.0);
+            }
+            let speed = physics.vehicle_speed(id);
+            assert!(speed * rolls > 0.0, "rolls at {speed}, not {rolls}");
+            t.drive(&mut physics, &vehicles, &roads, None, None, 1.0 / 60.0);
+            assert_eq!(t.looks[&BASE].blocked, walled);
+            assert!(t.reactions.is_empty());
+            physics.vehicle_drive_force(id).0
+        };
+        for rolls in [1.0, -0.5] {
+            assert_eq!(pushed(true, rolls), 0.0, "rolling at {rolls}");
+            assert!(pushed(false, rolls) > 100.0, "way clear, at {rolls}");
+        }
     }
 
     // Two that came to be side by side in one lane, each before the other's
