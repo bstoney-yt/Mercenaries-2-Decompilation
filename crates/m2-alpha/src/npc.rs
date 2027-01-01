@@ -1101,8 +1101,9 @@ pub const STAGGER_CLIPS: [(Stagger, Direction, [u32; 4]); 12] = {
 /// thing lasts (its `SocialUse` record's duration).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UseJob {
-    /// The placed object and the seat's name hash.
-    pub object: usize,
+    /// The thing (an object of the island's, or a state layer's) and the
+    /// seat's name hash.
+    pub object: m2_engine::StaticKey,
     pub seat: u32,
     pub entrance: Vec3,
     /// How near the entrance they get on: its `UseDistance`, metres.
@@ -1114,6 +1115,8 @@ pub struct UseJob {
     pub enter: Option<usize>,
     pub idle: usize,
     pub exit: Option<usize>,
+    /// The scripts ordered it ([`crate::orders`]): it does not run out.
+    pub ordered: bool,
 }
 
 /// Where someone using a thing is at.
@@ -3726,7 +3729,7 @@ impl Npc {
     }
 
     /// The thing they use or are on their way to, and its seat.
-    pub fn using(&self) -> Option<(usize, u32)> {
+    pub fn using(&self) -> Option<(m2_engine::StaticKey, u32)> {
         self.using.map(|(j, _)| (j.object, j.seat))
     }
 
@@ -3770,6 +3773,47 @@ impl Npc {
         }
     }
 
+    /// Whether they are seated at a thing because the scripts ordered it.
+    pub fn seated_by_order(&self) -> bool {
+        self.seated_at_use() && self.using.is_some_and(|(j, _)| j.ordered)
+    }
+
+    /// Told to leave what they use: on the way there, they give it up;
+    /// seated, they get off. Whether they are still in the seat.
+    pub fn leave_use(&mut self) -> bool {
+        match self.using {
+            Some((_, UsePhase::Walk(_))) => self.using = None,
+            Some((job, UsePhase::Enter(_) | UsePhase::Sit)) => self.using = self.get_off(job),
+            _ => {}
+        }
+        self.using.is_some()
+    }
+
+    /// They start getting off their seat: what they are at then (`None`
+    /// with no clip for it: off, at its entrance).
+    fn get_off(&mut self, job: UseJob) -> Option<(UseJob, UsePhase)> {
+        let Some(c) = job.exit else {
+            self.character.position = job.entrance;
+            return None;
+        };
+        self.rig
+            .animator
+            .play_action(c, true, m2_engine::blend::action::EXIT_VEHICLE);
+        Some((job, UsePhase::Exit(c)))
+    }
+
+    /// Whether their use of a thing has run out: their meter says so. One
+    /// the scripts ordered lasts. From the 360 code: only the task of
+    /// driving about looks at the meter (0x822ABD60); a seat's idle tasks
+    /// (0x822AC7F0, 0x822AC618) never end. Inferred: with an `Idle` goal
+    /// or role they have one of those. Sent on somewhere, they are held no
+    /// longer than before (ours: the 360 would plan the way out of the
+    /// seat first).
+    fn use_over(&self, job: &UseJob) -> bool {
+        let sent_on = matches!(self.brain, Brain::Route { .. } | Brain::Follow { .. });
+        self.use_meter.done() && (!job.ordered || sent_on)
+    }
+
     /// Whether something has put them off using a thing.
     fn use_disturbed(&self) -> bool {
         self.alert || self.held || self.flee.is_some() || self.hit
@@ -3790,18 +3834,6 @@ impl Npc {
                 .current()
                 .is_none_or(|(c, at)| c != clip || at + 1e-3 >= rig.clips[c].info.duration)
         };
-        let leave = |n: &mut Self| match job.exit {
-            Some(c) => {
-                n.rig
-                    .animator
-                    .play_action(c, true, m2_engine::blend::action::EXIT_VEHICLE);
-                Some((job, UsePhase::Exit(c)))
-            }
-            None => {
-                n.character.position = job.entrance;
-                None
-            }
-        };
         let next = match phase {
             UsePhase::Walk(_) => {
                 self.use_meter.step(dt, None);
@@ -3813,7 +3845,7 @@ impl Npc {
                 }
                 Some((job, UsePhase::Sit))
             }
-            UsePhase::Sit if self.use_meter.done() || self.use_disturbed() => leave(self),
+            UsePhase::Sit if self.use_over(&job) || self.use_disturbed() => self.get_off(job),
             UsePhase::Exit(c) if over(&self.rig, c) => {
                 self.character.position = job.entrance;
                 None
@@ -5150,7 +5182,7 @@ impl Npc {
         }
         match self.using {
             Some((job, phase)) if !matches!(phase, UsePhase::Walk(_)) => {
-                Some(format!("he is seated using object {}", job.object))
+                Some(format!("he is seated using {:?}", job.object))
             }
             _ => None,
         }
@@ -12203,6 +12235,12 @@ impl People {
         self.npcs.get_mut(i)
     }
 
+    /// Whether the person of spawn `entity` is seated at a thing by order
+    /// ([`Npc::seated_by_order`]).
+    pub fn seated_by_order(&self, entity: u32) -> bool {
+        self.one(entity).is_some_and(Npc::seated_by_order)
+    }
+
     /// Where the person of spawn `entity` stands, in play.
     pub fn place_of(&self, entity: u32) -> Option<Vec3> {
         self.one(entity).map(|n| n.character.position)
@@ -19098,7 +19136,7 @@ pub(crate) mod tests {
         assert!(n.use_candidate(0));
         assert!(!n.use_candidate(m2_engine::social_use::CANDIDATES_MOST));
         let job = UseJob {
-            object: 3,
+            object: StaticKey::Object(3),
             seat: 0xa759_c6cc,
             entrance: n.character.position + Vec3::new(2.0, 0.0, 0.0),
             reach: 0.6,
@@ -19108,9 +19146,10 @@ pub(crate) mod tests {
             enter: None,
             idle: 0,
             exit: None,
+            ordered: false,
         };
         n.start_use(job);
-        assert_eq!(n.using(), Some((3, 0xa759_c6cc)));
+        assert_eq!(n.using(), Some((StaticKey::Object(3), 0xa759_c6cc)));
         assert!(!n.use_candidate(0) && !n.seated_at_use());
         // Walking: nearer the entrance, not yet seated.
         step(&mut n, 0.5, &mut rng);
@@ -19132,6 +19171,56 @@ pub(crate) mod tests {
         assert!(!n.use_candidate(0));
     }
 
+    /// Ordered to sit, they outstay the thing's duration, until they are
+    /// told to get up or sent on somewhere.
+    #[test]
+    fn an_ordered_sit_lasts_until_they_are_told_to_leave() {
+        let mut n = Npc::new(
+            0,
+            &rig(),
+            Vec3::ZERO,
+            0.0,
+            Brain::Post { facing: 0.0 },
+            None,
+        );
+        let mut job = UseJob {
+            object: StaticKey::Entity(1),
+            seat: 2,
+            entrance: Vec3::new(5.0, 0.0, 0.0),
+            reach: USE_REACH,
+            seat_at: Vec3::new(5.0, 0.4, 0.0),
+            seat_yaw: 0.0,
+            duration: 2.0,
+            enter: None,
+            idle: 0,
+            exit: None,
+            ordered: true,
+        };
+        let sits = |n: &mut Npc, job| {
+            n.using = Some((job, UsePhase::Sit));
+            n.use_meter = Default::default();
+            (0..100).all(|_| n.update_use(0.1))
+        };
+        assert!(sits(&mut n, job) && n.seated_by_order());
+        assert!(!n.leave_use() && n.using().is_none());
+        assert_eq!(n.character.position, job.entrance);
+        // On the way there: given up where they are.
+        n.character.position = Vec3::ZERO;
+        n.start_use(job);
+        assert!(!n.leave_use() && n.using().is_none());
+        assert_eq!(n.character.position, Vec3::ZERO);
+        // Sent on.
+        n.brain = Brain::Route {
+            route: vec![Vec3::Z],
+            next: 0,
+        };
+        assert!(!sits(&mut n, job));
+        // Called over by the thing itself, it runs out as before.
+        n.brain = Brain::Post { facing: 0.0 };
+        job.ordered = false;
+        assert!(!sits(&mut n, job));
+    }
+
     /// Alarmed on the way, they give the thing up; alarmed seated, they
     /// get off.
     #[test]
@@ -19145,7 +19234,7 @@ pub(crate) mod tests {
             None,
         );
         let job = UseJob {
-            object: 1,
+            object: StaticKey::Object(1),
             seat: 2,
             entrance: Vec3::new(5.0, 0.0, 0.0),
             reach: USE_REACH,
@@ -19155,6 +19244,7 @@ pub(crate) mod tests {
             enter: None,
             idle: 0,
             exit: None,
+            ordered: false,
         };
         n.start_use(job);
         n.alert = true;
@@ -20038,7 +20128,7 @@ pub(crate) mod tests {
         let physics = ground();
         let her = Vec3::new(0.0, crate::combat::TARGET_HEIGHT, 9.0);
         let job = UseJob {
-            object: 3,
+            object: StaticKey::Object(3),
             seat: 0,
             entrance: Vec3::ZERO,
             reach: 0.6,
@@ -20048,6 +20138,7 @@ pub(crate) mod tests {
             enter: None,
             idle: 0,
             exit: None,
+            ordered: false,
         };
         let why = |set: &dyn Fn(&mut Npc)| {
             let post = Brain::Post { facing: 0.0 };
