@@ -8671,7 +8671,9 @@ pub(crate) struct Watched {
 }
 
 /// Puts a vehicle where it stands: false while what it stands on hasn't
-/// loaded. A boat on the sea floats on it.
+/// loaded. A boat over water, the sea's or a river's or pool's, is put as
+/// deep as it floats there, level: **invented**, the 360 makes it where its
+/// layer has it.
 ///
 /// One a layer placed (`authored`: its `Transform`'s whole turn) is put
 /// **as authored**, at `at` turned by `authored`, with no fit to the ground

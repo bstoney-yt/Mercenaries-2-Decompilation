@@ -119,10 +119,44 @@ fn left(spec: &VehicleSpec, water: &Arc<WaterHeights>, sea: f32, at: Vec3) -> (f
     for k in 0..steps {
         p.step(DT);
         if k >= judged {
-            let m = p.vehicle_transform(id).unwrap_or_default().w_axis;
-            let floats = p.water_at(m.x, m.z).unwrap_or(f32::MIN) - depth;
-            most = most.max((m.y - floats).abs());
+            let place = p.vehicle_transform(id).map(|m| m.w_axis.truncate());
+            let water = place.and_then(|m| p.water_at(m.x, m.z));
+            most = most.max(off(place, water, depth));
         }
     }
     (level, most)
+}
+
+/// How far a boat at `place` is off the height it floats at, `depth` under
+/// `water`: endlessly far with no place, no water or a number that is none,
+/// which [`f32::max`] would pass over.
+fn off(place: Option<Vec3>, water: Option<f32>, depth: f32) -> f32 {
+    place
+        .filter(|m| m.is_finite())
+        .zip(water)
+        .map(|(m, water)| (m.y - (water - depth)).abs())
+        .filter(|off| off.is_finite())
+        .unwrap_or(f32::INFINITY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_boat_with_no_sound_place_does_not_count_as_floating() {
+        let at = |x: f32, y: f32| Some(Vec3::new(x, y, 0.0));
+        assert!((off(at(0.0, 13.5), Some(14.0), 0.45) - 0.05).abs() < 1e-5);
+        for (place, water) in [
+            (at(0.0, f32::NAN), Some(14.0)),
+            (at(f32::NAN, 13.5), Some(14.0)),
+            (at(0.0, f32::INFINITY), Some(14.0)),
+            (at(0.0, 13.5), Some(f32::NAN)),
+            (at(0.0, 13.5), None),
+            (None, Some(14.0)),
+        ] {
+            let most = 0.0f32.max(off(place, water, 0.45));
+            assert!(most >= NEAR, "{place:?}, {water:?}: {most}");
+        }
+    }
 }

@@ -41,12 +41,12 @@ spin, tail or autorotation names were found in the program's strings.
 over a grid of points laid from a corner along two edge steps (n × m), it
 probes the water at each with a 0.05 m probe and keeps the highest
 surface found. The float springs then ease toward that. Traced. The grid
-and the five waves are ported on the sea only: `physics.rs` `float_water`
-keeps the highest `sea::surface` over each float's grid, from the sea level
-`float_boats` gives it at each point: none in a cell the water heights call
-dry ([gap note](gaps/sea-below-sea-level.md), that rule inferred). Reading
-inland water heights for the floats is not ported, so a river or pool above
-the sea gives a boat no float push.
+and the five waves are ported: `physics.rs` `float_water` keeps the highest
+`sea::surface` over each float's grid, from the level `float_boats` gives it
+at each point: the sea's, or a river's or pool's off the water heights where
+that is higher ([gap note](gaps/boats-on-inland-water.md)), and none in a
+cell the water heights call dry ([gap note](gaps/sea-below-sea-level.md),
+that rule inferred).
 
 ## Strike planes (`AirstrikePlane_Step` 0x823927D8)
 
@@ -126,7 +126,8 @@ again, part by part, and named the step functions (tag
 where a part is marked not ported or Open. Round 79 found three gaps:
 the dunked rotor, the water each float stands in and the water's height.
 All three have been ported since ([GAPS.md](GAPS.md) rows 28 to 30), the
-two water ones on the sea only.
+two water ones for rivers and pools too
+([gap note](gaps/boats-on-inland-water.md)).
 Round 80 added another, the idle rotor's 5.0 lift, which is ported only
 in part (see below).
 
