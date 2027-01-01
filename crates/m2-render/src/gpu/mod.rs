@@ -2942,7 +2942,8 @@ impl WgpuBackend {
     /// Every additive and translucent draw runs here in the world's order
     /// against its depth: an additive one adds itself, a translucent one
     /// hides the glows behind it by its alpha, as it hides them in the
-    /// game's frame.
+    /// game's frame. It leaves the frame's whole depth for the post pass,
+    /// what fades in it too.
     fn encode_glows(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2972,7 +2973,10 @@ impl WgpuBackend {
                 view: &self.depth.view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Discard,
+                    // Kept for the post pass, whose anti-aliasing, depth of
+                    // field and motion blur read it: discarded, it reads as
+                    // the far plane everywhere.
+                    store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
             }),

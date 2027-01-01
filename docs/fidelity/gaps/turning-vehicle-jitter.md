@@ -65,8 +65,9 @@ are all of what was seen is **not established**: a play test has to say.
      the middle of the screen moves 21 px a step, so the reach is about
      2.7 px (5.4 px when two steps fall in one frame); the car's own travel
      adds to it towards the edges. The 360's stencil test is on the pixel
-     being blurred (0x821C4498); whether its taps reach the marked pixels
-     is **Unknown**.
+     being blurred (0x821C4498), and its taps are not tested where they
+     land, so it has the trail too (recovered data; see
+     [finishing-pass-depth.md](finishing-pass-depth.md)).
    - Not changed: glass and other see-through parts take the blur of what is
      behind them.
    - Play test: drive a jeep, a tank, and a boat or helicopter through tight

@@ -63,12 +63,8 @@ Where, when and how far off vehicles appear is unchanged.
 
 ## Left for others
 
-- **The frame's depth is wiped before the finishing pass**, with or without a
-  fade, and since before this item: the glow pass ends with `StoreOp::Discard`
-  (`encode_glows`) and the motion blur, depth of field and anti-aliasing read
-  it afterwards. Measured 2026-12-31 in a throwaway test: a camera moved 1.5 m
-  sideways blurs an edge 10 m off over 1 pixel, over 7 with the depth stored.
-  Not changed: it would change every picture.
+- **The frame's depth was wiped before the finishing pass**, with or without a
+  fade. Fixed since: [finishing-pass-depth.md](finishing-pass-depth.md).
 - **People from the spawners** fade in in the 360 too (0x82243CA0 asks for
   each it sends). Not done: this item is the vehicles.
 - **The blob shadow** under a vehicle: main draws none yet. Once it does, its
