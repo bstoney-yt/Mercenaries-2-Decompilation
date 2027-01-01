@@ -70,6 +70,7 @@ mod camera_log;
 mod car_pad;
 mod carry_check;
 mod cheats;
+mod check_wait;
 mod combat;
 mod combat_music_check;
 mod config;
@@ -425,6 +426,8 @@ struct Options {
     /// handbrake, in its data and as ours plays them
     /// ([`vehicle_sounds_check`]).
     vehicle_sounds_check: bool,
+    /// `--vehicle-sounds-all-check`: the same over every vehicle.
+    vehicle_sounds_all: bool,
     /// `--gunner-wander-check`: how far apart a crewed gun truck's rounds
     /// at her go ([`gunner_wander_check`]).
     gunner_wander_check: bool,
@@ -1300,6 +1303,9 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--mounted-gun-check" => o.mounted_gun_check = true,
             "--vehicle-round-check" => o.vehicle_round_check = true,
             "--vehicle-sounds-check" => o.vehicle_sounds_check = true,
+            "--vehicle-sounds-all-check" => {
+                (o.vehicle_sounds_check, o.vehicle_sounds_all) = (true, true)
+            }
             "--gunner-wander-check" => o.gunner_wander_check = true,
             "--coupled-guns-check" => o.coupled_guns_check = true,
             "--binocular-check" => o.binocular_check = true,
@@ -2703,7 +2709,7 @@ fn run(
         let Some(install) = &install else {
             anyhow::bail!("--vehicle-sounds-check needs the game (--install)");
         };
-        let pass = vehicle_sounds_check::run(install)?;
+        let pass = vehicle_sounds_check::run(install, options.vehicle_sounds_all)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.gunner_wander_check {
@@ -4737,14 +4743,19 @@ fn screenshot_scene(
         })?;
     } else if options.passers_by_check && game.on_foot && game.scene.player.is_some() {
         let mut i = 0u32;
-        passers_by_check::run(&mut game, tick, |game, intent| {
-            game.step(intent, tick);
-            i += 1;
-            if i.is_multiple_of(10) {
-                render(&mut backend, game, fov, aspect, None)?;
-            }
-            Ok(())
-        })?;
+        passers_by_check::run(
+            &mut game,
+            tick,
+            &mut check_wait::wall(),
+            |game, intent, draw| {
+                game.step(intent, tick);
+                i += 1;
+                if draw || i.is_multiple_of(10) {
+                    render(&mut backend, game, fov, aspect, None)?;
+                }
+                Ok(())
+            },
+        )?;
     } else if options.structure_check && game.on_foot && game.scene.player.is_some() {
         let mut i = 0u32;
         structure_check::run(&mut game, tick, |game, intent| {
@@ -10930,7 +10941,9 @@ fn drive_for_screenshot(
         errlog::exit(if ok { 0 } else { 1 });
     }
     if options.slow_push_check {
-        let ok = slow_push_check(game, tick);
+        let ok = slow_push_check(game, tick, &mut check_wait::wall(), &mut |game| {
+            render(backend, game, fov, aspect, None)
+        })?;
         errlog::exit(if ok { 0 } else { 1 });
     }
     if let Some(scene) = options.autoplay_check.as_deref() {
@@ -19592,15 +19605,34 @@ mod tests {
 
     /// `--slow-push-check` in a world made by hand: it passes with the
     /// vehicle pushing the soldier on, and fails when a wall holds the
-    /// vehicle just short of him, or him under the vehicle.
+    /// vehicle just short of him, or him under the vehicle. A soldier with a
+    /// model of his own comes in once a drawn frame fetches it, and never
+    /// if it can't.
     #[test]
     fn the_slow_push_check_wants_him_moved() {
         use m2_math::glam::{Quat, Vec3};
         // Nose at 3 m, him 3 m on from it: a wall half a metre short of his
         // middle holds a nose, not him.
-        for (walled, passes) in [(true, false), (false, true)] {
+        for (walled, own, fetched, passes) in [
+            (true, false, false, false),
+            (false, false, false, true),
+            (false, true, true, true),
+            (true, true, true, false),
+            (false, true, false, false),
+        ] {
             let mut index = m2_engine::WorldIndex::default();
             index.template_db.names.insert(1, "VZ Soldier".to_owned());
+            if own {
+                let info = m2_engine::world::TemplateInfo {
+                    model: Some(0x51),
+                    vehicle: None,
+                    engine: None,
+                    person: true,
+                    human: true,
+                };
+                let by_name = &mut index.template_db.by_name;
+                by_name.insert("vz soldier".to_owned(), info);
+            }
             let mut world = m2_engine::World::by_hand(index).unwrap();
             world.physics = npc::tests::ground();
             if walled {
@@ -19621,7 +19653,19 @@ mod tests {
             game.scene.vehicles = vec![traffic::tests::parked(spec, id, 0x50)];
             game.scene.world = Some(world);
             (game.scene.people).add_kind(npc::tests::kind("vz_hum_soldier", false));
-            assert_eq!(slow_push_check(&mut game, 1.0 / 60.0), passes);
+            // What a drawn frame does for him ([`scene::Scene::update`]).
+            let mut draw = |game: &mut Game| {
+                let people = &mut game.scene.people;
+                for (_, template) in std::mem::take(&mut people.wanted) {
+                    if fetched {
+                        people.add_kind(npc::tests::kind(&template, true));
+                    }
+                }
+                Ok(())
+            };
+            let mut now = check_wait::tests::clock(Duration::from_millis(100));
+            let ok = slow_push_check(&mut game, 1.0 / 60.0, &mut now, &mut draw);
+            assert_eq!(ok.unwrap(), passes, "{walled} {own} {fetched}");
         }
         // Held up just short of him, over him, and as it should be.
         assert!(!slow_push_ok(true, 0.0, 0.0));
@@ -21083,16 +21127,25 @@ fn toss_check(game: &mut Game, tick: f32, mode: &str) {
 /// Pass: the vehicle reaches him each time, moves him on from where he
 /// stood when it did, and his middle is never more than half a metre inside
 /// its hull ([`slow_push_ok`]).
-fn slow_push_check(game: &mut Game, tick: f32) -> bool {
+///
+/// He is waited for by the clock `now`, each step of the wait drawn with
+/// `draw`: his model is fetched as a frame is drawn.
+fn slow_push_check(
+    game: &mut Game,
+    tick: f32,
+    now: &mut dyn FnMut() -> Duration,
+    draw: &mut dyn FnMut(&mut Game) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
     use m2_math::glam::Vec3;
     const WHO: &str = "VZ Soldier";
     const GUID: u32 = 0x7E57_0051;
+    const COMES: Duration = Duration::from_secs(90);
     let Some((i, id)) = (game.scene.player.as_ref())
         .and_then(|p| p.driving)
         .and_then(|i| Some((i, game.scene.vehicles[i].id?)))
     else {
         println!("slow-push-check: FAIL not in a vehicle");
-        return false;
+        return Ok(false);
     };
     let label = game.scene.vehicles[i].spec.label.clone();
     let (lo, hi) = game.scene.vehicles[i].spec.hull;
@@ -21102,7 +21155,7 @@ fn slow_push_check(game: &mut Game, tick: f32) -> bool {
     };
     let Some(start) = place(game) else {
         println!("slow-push-check: FAIL the {label} has no place");
-        return false;
+        return Ok(false);
     };
     let (_, facing, home) = start.to_scale_rotation_translation();
     let ahead = (start.transform_vector3(Vec3::Z).with_y(0.0)).normalize_or(Vec3::Z);
@@ -21117,28 +21170,34 @@ fn slow_push_check(game: &mut Game, tick: f32) -> bool {
             .map_or(spot.y, |(d, _)| spot.y + 3.0 - d);
         let spot = Vec3::new(spot.x, ground + 0.05, spot.z);
         // His model may still have to load.
-        let mut waited = 0.0;
-        let stood = loop {
-            let model =
-                (game.scene.world.as_ref()).and_then(|w| w.index.template_db.get(WHO)?.model);
-            let people = &mut game.scene.people;
-            if people.stand_scripted(GUID, WHO, model, None, spot, 0.0) {
-                break true;
-            }
-            if waited > 30.0 {
-                break false;
-            }
-            game.step(Intent::default(), tick);
-            waited += tick;
-        };
+        let model = (game.scene.world.as_ref()).and_then(|w| w.index.template_db.get(WHO)?.model);
+        let (stood, waited) = check_wait::until(
+            game,
+            "slow-push-check: waiting for him",
+            COMES,
+            now,
+            &mut |game| {
+                game.step(Intent::default(), tick);
+                draw(game)
+            },
+            |game| {
+                let people = &mut game.scene.people;
+                people.stand_scripted(GUID, WHO, model, None, spot, 0.0)
+            },
+        )?;
         let him = |game: &Game| {
             let mut people = game.scene.people.npcs.iter();
             let n = people.find(|n| n.spawn == Some(GUID))?;
             Some(n.character.position)
         };
         if !stood || him(game).is_none() {
-            println!("slow-push-check: FAIL no {WHO} came in to stand there");
-            return false;
+            println!(
+                "slow-push-check: FAIL no {WHO} came in to stand there in {:.0} s: {}; {}",
+                waited.as_secs_f32(),
+                game.scene.people.model_state(WHO, model),
+                check_wait::state(game)
+            );
+            return Ok(false);
         }
         if let Some(n) = (game.scene.people.npcs.iter_mut()).find(|n| n.spawn == Some(GUID)) {
             n.character.position = spot;
@@ -21157,7 +21216,7 @@ fn slow_push_check(game: &mut Game, tick: f32) -> bool {
             t += tick;
             let (Some(at), Some(p)) = (place(game), him(game)) else {
                 println!("slow-push-check: FAIL he or the {label} is gone after {t:.1} s");
-                return false;
+                return Ok(false);
             };
             if met {
                 moved = moved.max((p - stood).dot(ahead));
@@ -21184,7 +21243,7 @@ fn slow_push_check(game: &mut Game, tick: f32) -> bool {
         );
     }
     println!("slow-push-check: {}", if all { "PASS" } else { "FAIL" });
-    all
+    Ok(all)
 }
 
 /// Whether a run of [`slow_push_check`] is as it should be: the vehicle

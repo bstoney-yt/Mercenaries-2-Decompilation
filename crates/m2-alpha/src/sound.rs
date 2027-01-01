@@ -1955,6 +1955,37 @@ impl GameAudio {
             })
     }
 
+    /// What [`Self::engine_read`] still waits for, for the check's log.
+    pub fn engine_waits_for(&self, bank: u32, set: u32) -> String {
+        use m2_engine::spawn_sound as s;
+        let mut waits = Vec::new();
+        if self.silent.contains(&bank) {
+            waits.push(format!("bank {bank:08x} has no engine in it"));
+        } else if !self.engines.get(&bank).is_some_and(Option::is_some) {
+            waits.push(format!("bank {bank:08x} still being read"));
+        }
+        if self.engine.is_none() {
+            waits.push("the engine has not started".to_owned());
+        }
+        if let Some(start) = engine_cues(&self.gun_cues, set).0
+            && !self.keys.contains_key(&start)
+        {
+            waits.push(format!("start cue {start:08x} not read"));
+        }
+        for event in [
+            s::ENGINE_LOOP_EVENT,
+            s::TYRE_LOOP_EVENT,
+            s::THROTTLE_ON_EVENT,
+        ] {
+            if let Some(key) = self.cue_of(set, event)
+                && !self.engine_cues.contains_key(&key)
+            {
+                waits.push(format!("cue {key:08x} not read"));
+            }
+        }
+        waits.join(", ")
+    }
+
     fn start_with(out: AudioOut, install: Option<&Install>) -> Self {
         let streams = install.and_then(|install| {
             let loaded = install

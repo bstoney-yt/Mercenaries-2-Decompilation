@@ -1,12 +1,15 @@
-//! `--vehicle-sounds-check`: every vehicle's idle, pull, foot brake and
+//! `--vehicle-sounds-check`: a few vehicles' ([`SHORT`] and one whose
+//! bank has no engine in it), with `--vehicle-sounds-all-check` every vehicle's, idle, pull, foot brake and
 //! handbrake, headless: whether its data has a sound for each and whether
 //! ours plays it. Each model with an engine's sound set stands, pulls away,
 //! brakes, pulls and handbrakes on level asphalt, a car or a tank by the
 //! game's own physics, a boat or an aircraft at speeds made up here; what
 //! that gives goes to the game's own engine sounds
 //! ([`crate::sound::GameAudio::engine`]), mixed into nothing. One line a
-//! vehicle, then `vehicle-sounds-check: PASS` or `FAIL`. A test driver:
-//! nothing in play depends on it.
+//! vehicle with the time it took, then `vehicle-sounds-check: PASS` or
+//! `FAIL` (`vehicle-sounds-all-check:` for every vehicle). A `FAIL` is said
+//! as soon as one is certain, and at [`LIMIT`] what was not reached is one.
+//! A test driver: nothing in play depends on it.
 //!
 //! What the data has is worked out apart from what ours plays, from the
 //! set's rows and the cues' curves:
@@ -69,6 +72,15 @@ const PULL_LIMIT: f32 = 15.0;
 const NOWHERE: [u32; 4] = [0xba71_c11c, 0x8091_98a1, 0xe9db_721b, 0x1bca_9718];
 /// How long a vehicle's sounds may take to be read, wall clock.
 const READ_LIMIT: Duration = Duration::from_secs(20);
+/// How long the whole check goes on starting vehicles, wall clock: a run
+/// that is played for a pull request is ended after 10 minutes, and one
+/// vehicle can take almost a minute.
+const LIMIT: Duration = Duration::from_secs(480);
+/// How long a vehicle whose bank has no engine is looked for, wall clock.
+const SEEK: Duration = Duration::from_secs(60);
+/// The templates of the short check: those the sounds were corrected for
+/// (a sport bike's pull, a VZ jeep's and a Capuchin's brakes).
+const SHORT: [&str; 3] = ["Sportbike (Civ)", "M151 Softtop (VZ)", "M35 (Cargo) (VZ)"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Part {
@@ -315,6 +327,42 @@ fn stand(spec: &VehicleSpec, ground: &CollisionShape) -> Option<(Physics, Vehicl
     Some((p, id))
 }
 
+/// Takes the vehicles `names` one after another with `hear`, which gives
+/// what is wrong with one, for as long as `limit` by the clock `now`. Says
+/// `FAIL` with the first thing wrong, and gives all of them; those not
+/// reached are one.
+pub fn tour(
+    check: &str,
+    names: &[String],
+    limit: Duration,
+    now: &mut dyn FnMut() -> Duration,
+    mut hear: impl FnMut(usize) -> Vec<String>,
+    say: &mut dyn FnMut(String),
+) -> Vec<String> {
+    let mut wrong: Vec<String> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let at = now();
+        if at >= limit {
+            let left = &names[i..];
+            wrong.push(format!(
+                "{} of {} vehicles not reached in {:.0} s: {}",
+                left.len(),
+                names.len(),
+                at.as_secs_f32(),
+                left.join(", ")
+            ));
+            break;
+        }
+        say(format!("{check}: {} of {}: {name}", i + 1, names.len()));
+        let bad = hear(i);
+        if wrong.is_empty() && !bad.is_empty() {
+            say(format!("{check}: FAIL already: {}", bad.join(", ")));
+        }
+        wrong.extend(bad);
+    }
+    wrong
+}
+
 /// Waits until `audio` has the sounds `still` is heard with. Whether it
 /// has within [`READ_LIMIT`].
 fn read(audio: &mut GameAudio, still: EngineInput) -> bool {
@@ -332,9 +380,12 @@ fn read(audio: &mut GameAudio, still: EngineInput) -> bool {
     }
 }
 
+/// A vehicle's template, model and kind, by its name.
+type Vehicles = BTreeMap<String, (u32, u32, VehicleKind)>;
+
 /// Every vehicle model with an engine's sound set, by its name: its
 /// template with the shortest name, for one without a tag.
-fn vehicles(templates: &Templates) -> BTreeMap<String, (u32, u32, VehicleKind)> {
+fn vehicles(templates: &Templates) -> Vehicles {
     let mut of: HashMap<u32, (String, u32, VehicleKind)> = HashMap::new();
     for (&id, t) in &templates.infos {
         let (Some(model), Some(kind)) = (t.model, t.vehicle) else {
@@ -358,7 +409,67 @@ fn vehicles(templates: &Templates) -> BTreeMap<String, (u32, u32, VehicleKind)> 
         .collect()
 }
 
-pub fn run(install: &Install) -> anyhow::Result<bool> {
+fn kind_name(kind: VehicleKind) -> &'static str {
+    match kind {
+        VehicleKind::Car => "car",
+        VehicleKind::Tank => "tank",
+        VehicleKind::Boat => m2_engine::vehicle::BOAT,
+        VehicleKind::Helicopter => m2_engine::vehicle::HELICOPTER,
+        VehicleKind::Unknown => "unknown",
+    }
+}
+
+/// The sound bank of a vehicle's engine.
+fn bank_of(templates: &Templates, name: &str, model: u32, kind: VehicleKind) -> u32 {
+    templates
+        .engine_for_model(model)
+        .unwrap_or_else(|| m2_assets::name_hash(crate::sound::engine_bank(kind_name(kind), name)))
+}
+
+/// Those of `all` the short check takes: [`SHORT`]'s, and the first other
+/// one `silent` says has no engine in its bank (`None` once there is no time
+/// left to look); and what is wrong. Without that one the check has not tried
+/// what it is for, so that is wrong too.
+fn short(
+    templates: &Templates,
+    all: &Vehicles,
+    mut silent: impl FnMut(&str, u32, VehicleKind) -> Option<bool>,
+) -> (Vehicles, Vec<String>) {
+    let (mut list, mut wrong) = (Vehicles::new(), Vec::new());
+    for name in SHORT {
+        let model = templates.get(name).and_then(|t| t.model);
+        match all.iter().find(|(_, v)| Some(v.1) == model) {
+            Some((name, &v)) => drop(list.insert(name.clone(), v)),
+            None => wrong.push(format!("no vehicle {name} with an engine's sound set")),
+        }
+    }
+    let mut why = "none of them has one";
+    let mut found = None;
+    for (name, &v) in all.iter().filter(|(name, _)| !list.contains_key(*name)) {
+        match silent(name, v.1, v.2) {
+            Some(true) => found = Some((name.clone(), v)),
+            Some(false) => continue,
+            None => why = "the time to look for one ran out",
+        }
+        break;
+    }
+    match found {
+        Some((name, v)) => drop(list.insert(name, v)),
+        None => wrong.push(format!(
+            "could not judge a vehicle whose bank has no engine: {why}"
+        )),
+    }
+    (list, wrong)
+}
+
+/// Runs the check, over `every` vehicle or the short list.
+pub fn run(install: &Install, every: bool) -> anyhow::Result<bool> {
+    let check = if every {
+        "vehicle-sounds-all-check"
+    } else {
+        "vehicle-sounds-check"
+    };
+    let mut now = crate::check_wait::wall();
     let mut source = install.open_world()?;
     let models: HashSet<u32> = {
         let index = source.archive().index();
@@ -373,25 +484,52 @@ pub fn run(install: &Install) -> anyhow::Result<bool> {
     let road = m2_engine::surface::tyre_class(m2_assets::name_hash("TERRAIN_ASPHALT"));
     let mut audio = GameAudio::silent(Some(install));
     let mut held: HashMap<u32, Option<EngineCue>> = HashMap::new();
-    let list = vehicles(&templates);
-    let mut wrong: Vec<String> = Vec::new();
+    let all = vehicles(&templates);
+    println!(
+        "{check}: the world opened and its tables read in {:.1} s, {} vehicles with an engine's sound set",
+        now().as_secs_f32(),
+        all.len()
+    );
+    let (list, missing) = if every {
+        (all, Vec::new())
+    } else {
+        let until = now() + SEEK;
+        let mut banks: HashMap<u32, bool> = HashMap::new();
+        let list = short(&templates, &all, |name, model, kind| {
+            let set = templates.engine_set_for_model(model);
+            let cue = set.and_then(|set| audio.cue_of(set, ENGINE_LOOP_EVENT));
+            let bank = bank_of(&templates, name, model, kind);
+            if cue.is_none() {
+                return Some(false);
+            }
+            if !banks.contains_key(&bank) && now() >= until {
+                return None;
+            }
+            let none = || crate::sound::load_engine(install, bank).is_none();
+            Some(*banks.entry(bank).or_insert_with(none))
+        });
+        println!(
+            "{check}: its vehicles chosen at {:.1} s",
+            now().as_secs_f32()
+        );
+        list
+    };
+    if !missing.is_empty() {
+        println!("{check}: FAIL already: {}", missing.join(", "));
+    }
     let mut counts = [[0; 2]; 4];
-    for (name, &(id, model, kind)) in &list {
+    let names: Vec<String> = list.keys().cloned().collect();
+    let hear = |i: usize| {
+        let name = &names[i];
+        let (id, model, kind) = list[name];
+        let mut wrong: Vec<String> = Vec::new();
         let Some(set) = templates.engine_set_for_model(model) else {
-            continue;
+            return wrong;
         };
+        let began = Instant::now();
         let gears = templates.sound_gearbox_for_model(model);
         let tuning = templates.tuning.get(&id).copied();
-        let kind_name = match kind {
-            VehicleKind::Car => "car",
-            VehicleKind::Tank => "tank",
-            VehicleKind::Boat => m2_engine::vehicle::BOAT,
-            VehicleKind::Helicopter => m2_engine::vehicle::HELICOPTER,
-            VehicleKind::Unknown => "unknown",
-        };
-        let bank = templates
-            .engine_for_model(model)
-            .unwrap_or_else(|| m2_assets::name_hash(crate::sound::engine_bank(kind_name, name)));
+        let bank = bank_of(&templates, name, model, kind);
         let mut cue = |event: u32| {
             let key = audio.cue_of(set, event)?;
             let read = held
@@ -420,17 +558,21 @@ pub fn run(install: &Install) -> anyhow::Result<bool> {
             ..EngineInput::standing(bank, set, top)
         };
         if !read(&mut audio, still) {
-            println!("vehicle-sounds-check: {name}: its engine's sounds were not read");
-            wrong.push(format!("{name} engine's sounds not read"));
-            continue;
+            let why = audio.engine_waits_for(bank, set);
+            wrong.push(format!(
+                "{name} engine's sounds not read in {:.0} s ({why})",
+                READ_LIMIT.as_secs_f32()
+            ));
+            return wrong;
         }
+        let read = began.elapsed();
         let grounded = matches!(kind, VehicleKind::Car | VehicleKind::Tank);
         let body = grounded.then(|| {
             let data = source.model(model).ok()?;
             let parsed = data.parse().ok()?;
             let entry = CatalogueEntry {
                 model,
-                kind: kind_name.to_owned(),
+                kind: kind_name(kind).to_owned(),
                 label: name.clone(),
             };
             let spec = VehicleSpec::from_model(&entry, &parsed)?
@@ -444,6 +586,7 @@ pub fn run(install: &Install) -> anyhow::Result<bool> {
             (None, true) => Moved::NotStood,
             (None, false) => Moved::MadeUp,
         };
+        let built = began.elapsed();
         // Speeds made up, for one whose own physics is not run here.
         let mut speed = 0.0f32;
         let heard = listen(&mut audio, &cues, road, |throttle, foot, hand| {
@@ -480,8 +623,11 @@ pub fn run(install: &Install) -> anyhow::Result<bool> {
             Moved::NotStood => " (not stood on the road, speeds made up)",
         };
         println!(
-            "vehicle-sounds-check: {name}, set {set:08x}{how}: {}",
-            told.join("; ")
+            "{check}: {name}, set {set:08x}{how}: {}; {} ms reading its sounds, {} building it, {} listening",
+            told.join("; "),
+            read.as_millis(),
+            (built - read).as_millis(),
+            (began.elapsed() - built).as_millis()
         );
         for (i, e) in heard.iter().enumerate() {
             counts[i][0] += usize::from(e.has);
@@ -489,7 +635,11 @@ pub fn run(install: &Install) -> anyhow::Result<bool> {
         }
         let bad = faults(&heard, moved).into_iter();
         wrong.extend(bad.map(|f| format!("{name} {f}")));
-    }
+        wrong
+    };
+    let mut say = |line: String| println!("{line}");
+    let mut wrong = tour(check, &names, LIMIT, &mut now, hear, &mut say);
+    wrong.extend(missing);
     let counted: Vec<String> = NAMES
         .iter()
         .zip(counts)
@@ -497,7 +647,7 @@ pub fn run(install: &Install) -> anyhow::Result<bool> {
         .collect();
     let good = passes(&wrong, &counts);
     println!(
-        "vehicle-sounds-check: {} {} vehicles, ours of the data's: {}{}",
+        "{check}: {} {} vehicles, ours of the data's: {}{}",
         if good { "PASS" } else { "FAIL" },
         list.len(),
         counted.join(", "),
@@ -508,4 +658,87 @@ pub fn run(install: &Install) -> anyhow::Result<bool> {
         }
     );
     Ok(good)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// 30 vehicles, `each` taking so many seconds, `bad` with a fault: what
+    /// is wrong, and what was said.
+    fn toured(each: u64, bad: Option<usize>) -> (Vec<String>, Vec<String>) {
+        let names: Vec<String> = (0..30).map(|i| format!("car {i}")).collect();
+        let (at, mut said) = (Cell::new(Duration::ZERO), Vec::new());
+        let wrong = tour(
+            "test",
+            &names,
+            LIMIT,
+            &mut || at.get(),
+            |i| {
+                at.set(at.get() + Duration::from_secs(each));
+                let fault = (bad == Some(i)).then(|| format!("car {i} pull silent"));
+                fault.into_iter().collect()
+            },
+            &mut |line| said.push(line),
+        );
+        (wrong, said)
+    }
+
+    /// Slow vehicles end it at its limit, with those not reached as what is
+    /// wrong; quick ones are all heard and nothing is.
+    #[test]
+    fn the_tour_ends_at_its_limit_and_names_what_it_did_not_reach() {
+        let (wrong, said) = toured(20, None);
+        assert_eq!(said.len(), 24);
+        assert_eq!(wrong.len(), 1);
+        assert!(wrong[0].starts_with("6 of 30 vehicles not reached in 480 s: car 24,"));
+        assert!(!passes(&wrong, &[[2, 2]; 4]));
+        let (wrong, said) = toured(10, None);
+        assert_eq!((wrong.len(), said.len()), (0, 30));
+        assert!(passes(&wrong, &[[2, 2]; 4]));
+    }
+
+    /// A fault is said at once, before the next vehicle is begun.
+    #[test]
+    fn a_fault_is_said_as_soon_as_it_is_certain() {
+        let (wrong, said) = toured(10, Some(3));
+        assert_eq!(wrong, ["car 3 pull silent"]);
+        assert_eq!(said[4], "test: FAIL already: car 3 pull silent");
+        assert!(said[5].contains("car 4"));
+    }
+
+    /// The short check takes the three the sounds were corrected for and one
+    /// with no engine in its bank. One of them that is not there is wrong, also
+    /// that last one, whether none has such a bank or the time ran out.
+    #[test]
+    fn the_short_check_takes_its_few_vehicles() {
+        let mut templates = Templates::default();
+        let mut all = Vehicles::new();
+        for (model, name) in (1..).zip(["Ambulance", "Bus"].into_iter().chain(SHORT)) {
+            let info = m2_engine::world::TemplateInfo {
+                model: Some(model),
+                vehicle: Some(VehicleKind::Car),
+                engine: None,
+                person: false,
+                human: false,
+            };
+            templates.by_name.insert(name.to_ascii_lowercase(), info);
+            // Named for the model's template with the shortest name.
+            all.insert(format!("v{model}"), (model, model, VehicleKind::Car));
+        }
+        let (list, wrong) = short(&templates, &all, |_, model, _| Some(model == 2));
+        assert_eq!(list.keys().collect::<Vec<_>>(), ["v2", "v3", "v4", "v5"]);
+        assert!(wrong.is_empty());
+        for (silent, why) in [(Some(false), "none of them"), (None, "ran out")] {
+            let (list, wrong) = short(&templates, &all, |_, _, _| silent);
+            assert_eq!((list.len(), wrong.len()), (3, 1), "{wrong:?}");
+            assert!(wrong[0].starts_with("could not judge") && wrong[0].contains(why));
+            assert!(!passes(&wrong, &[[3, 3]; 4]));
+        }
+        all.remove("v4");
+        let (list, wrong) = short(&templates, &all, |_, model, _| Some(model == 2));
+        assert_eq!((list.len(), wrong.len()), (3, 1));
+        assert!(wrong[0].contains(SHORT[1]), "{wrong:?}");
+    }
 }
