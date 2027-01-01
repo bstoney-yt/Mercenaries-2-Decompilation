@@ -318,16 +318,16 @@ pub fn play(
         anyhow::Ok(seats.loading())
     };
     let started = Instant::now();
-    let mut i = 0u32;
-    while step(
-        game,
-        Step {
-            scripts: true,
-            draw: i.is_multiple_of(EVERY),
-        },
-    )? && started.elapsed() < Duration::from_secs_f32(LOAD)
-    {
+    let (mut i, mut loading) = (0u32, true);
+    while loading && started.elapsed() < Duration::from_secs_f32(LOAD) {
+        let draw = i.is_multiple_of(EVERY);
+        let scripts = true;
+        loading = step(game, Step { scripts, draw })?;
         i += 1;
+    }
+    if loading {
+        // One that failed is logged as it does.
+        eprintln!("spawn-fade-check: the riders' scripts still load after {LOAD:.0} s: none sit");
     }
     let clock = || started.elapsed().as_secs_f32();
     match run(game, (STREET, SECONDS), tick, clock, |g, s| {
