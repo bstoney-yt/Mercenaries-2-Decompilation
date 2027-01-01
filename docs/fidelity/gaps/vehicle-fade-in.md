@@ -92,4 +92,5 @@ Where, when and how far off vehicles appear is unchanged.
   `a_live_spawners_vehicle_comes_up_and_a_layers_boat_stands_whole`,
   `a_waves_helicopter_comes_up_and_the_scripts_own_stands_whole`.
 - `--spawn-fade-check` with `--mission`: a street of Maracaibo's centre. Needs
-  the game's files; not run yet.
+  the game's files. Its first two rides never reached the fade; repaired, not
+  run since ([checks-that-saw-nothing.md](checks-that-saw-nothing.md)).

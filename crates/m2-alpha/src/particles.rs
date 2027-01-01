@@ -1121,16 +1121,73 @@ pub fn back_blast_check(install: &m2_engine::Install) -> anyhow::Result<bool> {
     Ok(ok)
 }
 
+/// What `--papers-check` counts of an ambient effect after [`PAPERS_RUN`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Papers {
+    /// Effects started about the camera.
+    started: usize,
+    /// Particles in the air.
+    live: usize,
+    /// Squares to draw.
+    squares: usize,
+}
+
+/// How long `--papers-check` runs the effect, steps of a 60th of a second.
+const PAPERS_RUN: u32 = 20 * 60;
+
+impl ParticleDraw {
+    /// Keeps `papers` about a camera 1.6 m over flat ground for
+    /// [`PAPERS_RUN`] and counts what came of it. An ambient effect gives
+    /// nothing off without a camera to be about.
+    fn papers_about_her(
+        &mut self,
+        papers: m2_engine::atmosphere::AmbientEffect,
+        templates: &Templates,
+    ) -> Papers {
+        self.set_camera(Vec3::Y * 1.6, Vec3::X, Vec3::Y, Vec3::NEG_Z);
+        let started = self.set_ambient(&[papers], templates);
+        for _ in 0..PAPERS_RUN {
+            self.sim.update_terrain(&|_, _| Some((0.0, Vec3::Y)));
+            self.sim.step(&self.lib, 1.0 / 60.0);
+        }
+        let mut squares = Vec::new();
+        self.sim.sprites(&self.lib, &mut squares);
+        Papers {
+            started,
+            live: self.live(),
+            squares: squares.len(),
+        }
+    }
+}
+
+/// What is wrong with the papers, if anything: `drawn` as play draws them,
+/// `plain` with no emitter named as a model's, which must show squares: if
+/// it has none, there was nothing to leave out and `drawn` shows nothing.
+fn papers_fault(drawn: Papers, plain: Papers) -> Option<&'static str> {
+    if drawn.started == 0 || plain.started == 0 {
+        Some("the effect did not start")
+    } else if drawn.live == 0 || plain.live == 0 {
+        Some("not judged, no papers in the air")
+    } else if plain.squares == 0 {
+        Some("not judged, no squares even without the models' names")
+    } else if drawn.squares > 0 {
+        Some("papers drawn as squares")
+    } else {
+        None
+    }
+}
+
 /// `--papers-check`: the ambient effect of drifting papers
 /// (`global_particle_flotsum_papers`) kept about the camera from the
 /// install's records for 20 s over flat ground, without a world or a
 /// window. The game draws its particles as a model (0x821DD0D8), never as
 /// squares (0x826F57A8), so it must give some off and none may be a square
-/// to draw. Prints `papers-check: PASS ...` or `FAIL ...`; whether it
-/// passed.
+/// to draw. It is run once more with the models' names left out, where
+/// the same papers must be squares ([`papers_fault`]). Prints
+/// `papers-check: PASS ...` or `FAIL ...`; whether it passed.
 pub fn papers_check(install: &m2_engine::Install) -> anyhow::Result<bool> {
     let mut source = install.open_world()?;
-    let (templates, _) = Templates::read(&mut source, &Default::default());
+    let (mut templates, _) = Templates::read(&mut source, &Default::default());
     let mut draw = ParticleDraw::load(
         &mut m2_render::NullBackend::new(),
         &mut MaterialCache::default(),
@@ -1144,21 +1201,20 @@ pub fn papers_check(install: &m2_engine::Install) -> anyhow::Result<bool> {
         height: 0.5,
         variance: 0.25,
     };
-    let started = draw.set_ambient(&[papers], &templates);
-    for _ in 0..20 * 60 {
-        draw.sim.update_terrain(&|_, _| Some((0.0, Vec3::Y)));
-        draw.sim.step(&draw.lib, 1.0 / 60.0);
-    }
-    let mut squares = Vec::new();
-    draw.sim.sprites(&draw.lib, &mut squares);
-    let pass = started > 0 && draw.live() > 0 && squares.is_empty();
+    let drawn = draw.papers_about_her(papers, &templates);
+    templates.model_emitters.clear();
+    let plain = draw.papers_about_her(papers, &templates);
+    let wrong = papers_fault(drawn, plain);
     eprintln!(
-        "papers-check: {} {started} effects started, {} papers in the air, {} drawn as squares (the game: none)",
-        if pass { "PASS" } else { "FAIL" },
-        draw.live(),
-        squares.len(),
+        "papers-check: {}{} effects started, {} papers in the air, {} drawn as squares (the game: none); without the models' names {} of {} are squares",
+        wrong.map_or("PASS ".to_owned(), |w| format!("FAIL {w}: ")),
+        drawn.started,
+        drawn.live,
+        drawn.squares,
+        plain.squares,
+        plain.live,
     );
-    Ok(pass)
+    Ok(wrong.is_none())
 }
 
 /// Template `id` and everything its links set off, each with its place and
@@ -1743,6 +1799,59 @@ mod tests {
             vec![(0, 2, false), (2, 3, true), (3, 4, false), (4, 6, true)]
         );
         assert!(runs(&[]).is_empty());
+    }
+
+    /// `--papers-check` on a made-up effect kept as the papers are, on the
+    /// ground about the camera: it gives papers off, they pass with the
+    /// emitter named as a model's, and fail as squares without.
+    #[test]
+    fn the_papers_check_sees_papers_and_fails_them_as_squares() {
+        let (id, effect) = (0x8000_0001, 9);
+        let mut draw = ParticleDraw::endless(&mut m2_render::NullBackend::new(), id, effect);
+        let e = &mut draw.lib.effects.get_mut(&effect).unwrap().emitters[0];
+        e.colour = vec![m2_assets::effect::ColourKey {
+            bgra: [255; 4],
+            intensity: 1.0,
+            unknown_6: 0.0,
+        }];
+        let mut templates = Templates {
+            names: HashMap::from([(id, "papers".to_owned())]),
+            model_emitters: HashMap::from([(id, vec![1])]),
+            ..Templates::default()
+        };
+        let papers = m2_engine::atmosphere::AmbientEffect {
+            kind: 1,
+            template: m2_assets::name_hash("papers"),
+            radius: 25.0,
+            height: 0.5,
+            variance: 0.25,
+        };
+        let drawn = draw.papers_about_her(papers, &templates);
+        templates.model_emitters.clear();
+        let plain = draw.papers_about_her(papers, &templates);
+        assert!(drawn.live > 0, "{drawn:?}");
+        assert_eq!((drawn.started, drawn.squares), (1, 0));
+        assert_eq!((plain.started, plain.squares), (1, plain.live));
+        assert_eq!(papers_fault(drawn, plain), None);
+        // The fix undone: the models' names have no effect.
+        assert_eq!(papers_fault(plain, plain), Some("papers drawn as squares"));
+    }
+
+    #[test]
+    fn the_papers_check_cannot_pass_without_papers() {
+        let of = |started, live, squares| Papers {
+            started,
+            live,
+            squares,
+        };
+        let (good, plain) = (of(1, 12, 0), of(1, 11, 11));
+        assert_eq!(papers_fault(good, plain), None);
+        // What both rides of 2027-01-01 counted.
+        assert!(papers_fault(of(1, 0, 0), of(1, 0, 0)).is_some());
+        assert!(papers_fault(of(0, 0, 0), plain).is_some());
+        assert!(papers_fault(of(1, 0, 0), plain).is_some());
+        assert!(papers_fault(good, of(1, 11, 0)).is_some(), "never squares");
+        assert!(papers_fault(of(1, 12, 1), plain).is_some());
     }
 
     /// In the picture: an ambient effect whose emitter the game draws as a
