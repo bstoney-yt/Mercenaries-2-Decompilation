@@ -16580,7 +16580,10 @@ const LUA_LOG_EVERY: f32 = 300.0;
 /// `pace:` line: frames a second, the slowest frame, and how many frames
 /// took over 50 ms (under 20 fps), so a playtest's log says where play
 /// slowed, which a title bar's count can't (playtest 5's report of a
-/// lower frame rate had no numbers behind it).
+/// lower frame rate had no numbers behind it). Also how many frames had
+/// no game step ([`TICK`]), one, and two or more, and the display's
+/// refresh rate: whether the world moved on evenly (issue 1732). A step is
+/// counted in a menu too, where the world waits.
 #[derive(Debug, Default)]
 struct Pace {
     /// When the current span started, and the last frame.
@@ -16590,12 +16593,21 @@ struct Pace {
     slow: u32,
     /// The span's frame times, for its 1% low and percentiles.
     times: frametimes::FrameTimes,
+    /// The span's frames with no game step, with one, and with more.
+    steps: [u32; 3],
 }
 
 impl Pace {
-    /// A frame drawn at `now` in a window `size` pixels: the line to log
-    /// when a span is over, and its seconds.
-    fn frame(&mut self, now: Instant, size: (u32, u32)) -> Option<(String, f32)> {
+    /// A frame drawn at `now` after `ticks` game steps in a window `size`
+    /// pixels: the line to log when a span is over, and its seconds.
+    /// `refresh` is asked only then, for the display's rate in millihertz.
+    fn frame(
+        &mut self,
+        now: Instant,
+        ticks: u32,
+        size: (u32, u32),
+        refresh: impl FnOnce() -> Option<u32>,
+    ) -> Option<(String, f32)> {
         let Some((start, last)) = self.since else {
             self.since = Some((now, now));
             // What was timed before play (loading) is not the span's.
@@ -16606,6 +16618,7 @@ impl Pace {
         self.frames += 1;
         self.times.push(took.as_secs_f32() * 1000.0);
         self.slowest = self.slowest.max(took);
+        self.steps[ticks.min(2) as usize] += 1;
         if took > Duration::from_millis(50) {
             self.slow += 1;
         }
@@ -16615,9 +16628,14 @@ impl Pace {
             return None;
         }
         let t = self.times.summary();
+        let [none, one, more] = self.steps;
+        let display = refresh().map_or("display refresh rate not known".to_owned(), |mhz| {
+            format!("display {} Hz", f64::from(mhz) / 1000.0)
+        });
         let line = format!(
             "pace: {:.0} fps over {span:.0} s, slowest frame {:.0} ms, {} over 50 ms, {}x{}, \
-             1% low {:.0} fps, 0.1% low {:.0} fps, frame ms p50 {:.1} p99 {:.1}",
+             1% low {:.0} fps, 0.1% low {:.0} fps, frame ms p50 {:.1} p99 {:.1}, \
+             pictures with 0 steps {none}, 1 step {one}, 2 or more {more}, {display}",
             self.frames as f32 / span,
             self.slowest.as_secs_f32() * 1000.0,
             self.slow,
@@ -17862,7 +17880,10 @@ impl Running {
                 s.chunks.len(),
             );
         }
-        if let Some((line, span)) = self.pace.frame(now, (w, h)) {
+        if let Some((line, span)) = self
+            .pace
+            .frame(now, ticks, (w, h), || display::refresh(&self.window))
+        {
             let s = &self.game.scene;
             let p = self.game.focus();
             let objects = self
@@ -20504,13 +20525,13 @@ mod tests {
     fn pace_logs_each_span_with_its_slowest_frame() {
         let mut pace = Pace::default();
         let t0 = Instant::now();
-        assert!(pace.frame(t0, (1280, 720)).is_none());
+        assert!(pace.frame(t0, 0, (1280, 720), || None).is_none());
         let mut t = t0;
         let mut line = None;
         // 16 ms frames, one of 80 ms, until the span is over.
         for k in 0.. {
             t += Duration::from_millis(if k == 10 { 80 } else { 16 });
-            line = pace.frame(t, (1280, 720)).map(|(l, _)| l);
+            line = pace.frame(t, 1, (1280, 720), || None).map(|(l, _)| l);
             if line.is_some() {
                 break;
             }
@@ -20523,8 +20544,50 @@ mod tests {
         );
         // The next span starts clean.
         t += Duration::from_millis(16);
-        assert!(pace.frame(t, (1280, 720)).is_none());
+        assert!(pace.frame(t, 1, (1280, 720), || None).is_none());
         assert_eq!((pace.frames, pace.slow), (1, 0));
+    }
+
+    /// Issue 1732: a stretch's line has how many of its pictures had no
+    /// game step, one, and more, and the display's refresh rate.
+    #[test]
+    fn pace_counts_the_pictures_by_their_game_steps() {
+        let size = (1280, 720);
+        let mut t = Instant::now();
+        let mut pace = Pace::default();
+        // Begins the first stretch; its steps are not the stretch's.
+        assert!(pace.frame(t, 9, size, || None).is_none());
+        // 300 pictures of 100 ms: 3 of 30 with no step, 4 with two or more.
+        let mut stretch = |refresh: Option<u32>| {
+            for k in 1..=300 {
+                t += Duration::from_millis(100);
+                let ticks = match k % 30 {
+                    0..3 => 0,
+                    3..6 => 2,
+                    6 => 15,
+                    _ => 1,
+                };
+                let line = pace.frame(t, ticks, size, || {
+                    assert_eq!(k, 300, "asked for the rate before the stretch's end");
+                    refresh
+                });
+                if let Some((line, _)) = line {
+                    assert_eq!(k, 300);
+                    return line;
+                }
+            }
+            panic!("no line after 30 s");
+        };
+        let counts = "pictures with 0 steps 30, 1 step 230, 2 or more 40, ";
+        // Each stretch counts anew.
+        for (refresh, said) in [
+            (Some(60_000), "display 60 Hz"),
+            (Some(59_940), "display 59.94 Hz"),
+            (None, "display refresh rate not known"),
+        ] {
+            let line = stretch(refresh);
+            assert!(line.ends_with(&format!("{counts}{said}")), "{line}");
+        }
     }
 }
 
