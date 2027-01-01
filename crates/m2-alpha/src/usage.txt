@@ -428,6 +428,10 @@ m2-alpha [options]
   --scripted-prop-check  check: (runs the mission) an intercom spawned beside
                          her as the outposts' scripts do is turned as they
                          ask, and its action is offered beside it; PASS/FAIL
+  --dark-patch-check     check: (on foot) the soft dark patch the game lays
+                         under people and vehicles is under her and under a
+                         vehicle, and each darkens the picture: it is drawn
+                         with and without that one; PASS/FAIL
   --low-roof-check       check: (on foot, --spawn 1918.5,1567.5) swum in under
                          GurCon005's quay, she can get out again; PASS/FAIL
   --spawn-fade-check     check: (with --mission) the vehicles road traffic and

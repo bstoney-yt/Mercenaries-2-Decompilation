@@ -77,6 +77,7 @@ mod coop;
 mod coupled_guns_check;
 mod cover;
 mod crew_gun_check;
+mod dark_patch_check;
 mod death;
 mod decal_draw;
 mod destruct;
@@ -934,6 +935,9 @@ struct Options {
     /// `--slung-tank-check`: a tank hooked for a delivery, by how far it is
     /// brought to the hook ([`slung_tank_check`]).
     slung_tank_check: bool,
+    /// `--dark-patch-check`: she and a vehicle stand on their dark patches
+    /// ([`dark_patch_check::run`]).
+    dark_patch_check: bool,
     /// `--sink-jennifer`: `--sink-check` as Xenia's Jennifer run (100 of
     /// 100): the car's put-out must leave her at the health clamp's floor.
     sink_jennifer: bool,
@@ -1535,6 +1539,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--slung-tank-check" => {
                 o.slung_tank_check = true;
+                o.drive = true;
+            }
+            "--dark-patch-check" => {
+                o.dark_patch_check = true;
                 o.drive = true;
             }
             "--sink-jennifer" => {
@@ -10917,6 +10925,9 @@ fn drive_for_screenshot(
     if options.slung_tank_check {
         slung_tank_check::run(game, options.vehicle.as_deref());
         return Ok(());
+    }
+    if options.dark_patch_check {
+        return dark_patch_check::run(backend, game, (fov, aspect), tick);
     }
     if options.impact_check {
         impact_check(game, tick);

@@ -4489,6 +4489,15 @@ impl Npc {
             .filter(|_| self.alive && self.down.is_none() && self.seat.is_some())
     }
 
+    /// Whether they are in a seat: one their spawner put them in (a
+    /// vehicle's, a placed gun's) or a thing's they use. From the 360
+    /// code: such a person has no dark patch (0x8229B478, which asks the
+    /// rider links at 0x836540FC; a person has theirs from when they have
+    /// got on, 0x822A0958, until they get off, 0x822A2648).
+    pub fn rides(&self) -> bool {
+        self.seat.is_some() || matches!(self.using, Some((_, UsePhase::Sit)))
+    }
+
     /// The way his feet point: his model turns to it.
     pub fn feet(&self) -> f32 {
         self.feet.unwrap_or(self.facing)
@@ -19111,7 +19120,7 @@ pub(crate) mod tests {
         };
         n.start_use(job);
         assert_eq!(n.using(), Some((3, 0xa759_c6cc)));
-        assert!(!n.use_candidate(0) && !n.seated_at_use());
+        assert!(!n.use_candidate(0) && !n.seated_at_use() && !n.rides());
         // Walking: nearer the entrance, not yet seated.
         step(&mut n, 0.5, &mut rng);
         assert!(n.character.position.x > 0.2 && !n.seated_at_use());
@@ -19122,12 +19131,14 @@ pub(crate) mod tests {
             walked += 0.1;
         }
         assert!(n.seated_at_use(), "not there after {walked:.1} s");
+        assert!(n.rides(), "seated, they are in its seat");
         assert_eq!(n.character.position, job.seat_at);
         assert_eq!(n.facing, 1.0);
         // The duration over (and a little): up, at the entrance, and not
         // a candidate again at once.
         step(&mut n, 2.5, &mut rng);
         assert_eq!(n.using(), None);
+        assert!(!n.rides());
         assert!((n.character.position - job.entrance).with_y(0.0).length() < 0.5);
         assert!(!n.use_candidate(0));
     }

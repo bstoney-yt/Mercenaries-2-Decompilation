@@ -5,7 +5,8 @@
 //! quarter. Here the view is cut into four slices by distance; each gets an
 //! orthographic map from the sun, fitted to a sphere around the slice and
 //! moved in whole texels so it doesn't shimmer as the camera moves. The
-//! slice distances, map size and biases are this renderer's choices.
+//! slice distances are the game's ([`SPLITS`]); the map size (theirs is
+//! 1024 across) and the fitting are this renderer's choices.
 //!
 //! All four maps are drawn again every frame, as the game draws them: its
 //! frame's shadow pass (360 code, 0x821B6A98, after `CollectShadowCasters`)
@@ -31,13 +32,31 @@ use crate::buffer::{VertexFormat, VertexLayout, VertexSemantic};
 pub const CASCADES: usize = 4;
 /// Texels along each side of a cascade's map.
 pub const SIZE: u32 = 2048;
-/// Where each slice ends, as a fraction of the shadow distance: near slices
-/// are small so shadows close by are sharp.
-const SPLITS: [f32; CASCADES] = [0.05, 0.15, 0.4, 1.0];
+/// Where each slice ends past the near plane, as a fraction of the shadow
+/// distance. From the 360 code (0x82569110): each slice is three times as
+/// long as the one before (3.0 at 0x820C7A20), the first the base distance
+/// (10 m unless `Graphics.SetShadowBaseDistance` 0x82318038 says
+/// otherwise), so they end 10, 40, 130 and 400 m on.
+const SPLITS: [f32; CASCADES] = [0.025, 0.1, 0.325, 1.0];
 /// Metres towards the sun beyond a slice's sphere that still cast into it
 /// (hills and towers outside the view).
 const REACH: f32 = 400.0;
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// How far casters are pushed from the sun in the maps, the only thing that
+/// keeps a surface from shading itself. From the 360 code (0x82574A10, which
+/// sets each slice's from the tables at 0x82DE8CA8 and 0x82DE8CB8): 2.5
+/// times the depth's change over a texel, and 2^-20 of the maps' depth
+/// range. Those are the first slice's; the other three entries were not
+/// found, so all four use them (**Inferred**).
+///
+/// The constant counts steps of the largest float in a triangle's depths:
+/// 16 of them are 2^-20 from a depth of a half on, where the middle of each
+/// slice and all beyond it lies, and half that nearer the sun.
+pub const BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState {
+    constant: 16,
+    slope_scale: 2.5,
+    clamp: 0.0,
+};
 
 /// One frame's cascades.
 #[derive(Clone, Copy, Debug)]
@@ -82,7 +101,7 @@ impl Cascades {
         };
         let mut start = view.near;
         for (i, split) in SPLITS.iter().enumerate() {
-            let end = (distance * split).max(start + 1.0);
+            let end = (view.near + distance * split).max(start + 1.0);
             let mut corners = [Vec3::ZERO; 8];
             for (k, c) in corners.iter_mut().enumerate() {
                 let z = ndc(if k < 4 { start } else { end });
@@ -322,8 +341,11 @@ mod tests {
 
     #[test]
     fn cascades_cover_their_slices() {
-        let c = Cascades::new(&view(), Vec3::new(-0.4, -1.0, 0.3), 200.0).unwrap();
-        for (got, want) in c.splits.iter().zip([10.0, 30.0, 80.0, 200.0]) {
+        // The game's lengths, 10, 30, 90 and 270 m, from the near plane on
+        // (0x82569110), at the shadow distance everything is drawn with.
+        let distance = crate::Lighting::default().shadow_distance;
+        let c = Cascades::new(&view(), Vec3::new(-0.4, -1.0, 0.3), distance).unwrap();
+        for (got, want) in c.splits.iter().zip([10.1, 40.1, 130.1, 400.1]) {
             assert!((got - want).abs() < 1e-3, "{:?}", c.splits);
         }
         // A point 5 m ahead lands inside the first map, 50 m ahead in the third.
@@ -338,6 +360,45 @@ mod tests {
         assert!(!c.touches(0, Vec3::new(0.0, 0.0, -150.0), 1.0));
         // No sun, no shadows.
         assert!(Cascades::new(&view(), Vec3::new(0.0, 0.5, 1.0), 200.0).is_none());
+    }
+
+    /// Every slice goes with the shadow distance, as the original's go with
+    /// its base distance (0x82569110): a fifth of one, a fifth of the other.
+    #[test]
+    fn a_shorter_base_distance_shortens_every_slice() {
+        let usual = crate::Lighting::default().shadow_distance;
+        let ends = |distance| {
+            Cascades::new(&view(), Vec3::new(-0.4, -1.0, 0.3), distance)
+                .unwrap()
+                .splits
+        };
+        for (short, long) in ends(usual * 0.2).into_iter().zip(ends(usual)) {
+            assert!((short - long * 0.2).abs() < 0.1, "{short} for {long}");
+        }
+    }
+
+    /// The first entries of the 360's bias tables (0x82DE8CA8, 0x82DE8CB8),
+    /// its depths running the other way.
+    #[test]
+    fn casters_are_pushed_back_as_far_as_the_games() {
+        assert_eq!(BIAS.slope_scale, 2.5);
+        assert_eq!(BIAS.clamp, 0.0);
+        // The slices' middles lie in the far half of their maps' range,
+        // where a float's step is 2^-24.
+        let c = Cascades::new(&view(), Vec3::new(-0.4, -1.0, 0.3), 200.0).unwrap();
+        for (i, d) in [5.0, 20.0, 60.0, 190.0].into_iter().enumerate() {
+            let z = c.matrices[i].project_point3(Vec3::new(0.0, 0.0, -d)).z;
+            assert!((0.5..1.0).contains(&z), "slice {i}: {z}");
+        }
+        assert_eq!(BIAS.constant as f32 * 2f32.powi(-24), 2f32.powi(-20));
+        // And the maps are drawn with it: the pipeline can't be asked
+        // without a graphics card, so its source is. On a card
+        // `lit_ground_does_not_shade_itself` sees it at work.
+        let source = include_str!("mod.rs");
+        let from = source.find("fn ensure_shadow_pipeline").unwrap();
+        let pipeline = &source[from..];
+        let pipeline = &pipeline[..pipeline.find("\n    }").unwrap()];
+        assert!(pipeline.contains("bias: shadow::BIAS,"));
     }
 
     #[test]

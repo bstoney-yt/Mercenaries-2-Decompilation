@@ -908,6 +908,9 @@ pub struct World {
     /// The sun flare's texture (`radial_flare`), as the game's post pass
     /// loads it (0x821BB010).
     pub sun_flare: Option<m2_render::TextureHandle>,
+    /// The textures of the dark patches under people and vehicles, by
+    /// hash, those that loaded ([`crate::blob_shadow`]).
+    pub blob_textures: FastMap<u32, m2_render::TextureHandle>,
     /// The screen overlay's texture (`global_rain`), if it loaded.
     pub screen_rain: Option<m2_render::TextureHandle>,
     stats: WorldStats,
@@ -1054,6 +1057,29 @@ impl World {
         }
         materials.pin(rain);
         let screen_rain = materials.texture(rain).map(|(t, _)| t);
+        // The dark patches under people and vehicles: ten small textures in
+        // the game's data, sampled as stored, like the game's shader.
+        let mut blob_textures = FastMap::default();
+        let blobs = &index.template_db;
+        for hash in blobs
+            .blob_shadows
+            .values()
+            .chain(&blobs.person_blob)
+            .map(|b| b.texture)
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            match source.texture(hash, 512) {
+                Ok(mut t) => {
+                    t.linear = true;
+                    materials.add_texture(backend, hash, Some(&t))?;
+                }
+                Err(e) => eprintln!("blob shadow texture {hash:08x}: {e}"),
+            }
+            materials.pin(hash);
+            if let Some((t, _)) = materials.texture(hash) {
+                blob_textures.insert(hash, t);
+            }
+        }
         // The trees' far stand-ins, ready from the start: few, and small.
         let mut far_trees = Vec::with_capacity(index.far_trees.len());
         for tree in &index.far_trees {
@@ -1079,6 +1105,7 @@ impl World {
             cloud_noise,
             sun_flare,
             screen_rain,
+            blob_textures,
             ..Self::of(index, index_bytes, settings, loader, sea)
         };
         // People keep out of the deep water the heights give (pools,
@@ -1159,6 +1186,7 @@ impl World {
             inland: None,
             cloud_noise: None,
             sun_flare: None,
+            blob_textures: FastMap::default(),
             screen_rain: None,
             hide_grass: false,
             stats: WorldStats::default(),
@@ -2543,6 +2571,29 @@ impl World {
             origin: mesh.origin,
             held: ids,
             level: CellLevel::of(mesh),
+        })
+    }
+
+    /// The dark patch under an object drawn at `at` with model `model`
+    /// (`bounds` in its space), if its record names a texture that loaded.
+    /// A person whose model no template names has everyone's
+    /// ([`crate::blob_shadow::person`]).
+    pub fn blob_box(
+        &self,
+        model: u32,
+        bounds: (Vec3, Vec3),
+        at: Mat4,
+        person: bool,
+    ) -> Option<m2_render::BlobBox> {
+        let db = &self.index.template_db;
+        let blob = db
+            .blob_shadows
+            .get(&model)
+            .or(db.person_blob.as_ref().filter(|_| person))?;
+        Some(m2_render::BlobBox {
+            to_world: at * blob.place(bounds),
+            texture: *self.blob_textures.get(&blob.texture)?,
+            darkness: blob.darkness,
         })
     }
 

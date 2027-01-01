@@ -457,6 +457,22 @@ pub struct DyingRider {
     turn: Quat,
 }
 
+#[cfg(test)]
+impl DyingRider {
+    /// `rider` in the middle of their death.
+    pub fn of(rider: Rider) -> Self {
+        Self {
+            rider,
+            who: String::new(),
+            action: Default::default(),
+            clip: 0,
+            left: 1.0,
+            at: Vec3::ZERO,
+            turn: Quat::IDENTITY,
+        }
+    }
+}
+
 /// What of a dying rider's body is still to come after `dt` more seconds:
 /// `Some` left of the clip, `None` once it is over.
 fn death_left(left: f32, dt: f32) -> Option<f32> {
