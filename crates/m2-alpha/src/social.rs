@@ -38,7 +38,8 @@ use std::io::BufReader;
 
 use m2_assets::animation_table::{self as table, AnimationTable};
 use m2_engine::social_use::{self, UseTimer};
-use m2_engine::{AssetSource, WorldIndex};
+use m2_engine::world::{ObjectPlacement, Templates};
+use m2_engine::{AssetSource, StaticKey, WorldIndex};
 use m2_math::glam::{Mat4, Vec3};
 
 use crate::npc::{People, UseJob};
@@ -76,6 +77,16 @@ struct SeatPlace {
     seat_yaw: f32,
 }
 
+/// The placed thing `key`: one of the island's objects, or of a state
+/// layer's, which the scripts' orders name ([`Social::send`]).
+fn thing(index: &WorldIndex, key: StaticKey) -> Option<&ObjectPlacement> {
+    match key {
+        StaticKey::Object(i) => index.objects.get(i),
+        StaticKey::Entity(e) => index.state_objects.get(&e),
+        _ => None,
+    }
+}
+
 /// The heading (radians clockwise from `+z` seen from above) a node's
 /// matrix faces along its own `+z`.
 fn yaw_of(m: &Mat4) -> f32 {
@@ -83,7 +94,81 @@ fn yaw_of(m: &Mat4) -> f32 {
     z.x.atan2(z.z)
 }
 
+/// What a person does at a seat, by the actions of the stance `InVehicle`:
+/// sits, gets on, gets off.
+const USE_ACTIONS: [&str; 3] = ["Idle", "EnterVehicle", "ExitVehicle"];
+
+/// The clips of [`USE_ACTIONS`] at seat `seat` of a thing of
+/// `VehicleAnimationSet` `set`, by the two tables.
+fn use_clips(
+    (actions, vehicles): (&AnimationTable, &AnimationTable),
+    set: (u32, u32),
+    seat: u32,
+) -> [Option<u32>; 3] {
+    USE_ACTIONS.map(|a| table::seat_clip(actions, vehicles, "InVehicle", a, set, Some(seat)))
+}
+
+/// Every clip people use the things with seats by. The on-foot table,
+/// which gives a person's other clips, names none of OilCon021's chair's,
+/// so a kind's rig is to be told to keep them
+/// ([`crate::scene::Rig::for_skeleton`]).
+pub fn clips(db: &Templates, actions: &AnimationTable, vehicles: &AnimationTable) -> Vec<u32> {
+    let mut out: Vec<u32> = db
+        .social_use
+        .keys()
+        .filter_map(|t| Some((db.vehicle_seats.get(t)?, *db.animation_sets.get(t)?)))
+        .flat_map(|(s, set)| s.seats.iter().map(move |seat| (set, seat.name)))
+        .flat_map(|(set, seat)| use_clips((actions, vehicles), set, seat))
+        .flatten()
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Why a thing has no seat for someone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoSeat {
+    /// It is not one people use, or its template has no seats.
+    NotUsable,
+    /// The archive has not got the animation tables.
+    NoTables,
+    /// Every seat has someone at it or on their way.
+    Taken,
+    /// Its model is not to be read, or lacks the seat's node.
+    NoNode,
+    /// The person's rig has not got the clip of sitting there.
+    NoClip,
+}
+
+impl NoSeat {
+    /// In words, for the log.
+    pub fn why(self) -> &'static str {
+        match self {
+            Self::NotUsable => "it has no seats to use",
+            Self::NoTables => "no animation tables",
+            Self::Taken => "every seat is taken",
+            Self::NoNode => "its model lacks the seat's node",
+            Self::NoClip => "their rig lacks the clip of sitting there",
+        }
+    }
+}
+
 impl Social {
+    /// Tests: with `model`'s nodes and the two animation tables read.
+    #[cfg(test)]
+    pub(crate) fn by_hand(
+        model: u32,
+        nodes: Vec<(u32, Mat4)>,
+        tables: (AnimationTable, AnimationTable),
+    ) -> Self {
+        Self {
+            nodes: HashMap::from([(model, Some(nodes))]),
+            tables: Some(Some(tables)),
+            ..Default::default()
+        }
+    }
+
     fn placed(&mut self, index: &WorldIndex) -> &[usize] {
         self.placed.get_or_insert_with(|| {
             let db = &index.template_db;
@@ -108,16 +193,15 @@ impl Social {
         })
     }
 
-    /// Where seat `seat` of placed object `i` is got on and sat on, when
-    /// its model has the nodes.
+    /// Where seat `seat` of the thing `o` is got on and sat on, when its
+    /// model has the nodes.
     fn seat_place(
         &mut self,
         index: &WorldIndex,
         source: Option<&mut AssetSource<BufReader<File>>>,
-        i: usize,
+        o: &ObjectPlacement,
         seat: usize,
     ) -> Option<SeatPlace> {
-        let o = &index.objects[i];
         let s = index.template_db.vehicle_seats.get(&o.template)?;
         let seat = s.seats.get(seat)?;
         let nodes = self.nodes.entry(o.model).or_insert_with(|| {
@@ -181,7 +265,8 @@ impl Social {
         // A thing destroyed is no longer usable: those on it or on
         // their way give it up.
         for n in &mut people.npcs {
-            if n.using().is_some_and(|u| destroyed.contains(&u.0)) {
+            let gone = |key| matches!(key, StaticKey::Object(i) if destroyed.contains(&i));
+            if n.using().is_some_and(|u| gone(u.0)) {
                 n.drop_use();
             }
         }
@@ -212,11 +297,11 @@ impl Social {
                 index,
                 source.as_deref_mut(),
                 people,
-                i,
+                StaticKey::Object(i),
                 who,
                 record.duration,
             ) {
-                Some(job) => {
+                Ok(job) => {
                     self.called += 1;
                     eprintln!(
                         "social: object {i} (template {:08x}) calls person {who} over to seat {:08x}, {:.1} m off ({} so far)",
@@ -227,9 +312,10 @@ impl Social {
                     );
                     people.npcs[who].start_use(job);
                 }
-                None => eprintln!(
-                    "social: object {i} (template {:08x}) has no free seat with clips for person {who}",
-                    o.template
+                Err(no) => eprintln!(
+                    "social: object {i} (template {:08x}) has no free seat with clips for person {who}: {}",
+                    o.template,
+                    no.why()
                 ),
             }
         }
@@ -275,8 +361,9 @@ impl Social {
                     d(a.1).total_cmp(&d(b.1))
                 })
                 .map(|(k, _)| k)?;
-            match self.job(index, source.as_deref_mut(), people, i, who, duration) {
-                Some(job) => {
+            let key = StaticKey::Object(i);
+            match self.job(index, source.as_deref_mut(), people, key, who, duration) {
+                Ok(job) => {
                     eprintln!(
                         "use-check: object {i} (template {:08x}, {d:.0} m from her) calls person {who} over to seat {:08x}, {:.1} m off",
                         o.template,
@@ -286,9 +373,10 @@ impl Social {
                     people.npcs[who].start_use(job);
                     return Some((i, who));
                 }
-                None => eprintln!(
-                    "use-check: object {i} (template {:08x}) has no free seat with clips for person {who}",
-                    o.template
+                Err(no) => eprintln!(
+                    "use-check: object {i} (template {:08x}) has no free seat with clips for person {who}: {}",
+                    o.template,
+                    no.why()
                 ),
             }
         }
@@ -296,48 +384,48 @@ impl Social {
         None
     }
 
-    /// Person `who` is ordered to sit at placed object `i`
-    /// ([`crate::orders`]): whether it has a seat for them.
+    /// Person `who` is ordered to sit at the thing `key`
+    /// ([`crate::orders`]), if it has a seat for them.
     pub fn send(
         &mut self,
         index: &WorldIndex,
         source: Option<&mut AssetSource<BufReader<File>>>,
         people: &mut People,
-        i: usize,
+        key: StaticKey,
         who: usize,
-    ) -> bool {
+    ) -> Result<(), NoSeat> {
         let use_of = &index.template_db.social_use;
-        let Some(record) = use_of.get(&index.objects[i].template) else {
-            return false;
-        };
-        let job = self.job(index, source, people, i, who, record.duration);
-        let found = job.is_some();
-        if let Some(job) = job {
-            people.npcs[who].start_use(job);
-        }
-        found
+        let record = thing(index, key).and_then(|o| use_of.get(&o.template));
+        let duration = record.ok_or(NoSeat::NotUsable)?.duration;
+        let job = self.job(index, source, people, key, who, duration)?;
+        people.npcs[who].start_use(UseJob {
+            ordered: true,
+            ..job
+        });
+        Ok(())
     }
 
-    /// The job of person `who` called over to placed object `i`: its
-    /// first seat nobody uses, with a place and a seated clip on their
+    /// The job of person `who` called over to the thing `key`: its first
+    /// seat nobody uses, with a place and a seated clip on their
     /// rig.
     fn job(
         &mut self,
         index: &WorldIndex,
         mut source: Option<&mut AssetSource<BufReader<File>>>,
         people: &People,
-        i: usize,
+        key: StaticKey,
         who: usize,
         duration: f32,
-    ) -> Option<UseJob> {
-        let o = &index.objects[i];
+    ) -> Result<UseJob, NoSeat> {
+        let o = thing(index, key).ok_or(NoSeat::NotUsable)?;
         let db = &index.template_db;
-        let seats = db.vehicle_seats.get(&o.template)?;
-        let set = db.animation_sets.get(&o.template).copied()?;
+        let seats = db.vehicle_seats.get(&o.template).ok_or(NoSeat::NotUsable)?;
+        let set = db.animation_sets.get(&o.template).copied();
+        let set = set.ok_or(NoSeat::NotUsable)?;
         let taken: Vec<u32> = people
             .npcs
             .iter()
-            .filter_map(|n| n.using().filter(|u| u.0 == i).map(|u| u.1))
+            .filter_map(|n| n.using().filter(|u| u.0 == key).map(|u| u.1))
             .collect();
         if self.tables.is_none() {
             let read = source.as_deref_mut().and_then(|s| {
@@ -352,36 +440,44 @@ impl Social {
             }
             self.tables = Some(read);
         }
+        // Why the last seat looked at would not do.
+        let mut no = NoSeat::NotUsable;
         for (k, seat) in seats.seats.iter().enumerate() {
             if taken.contains(&seat.name) {
+                no = NoSeat::Taken;
                 continue;
             }
-            let Some(place) = self.seat_place(index, source.as_deref_mut(), i, k) else {
+            let Some(place) = self.seat_place(index, source.as_deref_mut(), o, k) else {
+                no = NoSeat::NoNode;
                 continue;
             };
-            let (actions, vehicles) = self.tables.as_ref()?.as_ref()?;
-            let rig = &people.npcs[who].rig;
-            let clip = |action: &str| {
-                let hash =
-                    table::seat_clip(actions, vehicles, "InVehicle", action, set, Some(seat.name))?;
-                let hash = rig.their_clip(hash);
-                rig.clips.iter().position(|c| c.hash == hash)
+            let Some(Some((actions, vehicles))) = &self.tables else {
+                return Err(NoSeat::NoTables);
             };
-            let Some(idle) = clip("Idle") else { continue };
-            return Some(UseJob {
-                object: i,
+            let rig = &people.npcs[who].rig;
+            let [idle, enter, exit] = use_clips((actions, vehicles), set, seat.name).map(|hash| {
+                let hash = rig.their_clip(hash?);
+                rig.clips.iter().position(|c| c.hash == hash)
+            });
+            let Some(idle) = idle else {
+                no = NoSeat::NoClip;
+                continue;
+            };
+            return Ok(UseJob {
+                object: key,
                 seat: seat.name,
                 entrance: place.entrance,
                 reach: place.reach,
                 seat_at: place.seat_at,
                 seat_yaw: place.seat_yaw,
                 duration,
-                enter: clip("EnterVehicle"),
+                enter,
                 idle,
-                exit: clip("ExitVehicle"),
+                exit,
+                ordered: false,
             });
         }
-        None
+        Err(no)
     }
 }
 

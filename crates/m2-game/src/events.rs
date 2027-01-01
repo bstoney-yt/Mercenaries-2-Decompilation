@@ -2329,13 +2329,11 @@ fn check(
         // checked whenever it is pending (scripts wanting repeats make a
         // "<" and a ">" in turn); flat measures across the ground only
         // (`stopped` isn't followed yet). a and b are guids, "hero",
-        // labels or filters. Passes the a's that hold: one guid as a
-        // guid, a label's or filter's as a list (as WifTutorialTankHijack
-        // and the gate scripts read it), and "hero"'s as a list too
-        // (PmcCon004's `ProximityCallback(self, tGuid)` takes `tGuid[1]`
-        // as the hero near Solano's helicopter; the only other "hero"
-        // proximity, `MrxTaskObjectiveFlee.HeroProximity`, doesn't read
-        // it). From the scripts.
+        // labels or filters. Passes the a's that hold in one list,
+        // whatever a was. From the 360 code: 0x82353ED0 packs all the
+        // test pushed into a table (0x82309A70, which makes the answers
+        // of `Pg.GetAllGuidsByName` and the like too). OilCon021's man
+        // faces `tNear[1]`, from `Player.GetAnyCharacter()`.
         "ObjectProximity" => {
             let r = number(&h.params, 4).unwrap_or(0.0);
             let beyond = text(&h.params, 3).is_some_and(|op| op.starts_with('>'));
@@ -2361,13 +2359,6 @@ fn check(
             let near: Vec<u32> = aa.into_iter().filter(|&a| holds(a)).collect();
             if near.is_empty() {
                 return no;
-            }
-            let one = !matches!(
-                h.params.raw_get::<Value>(1),
-                Ok(Value::String(_) | Value::Table(_))
-            );
-            if one {
-                return Check::Holds(true, vec![id(near[0])]);
             }
             let list = p
                 .lua
@@ -3892,6 +3883,37 @@ mod tests {
         world.positions.insert(2, [30.0, 0.0, 0.0]);
         events.update(0.1, &world);
         assert_eq!(log(&host), ["table 1"]);
+    }
+
+    /// A guid's too, and the wildcard character's (0x82353ED0): OilCon021
+    /// waits so for `Player.GetAnyCharacter()` to come near its man and
+    /// its truck, PirCon004 for its chaser's guid, and both read `[1]`.
+    #[test]
+    fn a_guids_proximity_passes_a_list_too() {
+        let (host, events) = setup();
+        let lua = host.lua();
+        lua.globals().set("any", guid_value(ANY_CHARACTER)).unwrap();
+        lua.globals().set("truck", guid_value(3)).unwrap();
+        lua.load(
+            r#"
+            local function note(self, near, more)
+                table.insert(log, type(near) .. " " .. #near .. " " .. gid(near[1])
+                    .. " " .. type(more))
+            end
+            Event.Create(Event.ObjectProximity, { any, 2, "<", 4, false, false }, note, { {} })
+            Event.Create(Event.ObjectProximity, { truck, 2, ">", 50, false, false }, note, { {} })
+            "#,
+        )
+        .exec()
+        .unwrap();
+        let mut world = TestWorld::default();
+        world.positions.insert(1, [3.0, 0.0, 0.0]);
+        world.positions.insert(2, [0.0, 0.0, 0.0]);
+        world.positions.insert(3, [60.0, 0.0, 0.0]);
+        events.update(0.1, &world);
+        let mut log = log(&host);
+        log.sort();
+        assert_eq!(log, ["table 1 1 nil", "table 1 3 nil"]);
     }
 
     #[test]
