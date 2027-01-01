@@ -2279,6 +2279,156 @@ fn a_repeated_frame_keeps_the_blur() {
     assert!(off <= still + 2 && on >= still + 3, "off {off}, on {on}");
 }
 
+/// What else is in a frame of [`depth_scene`]: below the middle, but for
+/// `Fading`, which is the measured surfaces themselves part faded in.
+#[derive(Clone, Copy, Debug)]
+enum Besides {
+    Nothing,
+    Glow,
+    Water,
+    Fading,
+}
+
+/// Draws `solids` and what else is `besides` them as `v` sees it, every view
+/// of `views` in turn, and gives the last one's rows, green alone.
+fn depth_scene(
+    b: &mut WgpuBackend,
+    views: &[View],
+    solids: &[DrawCall],
+    besides: Besides,
+) -> Vec<Vec<u8>> {
+    let (vb, ib) = quad(b);
+    let see_through = |blend, water| MaterialDesc {
+        color: [0.1, 0.2, 0.3, 0.5],
+        blend,
+        water,
+        lit: false,
+        fog: false,
+        ..MaterialDesc::default()
+    };
+    b.set_material(MaterialId(5), &see_through(BlendMode::Additive, false))
+        .unwrap();
+    b.set_material(MaterialId(7), &see_through(BlendMode::Translucent, true))
+        .unwrap();
+    for v in views {
+        let below =
+            v.view.inverse() * Mat4::from_translation(Vec3::new(0.0, -2.0, -5.0)) * facing();
+        b.begin_frame(v).unwrap();
+        for s in solids {
+            b.draw(&match besides {
+                Besides::Fading => faded(*s, 0.9),
+                _ => *s,
+            })
+            .unwrap();
+        }
+        match besides {
+            Besides::Glow => b.draw(&draw(vb, ib, 5, below)).unwrap(),
+            Besides::Water => b.draw(&draw(vb, ib, 7, below)).unwrap(),
+            Besides::Nothing | Besides::Fading => {}
+        }
+        b.end_frame().unwrap();
+    }
+    let rgba = b.read_pixels().unwrap();
+    (0..SIZE)
+        .map(|y| (0..SIZE).map(|x| pixel(&rgba, x, y)[1]).collect())
+        .collect()
+}
+
+/// The unit quad turned to a camera looking down its own -z, 0.8 each way.
+fn facing() -> Mat4 {
+    Mat4::from_rotation_y(std::f32::consts::PI) * Mat4::from_scale(Vec3::splat(0.8))
+}
+
+/// The anti-aliasing, the depth of field and the motion blur tell near from
+/// far: they read the depth the world was drawn with, whatever is drawn
+/// between the two. (The glow pass once threw it away: everything was at the
+/// far plane to them, glows in the frame or not.)
+#[test]
+fn the_finishing_pass_reads_the_frames_depth() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    fading_materials(&mut b);
+    let look = |x: f32, focus: f32, motion_blur: f32| {
+        let eye = Vec3::new(x, 0.0, 0.0);
+        let mut v = View::perspective(eye, Vec3::Z, 60f32.to_radians(), 1.0, 0.1, 2400.0);
+        v.lighting.tone_map = Some(game_tone());
+        v.lighting.focus[4] = focus;
+        v.lighting.motion_blur = motion_blur;
+        v
+    };
+    // White beside red `z` metres off, in one plane: no depth edge, so no
+    // anti-aliasing there.
+    let halves = |z: f32| {
+        [(1, 1.0), (3, -1.0)].map(|(material, side)| {
+            let at = Mat4::from_translation(Vec3::new(side * z, 0.0, z));
+            draw(vb, ib, material, at * Mat4::from_scale(Vec3::splat(z)))
+        })
+    };
+    // How many pixels across the halves' edge are neither's.
+    let soft = |row: &[u8]| {
+        let (lo, hi) = (*row.iter().min().unwrap(), *row.iter().max().unwrap());
+        let tenth = (hi - lo) / 10;
+        assert!(hi - lo > 50, "{row:?}");
+        (row.iter())
+            .filter(|&&c| c > lo + tenth && c < hi - tenth)
+            .count()
+    };
+    let mut below = Vec::new();
+    for besides in [
+        Besides::Nothing,
+        Besides::Glow,
+        Besides::Water,
+        Besides::Fading,
+    ] {
+        // A slanted white edge 3 m off, before the sky.
+        let slant = Mat4::from_translation(Vec3::Z * 3.0) * Mat4::from_rotation_z(0.3);
+        let slanted = [draw(vb, ib, 1, slant)];
+        let mut plain = look(0.0, 0.0, 0.0);
+        plain.lighting.tone_map = None;
+        let mut smoothed = |on: bool| {
+            b.set_antialias(on);
+            depth_scene(&mut b, &[plain], &slanted, besides)
+        };
+        let (with, without) = (smoothed(true), smoothed(false));
+        // Above the middle: the water below it moves with the clock.
+        let above = |rows: &[Vec<u8>]| rows[..SIZE as usize / 2].concat();
+        let changed = (above(&with).iter().zip(above(&without)))
+            .filter(|(a, b)| **a != *b)
+            .count();
+        below.push(with[54][SIZE as usize / 2]);
+
+        b.set_antialias(true);
+        let mut shown = |views: &[View], z| {
+            depth_scene(&mut b, views, &halves(z), besides).swap_remove(SIZE as usize / 4)
+        };
+        // The game's focus is sharp to 100 m, then soft by 300: the most a
+        // pixel across the edge changes with it on.
+        let focus = [10.0, 400.0].map(|z| {
+            let [off, on] = [0.0, 0.3].map(|amount| shown(&[look(0.0, amount, 0.0)], z));
+            let apart = off.iter().zip(on).map(|(a, b)| a.abs_diff(b));
+            apart.max().unwrap()
+        });
+        // 1.5 m sideways since the last frame.
+        let blur = |scale| [look(0.0, 0.0, scale), look(1.5, 0.0, scale)];
+        let sideways = [0.0, 2.5].map(|scale| [10.0, 400.0].map(|z| soft(&shown(&blur(scale), z))));
+        eprintln!(
+            "{besides:?}: {changed} pixels anti-aliased; at 10 and 400 m the focus \
+             changes {focus:?}; soft pixels moving without and with blur {sideways:?}"
+        );
+        assert!(changed > 10, "{besides:?}: {changed} pixels anti-aliased");
+        let [near, far] = focus;
+        assert!(near <= 4, "{besides:?}: 10 m off is in focus: {near}");
+        assert!(far >= 20, "{besides:?}: 400 m off is not: {far}");
+        let [[near, far], [near_blur, far_blur]] = sideways;
+        assert!(near_blur >= near + 4, "{besides:?}: what is near slid by");
+        assert!(far_blur <= far + 1, "{besides:?}: what is far stood still");
+    }
+    let [nothing, glow, water, _] = below[..] else {
+        unreachable!()
+    };
+    assert!(glow != nothing && water != nothing, "drawn: {below:?}");
+}
+
 /// The post pass's GPU time at 2560 x 1440 with the game's tone map, its
 /// motion blur off and on (`cargo test -p m2-render --features wgpu
 /// --release --test gpu -- --ignored post_cost --nocapture`).
