@@ -41,8 +41,10 @@ in place of our earlier nine.
 
 ## What the longer reach may cost
 
-The slices and the fade are the last code change, in a commit of its own, so
-they can be left out without the rest.
+The slices and the fade are in a commit of their own, "Sun shadows reach 400 m
+in the original's slices", so they can be left out without the rest.
+Tried on main 1ad4b077: the code comes away cleanly, only this note conflicts,
+and the tests of m2-render pass, on a graphics card too.
 
 It was **not measured**. Each slice's map is the same size as before, so
 filling it costs about the same; what grows is how many casters reach it. The
@@ -55,6 +57,8 @@ where the draw distance already ends things sooner. The city should be
 watched, and phones too. The longer slices also spread the second to fourth
 maps over more ground than before, so shadows there are a little coarser than
 they were, and still finer than the original's. No draw distance was changed.
+In a briefing that sets 2 m the shadows now end about 80 m off, as the
+original's do, where ours went on to 200 m: nearer, for sharper ones close by.
 The log's `pace:` line has the shadow stage's time and draws.
 
 The dark patches cost one small pass and, where no water is in view, a copy of
@@ -111,9 +115,10 @@ the depth buffer.
   by the layers) get none in ours.
 - **Coming up.** A vehicle the original fades in over 0.75 s has its patch's
   darkness scaled by the fourth power of how far up it is. Recovered code:
-  0x82261F28, the darkness read from the record at 0x83654EE0 +0x20. Here such
-  a vehicle appears at once and whole, and its patch with it. Once vehicles
-  fade in, their patches have to follow them.
+  0x82261F28, the darkness read from the record at 0x83654EE0 +0x20. Ours fades
+  such vehicles in since 2026-12-31 ([vehicle-fade-in.md](vehicle-fade-in.md)),
+  but their patch lies there at full strength from the start, for up to
+  0.75 s too dark under a vehicle still coming up. Not done yet.
 - The light itself is the subject of
   [level-light-and-sky.md](level-light-and-sky.md) and changes how strong every shadow
   looks: a shadow takes away the sun's share alone, there and here.
@@ -122,8 +127,10 @@ the depth buffer.
 
 A made-up scene of plain boxes, drawn on a graphics card before and after
 these changes (2026-12-30, no game content; nothing here was held against the
-original). They were drawn for pull request 1959, from main 7553ee78; the
-renderer's code is the same here, so they were not drawn again:
+original). They were drawn for pull request 1959, from main 7553ee78, and not
+drawn again. The code of the patches and the sun's shadows is the same here;
+main's renderer has since gained the fade-in of vehicles and materials that
+only cast:
 
 - In the sun and in a building's shade, a soft dark patch lies under the
   vehicle and at the person's feet, and darkens the lowest part of what stands
@@ -152,8 +159,10 @@ renderer's code is the same here, so they were not drawn again:
   foot with and without that one patch and wants it darker for it. It says
   nothing of whether it is as dark as the original's. Played in the game for
   pull request 1959 (main 7553ee78, 2026-12-31), it failed without the patches
-  and passed with them, under her and under a Stryker. On main cb80c72b it has
-  not been played yet.
+  and passed with them, under her and under a Stryker. For
+  pull request 1982 (main cb80c72b, 2027-01-01) it failed without them, and
+  with them it was not run, the server being too busy. On main 1ad4b077 it
+  has not been played yet.
 - `boxes_out_of_view_or_past_the_fade_are_left_out`,
   `a_point_is_taken_into_its_box_and_its_depth_along_the_view` and
   `the_shader_is_valid` (`crates/m2-render/src/gpu/blob.rs`).

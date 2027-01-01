@@ -71,8 +71,10 @@ Where, when and how far off vehicles appear is unchanged.
   Not changed: it would change every picture.
 - **People from the spawners** fade in in the 360 too (0x82243CA0 asks for
   each it sends). Not done: this item is the vehicles.
-- **The blob shadow** under a vehicle: main draws none yet. Once it does, its
-  darkness is to be multiplied by p⁴ while the vehicle comes up (0x82261F28).
+- **The blob shadow** under a vehicle is drawn now
+  ([sun-and-dark-patch-shadows.md](sun-and-dark-patch-shadows.md)), at full
+  strength from the start. Its darkness is still to be multiplied by p⁴ while
+  the vehicle comes up (0x82261F28).
 - 0x8244C2B8 asks for the fade as well; what it makes is not traced.
 
 ## Tests
