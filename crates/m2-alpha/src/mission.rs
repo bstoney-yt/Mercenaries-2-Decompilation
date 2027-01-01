@@ -63,6 +63,7 @@ use crate::support::{self, FALLBACK_AFTER, Kind};
 
 #[cfg(test)]
 mod pda_pause;
+pub mod radio_song_check;
 mod script_buttons;
 pub use script_buttons::{play_tick, selection};
 
