@@ -12968,6 +12968,7 @@ mod tests {
             round: 10.0,
             kind: 0,
             hers: true,
+            flew: None,
         };
         let eye = Vec3::new(2616.6, 23.8, -981.4);
         let statue = Vec3::new(2687.0, -12.9, -1039.8);
@@ -12998,6 +12999,7 @@ mod tests {
                 round: 90.0,
                 kind: 0,
                 hers,
+                flew: None,
             };
             short_strikes(&[strike], eye, statue, put_up)
         };
@@ -13127,6 +13129,7 @@ mod tests {
                         round: 90.0,
                         kind: hash("Bullet"),
                         hers: true,
+                        flew: None,
                     });
                 }
                 _ => {}

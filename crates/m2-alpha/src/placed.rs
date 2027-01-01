@@ -682,6 +682,7 @@ pub fn check(game: &mut crate::game::Game, tried: &mut std::collections::HashSet
                     round: 0.0,
                     kind: 0,
                     hers: true,
+                    flew: None,
                 }];
                 let opened = match (&mut game.scene.world, &mut game.placed) {
                     (Some(world), placed) => placed.strike(

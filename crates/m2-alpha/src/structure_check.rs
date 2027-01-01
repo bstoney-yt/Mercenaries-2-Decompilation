@@ -297,6 +297,7 @@ fn shoot_towers(
                         round: damage,
                         kind: name_hash("Bullet"),
                         hers: true,
+                        flew: None,
                     };
                     g.hit_world_with(vec![strike], Vec::new());
                 }
@@ -419,6 +420,7 @@ pub fn run(
                     round: HIT,
                     kind: name_hash(weapon),
                     hers: true,
+                    flew: None,
                 };
                 game.hit_world_with(vec![strike], Vec::new());
                 let lost = before - health(game).unwrap_or(0.0);

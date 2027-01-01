@@ -1,34 +1,59 @@
-//! Decals: marks cut from the world's own triangles by the 360's decal
-//! manager (0x82C2A56C), which holds spawner and object ground decals.
+//! Decals: marks cut from an object's own triangles by the 360's decal
+//! manager (0x82C2A56C): the marks of rounds, and a spawner's window decal.
 //!
-//! **Not bullet holes or blast scorches.** From the 360 code: the
-//! manager's only insert is `Decal_Project` (0x821E59A8), and its three
-//! callers are a spawner starting (`Spawner_StartEffect` 0x82240118, see
-//! [`window_decal`]), a per-object height decal (0x82292AE8, from the
-//! world gather 0x82282530) and objects flagged in their +0x9C bits
-//! (0x82296940). No weapon, projectile-hit or explosion function calls
-//! it, and in Xenia the manager's lists stayed empty through five rifle
-//! bursts and a grenade. A round's or blast's mark on the 360 is its
-//! impact effect's own particles (the effect templates, spawned through
-//! 0x82409B38), which `m2-alpha` already throws up by surface.
+//! **Who makes them.** From the 360 code, the manager's only insert is
+//! `Decal_Project` (0x821E59A8), with three callers:
 //!
-//! From the 360 code (the research thread's vfx map, `docs/fidelity/vfx.md`,
-//! and its decal-table answer):
+//! - `Projectile_HitTest` (0x82296940, at 0x82296F7C): every round, rifle
+//!   bullet or rocket, that strikes anything but water asks for a mark
+//!   where it struck ([`cut_marks`]). In the running 360 game 8 rifle
+//!   shots added 8 entries to the small list, twice; the 6 whose places
+//!   were read lay within 1 cm of a concrete wall, and all 8 were still
+//!   there some 14 s later (the project's measurement in OilCon020,
+//!   2026-12-31).
+//! - `Explosion_GroundMarks` (0x82292AE8): a blast's own decal. Not ported.
+//! - `Spawner_StartEffect` (0x82240118), see [`window_decal`].
 //!
-//! - **The box** (`Decal_Project` 0x821E59A8): built from a point and a
-//!   direction. Nothing is cut where the object has a `DisableDecals`
-//!   component.
-//! - **The kind** sets the box's half-extent and its list ([`kind_of`]):
-//!   `Rocket`, `Explosion`, `RocketLarge` or `ExplosionLarge` 3.0 in the
-//!   large list; `WindowSpawner` (0x9620FEB7) 0.9, large; anything else
-//!   0.16 in the small list.
+//! An older note here said that rounds leave none, and that 0x82296940 was
+//! no projectile's hit. Both were wrong. It rested on a look in Xenia that
+//! found the lists empty through five rifle bursts and a grenade; why they
+//! were is not known.
+//!
+//! From the 360 code:
+//!
+//! - **Who takes none**: an object with a `DisableDecals` component
+//!   (0x83655974), and one whose `DisableDamageEffect` record (0x83655A88)
+//!   for the round's `DamageKey` says `DisableDecal` and not `Strict`
+//!   ([`crate::durability::undecaled`]). Data: of the 810-odd templates
+//!   with one nearly all name `Rocket`, one `Bullet`, and none is
+//!   `Strict`. `DisableMaterialEffect` (0x83655A0C) can refuse one
+//!   surface of an object; the data's two templates with it refuse only the
+//!   flying pieces (`Disable3DDecal`), so it is not read here.
+//! - **The kind** sets the reach, the box's half width and the list
+//!   ([`kind_of`]): `Rocket`, `Explosion`, `RocketLarge` or
+//!   `ExplosionLarge` 3.0 and 3.0 in the large list; `WindowSpawner`
+//!   (0x9620FEB7) 0.9, large; anything else 0.2 (0x820B8054) and 0.16
+//!   (0x820F9504) in the small list.
 //! - **Which decal**: the surface's word (`CONCRETE`, `WOOD`, ...) by the
-//!   kind in the surface-by-damage table (the key tables' kind 5, reader
-//!   0x821AF2F0, lookup 0x82398A20; a key the table lacks finds its first
-//!   row or column) names a record of the decal table (`decaltable`,
-//!   reader 0x821AD850, lookup 0x821AD7C8), which gives the texture
-//!   ([`DecalKeys`], [`DecalTable`]). A cell of 0 makes no decal.
-//! - **At most 2 small decals a frame** (counter 0x82C2A5C0).
+//!   kind in one of two surface-by-damage tables (reader 0x821AF2F0, lookup
+//!   0x82398A20; a key the table lacks finds its first row or column): kind
+//!   5 where the round does the part it struck any damage (the damage
+//!   table's cell for the two is over 0), kind 6 where it does none, as a
+//!   bullet on a `Building` wall ([`keys_for`]). The cell names a record
+//!   of the decal table (`decaltable`, reader 0x821AD850, lookup
+//!   0x821AD7C8), which gives the texture ([`DecalKeys`],
+//!   [`DecalTable`]). A cell of 0 makes no decal.
+//! - **At most 2 small decals a frame** (counter 0x82C2A5C0, cleared by
+//!   `Decals_FrameReset` 0x821E7A30). A hit counts before its surface is
+//!   looked up, so one that leaves no mark counts too.
+//! - **Which triangles**: those of the struck object's model that meet a
+//!   ball of the reach about the hit (0x821E7CB0, `Decal_ClipTri`
+//!   0x821E9300), at most 500, each laid flat along its own plane and cut
+//!   to the texture's square about the hit (`Decal_ClipMesh` 0x821E4A88).
+//!   Each surface met makes a decal of its own.
+//! - **The terrain takes none that can be seen**: for a `TerrainObject`
+//!   `Decal_ProjectOnBody` (0x821E8608) gives one triangle with its three
+//!   corners in the same place, the hit, so there is nothing to draw.
 //! - **How many each list keeps** ([`Decals::frame`]): the manager
 //!   (`DecalMgr_FrameUpdate` 0x821E6590) trims each list once a frame
 //!   (`DecalMgr_Expire` 0x821E7960), oldest first: down to [`LIST_CAP`]
@@ -38,7 +63,11 @@
 //!   bytes 84 a triangle (three 28-byte vertices) (record +0x554, +0x558,
 //!   set by 0x821EA1B0). Both lists take the same limits. Decals have no
 //!   lifetime and no fade: a trimmed one goes at once.
-//! - **At most 500 triangles a part** (`Decal_ClipToPart` 0x821E4F40).
+//! - **A decal goes with its object**: as a model's buffers are freed
+//!   (`ModelRenderable_FreeBuffers` 0x821C3FB0) its decals are flagged to
+//!   go ([`Decals::keep_on`]).
+//! - A switch (0x8313409A) turns all decals off; only the start-up ini's
+//!   `DisableDecals` key sets it (0x822193D8). Not ported.
 //!
 //! From the data: the decal table's 33 records (21 small marks of 0.08 x
 //! 0.08 x 0.02, 12 large of 3 x 3 x 0.3, each with its textures); the two
@@ -47,26 +76,37 @@
 //!
 //! Inferred or invented here:
 //!
-//! - Only the kind 5 table is used; what picks kind 6 instead is open.
+//! - A mark is cut from the object's collision, not its drawn model
+//!   (which isn't kept to cut from), and a model's shapes all have one
+//!   surface ([`crate::surface`]). Where the two lie apart the mark does
+//!   too.
+//! - A cut lies [`LIFT`] off its surface, and a triangle the round came
+//!   through the back of is turned to face it where it is the one struck
+//!   ([`SAME_FACE`]): collision shapes don't keep to one winding.
+//! - The 360 turns a texture left to right on every other triangle of a
+//!   strip; here it is the same way round on all.
 //! - A decal the trim flags is gone that frame (the 360 flags it and
 //!   frees it at the next frame's `DecalMgr_Age`).
-//! - Only triangles facing the decal are cut, and the cut lies [`LIFT`]
-//!   off them.
 //! - The records' own sizes, their last three words (0 and two record
 //!   keys) and their second texture are not used.
-//! - Not ported: the other two callers (0x82292AE8's per-object height
-//!   decal, 0x82296940's flagged objects).
+//! - Not ported: marks on vehicles, the 3D pieces and the decal's own
+//!   effect (the cells' other words), and a blast's decal.
 
+use crate::physics::{StaticBody, StaticKey};
 use m2_math::glam::{Quat, Vec3};
 
 /// Triangles gathered from one part, at most.
 pub const PER_PART: usize = 500;
 /// Small decals started in one frame, at most.
 pub const SMALL_PER_FRAME: u32 = 2;
-/// Box half-extents: the large kinds, `WindowSpawner`'s, and the small.
+/// Box half-extents: the large kinds, `WindowSpawner`'s, and the small
+/// (0x820F9504).
 pub const LARGE_DEPTH: f32 = 3.0;
 pub const ODD_DEPTH: f32 = 0.9;
 pub const SMALL_DEPTH: f32 = 0.16;
+/// How far about a hit a small decal takes triangles from (0x820B8054);
+/// the others' is their half-extent.
+pub const SMALL_REACH: f32 = 0.2;
 /// `WindowSpawner` (0x9620FEB7).
 pub const ODD_KIND: u32 = 0x9620_feb7;
 /// Decals a list keeps, at most (0x821E7960).
@@ -79,12 +119,17 @@ pub const BYTE_BUDGET: usize = 256_000;
 pub const TRIANGLE_BYTES: usize = 0x54;
 /// How far a cut decal lies off its surface, metres (invented).
 pub const LIFT: f32 = 0.01;
+/// How far off a triangle's plane a round's hit still lies on it, metres
+/// (invented; the ray's own error is far less).
+pub const SAME_FACE: f32 = 0.02;
 
-/// A decal's list and its box's half-extent (`depth`).
+/// A decal's list, its box's half-extent (`depth`) and how far about the
+/// hit its triangles are taken from (`reach`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Kind {
     pub large: bool,
     pub depth: f32,
+    pub reach: f32,
 }
 
 /// The decal kind of a damage key (name hash): see the module notes.
@@ -96,16 +141,19 @@ pub fn kind_of(key: u32) -> Kind {
         Kind {
             large: true,
             depth: ODD_DEPTH,
+            reach: ODD_DEPTH,
         }
     } else if large {
         Kind {
             large: true,
             depth: LARGE_DEPTH,
+            reach: LARGE_DEPTH,
         }
     } else {
         Kind {
             large: false,
             depth: SMALL_DEPTH,
+            reach: SMALL_REACH,
         }
     }
 }
@@ -185,6 +233,101 @@ pub fn cut(
         };
         for k in 1..poly.len() - 1 {
             out.extend([vert(poly[0]), vert(poly[k]), vert(poly[k + 1])]);
+        }
+    }
+    out
+}
+
+/// Whether triangle `t` meets the ball of radius `reach` about `at`: what
+/// `Decal_ClipTri` (0x821E9300) tests. One of no area doesn't.
+fn meets_ball(t: &[Vec3; 3], at: Vec3, reach: f32) -> bool {
+    let Some(n) = (t[1] - t[0]).cross(t[2] - t[0]).try_normalize() else {
+        return false;
+    };
+    let off = (at - t[0]).dot(n);
+    if off.abs() > reach {
+        return false;
+    }
+    let foot = at - n * off;
+    let edges = [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])];
+    edges
+        .iter()
+        .all(|&(a, b)| (b - a).cross(foot - a).dot(n) >= 0.0)
+        || edges.iter().any(|&(a, b)| {
+            let along = b - a;
+            let s = ((at - a).dot(along) / along.length_squared()).clamp(0.0, 1.0);
+            at.distance(a + along * s) < reach
+        })
+}
+
+/// The marks a round of `kind` flying `along` leaves where it struck at
+/// `at`, from the struck object's triangles near there, each with its
+/// surface: a triangle list for each surface met, in the order met.
+///
+/// From the 360 code (`Decal_Project` 0x821E59A8): each triangle that
+/// meets the ball about the hit ([`Kind::reach`]) takes the texture flat
+/// along its own plane, whichever way it faces: across by its normal
+/// crossed with up (with x where it lies level), down by the normal
+/// crossed with that, the hit in the texture's middle and its edge the
+/// box's half-extent away; it is cut to the texture's edges, and at most
+/// [`PER_PART`] triangles are left.
+pub fn cut_marks(
+    found: &[(u32, [Vec3; 3])],
+    at: Vec3,
+    along: Vec3,
+    kind: Kind,
+) -> Vec<(u32, Vec<DecalVertex>)> {
+    let mut out: Vec<(u32, Vec<DecalVertex>)> = Vec::new();
+    let half = kind.depth;
+    let mut left = PER_PART;
+    for (surface, t) in found {
+        if left == 0 {
+            break;
+        }
+        if !meets_ball(t, at, kind.reach) {
+            continue;
+        }
+        let mut t = *t;
+        let mut n = (t[1] - t[0]).cross(t[2] - t[0]).normalize();
+        if n.dot(along) > 0.0 && (at - t[0]).dot(n).abs() < SAME_FACE {
+            t.swap(1, 2);
+            n = -n;
+        }
+        let u = n
+            .cross(Vec3::Y)
+            .try_normalize()
+            .unwrap_or_else(|| n.cross(Vec3::X).normalize_or(Vec3::Z));
+        let v = n.cross(u);
+        let mut poly = t
+            .map(|p| {
+                let d = p - at;
+                Vec3::new(d.dot(u), d.dot(v), d.dot(n))
+            })
+            .to_vec();
+        for axis in [0, 1] {
+            for side in [1.0, -1.0] {
+                poly = clip(&poly, axis, half, side);
+            }
+        }
+        if poly.len() < 3 {
+            continue;
+        }
+        let vert = |p: Vec3| DecalVertex {
+            at: at + u * p.x + v * p.y + n * (p.z + LIFT),
+            uv: [0.5 + p.x * 0.5 / half, 0.5 + p.y * 0.5 / half],
+        };
+        let k = out.iter().position(|m| m.0 == *surface).unwrap_or_else(|| {
+            out.push((*surface, Vec::new()));
+            out.len() - 1
+        });
+        for i in 1..poly.len() - 1 {
+            if left == 0 {
+                break;
+            }
+            left -= 1;
+            out[k]
+                .1
+                .extend([vert(poly[0]), vert(poly[i]), vert(poly[i + 1])]);
         }
     }
     out
@@ -308,6 +451,16 @@ impl DecalKeys {
         })
     }
 
+    /// A table of `rows` by `columns`, its `cells` row by row (for tests).
+    pub fn from_cells(kind: u32, rows: Vec<u32>, columns: Vec<u32>, cells: Vec<u32>) -> Self {
+        Self {
+            kind,
+            rows,
+            columns,
+            cells,
+        }
+    }
+
     /// The decal key for `surface` struck by `damage`; missing keys find
     /// the first row or column; `None` for 0.
     pub fn get(&self, surface: u32, damage: u32) -> Option<u32> {
@@ -320,6 +473,15 @@ impl DecalKeys {
     }
 }
 
+/// Which of the two surface-by-damage tables a hit is looked up in: kind 5
+/// (`harming`) where it `harms` what it struck, else kind 6 (`harmless`).
+/// From the 360 code (`Interaction_LookupDecal` 0x82398A20: its flag picks
+/// 0x82DE4A40, kind 5, or 0x82DE4A64, kind 6; `Projectile_HitTest`
+/// 0x82296940 sets it where the damage table's cell is over 0).
+pub fn keys_for<'a, T>(harms: bool, harming: &'a T, harmless: &'a T) -> &'a T {
+    if harms { harming } else { harmless }
+}
+
 /// The texture of the decal for `surface` struck by `damage`.
 pub fn texture_for(keys: &DecalKeys, table: &DecalTable, surface: u32, damage: u32) -> Option<u32> {
     let key = keys.get(surface, damage)?;
@@ -330,6 +492,9 @@ pub fn texture_for(keys: &DecalKeys, table: &DecalTable, surface: u32, damage: u
 /// (none: until pushed out).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decal {
+    /// The fixed object it was cut into, and its body there
+    /// ([`crate::Physics::static_body`]): it goes with it.
+    pub on: Option<(StaticKey, StaticBody)>,
     /// Its texture (name hash).
     pub texture: u32,
     pub vertices: Vec<DecalVertex>,
@@ -374,8 +539,45 @@ pub struct Decals {
 }
 
 impl Decals {
-    /// A new frame: the small limit starts over, timed decals (a blast's
-    /// ground marks) age, and each list is trimmed ([`trim`]).
+    /// Drops the decals of objects that are gone. From the 360 code: a
+    /// model whose buffers are freed flags its decals (0x821C3FB0).
+    ///
+    /// The port puts an object's body up anew as a part of it breaks off,
+    /// under another key where `moved` gives one: a decal stays while
+    /// there is still a face of it where it lies, so those on the part
+    /// that broke go (inferred).
+    pub fn keep_on(
+        &mut self,
+        physics: &crate::Physics,
+        moved: impl Fn(StaticKey) -> Option<StaticKey>,
+    ) {
+        let now = |d: &Decal, key: StaticKey| {
+            let body = physics.static_body(key)?;
+            let t = d.vertices.first_chunk::<3>()?.map(|v| v.at);
+            let at = (t[0] + t[1] + t[2]) / 3.0;
+            let reach = LIFT + SAME_FACE;
+            physics
+                .triangles_of(key, at, reach, PER_PART)
+                .iter()
+                .any(|f| meets_ball(&f.1, at, reach))
+                .then_some((key, body))
+        };
+        for list in [&mut self.small, &mut self.large] {
+            list.retain_mut(|d| {
+                let Some((key, body)) = d.on else {
+                    return true;
+                };
+                if physics.static_body(key) == Some(body) {
+                    return true;
+                }
+                d.on = now(d, key).or_else(|| now(d, moved(key)?));
+                d.on.is_some()
+            });
+        }
+    }
+
+    /// A new frame: the small limit starts over, timed decals age, and
+    /// each list is trimmed ([`trim`]).
     pub fn frame(&mut self, dt: f32) {
         self.small_this_frame = 0;
         for list in [&mut self.small, &mut self.large] {
@@ -444,7 +646,8 @@ mod tests {
             kind_of(h("Rocket")),
             Kind {
                 large: true,
-                depth: 3.0
+                depth: 3.0,
+                reach: 3.0
             }
         );
         assert_eq!(kind_of(h("ExplosionLarge")).depth, 3.0);
@@ -455,7 +658,8 @@ mod tests {
             kind_of(h("Bullet")),
             Kind {
                 large: false,
-                depth: 0.16
+                depth: 0.16,
+                reach: 0.2
             }
         );
         assert_eq!(h("Rocket"), 0x5434_c7ed);
@@ -480,6 +684,7 @@ mod tests {
                 };
                 3
             ],
+            on: None,
             texture: 0,
             strength: s,
             fade: None,
@@ -537,6 +742,7 @@ mod tests {
             vertices.extend([v(0.0, 0.0), v(side, side), v(0.0, side)]);
         }
         Decal {
+            on: None,
             texture: 0,
             vertices,
             strength: 1.0,
@@ -568,6 +774,139 @@ mod tests {
         let mut list: Vec<Decal> = (0..4).map(|_| squares(0.01, 500)).collect();
         trim(&mut list);
         assert_eq!(list.len(), 3);
+    }
+
+    /// A 4 m wall across z at `z`, facing -z (or +z turned), 4 m high.
+    fn wall(z: f32, turned: bool) -> Vec<[Vec3; 3]> {
+        let p = |x: f32, y: f32| Vec3::new(x, y, z);
+        let t = [
+            [p(-2.0, 0.0), p(-2.0, 4.0), p(2.0, 4.0)],
+            [p(-2.0, 0.0), p(2.0, 4.0), p(2.0, 0.0)],
+        ];
+        t.into_iter()
+            .map(|[a, b, c]| if turned { [a, c, b] } else { [a, b, c] })
+            .collect()
+    }
+
+    fn of(surface: u32, t: Vec<[Vec3; 3]>) -> Vec<(u32, [Vec3; 3])> {
+        t.into_iter().map(|t| (surface, t)).collect()
+    }
+
+    // 0x821E59A8: a bullet's mark is the texture's square, 0.32 m across,
+    // upright about the hit, on the side the round came from however the
+    // wall is wound.
+    #[test]
+    fn a_rounds_mark_is_a_square_about_its_hit_on_the_side_struck() {
+        let small = kind_of(m2_assets::name_hash("Bullet"));
+        let at = Vec3::new(0.3, 1.5, 5.0);
+        for turned in [false, true] {
+            let marks = cut_marks(&of(7, wall(5.0, turned)), at, Vec3::Z, small);
+            assert_eq!(marks.len(), 1, "one surface, one mark");
+            assert_eq!(marks[0].0, 7);
+            let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
+            for v in &marks[0].1 {
+                (lo, hi) = (lo.min(v.at), hi.max(v.at));
+                assert!((v.at.z - (5.0 - LIFT)).abs() < 1e-5, "{v:?}");
+                // Its top is the texture's top.
+                let down = (at.y - v.at.y) / 0.32 + 0.5;
+                assert!((v.uv[1] - down).abs() < 1e-4, "{v:?}");
+            }
+            let size = hi - lo;
+            assert!((size.x - 0.32).abs() < 1e-4 && (size.y - 0.32).abs() < 1e-4);
+            assert!(((hi + lo) * 0.5 - at).truncate().length() < 1e-4);
+            for t in marks[0].1.chunks_exact(3) {
+                let n = (t[1].at - t[0].at).cross(t[2].at - t[0].at);
+                assert!(n.z < 0.0, "turned {turned}: it faces the shooter");
+            }
+        }
+    }
+
+    // 0x821E9300: triangles are taken within 0.2 m of the hit, whichever
+    // way they face, and each surface has a mark of its own.
+    #[test]
+    fn a_mark_takes_what_is_within_its_reach_and_one_a_surface() {
+        let small = kind_of(0);
+        let at = Vec3::new(0.0, 1.5, 5.0);
+        let both = |z| [of(7, wall(5.0, false)), of(9, wall(z, true))].concat();
+        let marks = cut_marks(&both(5.15), at, Vec3::Z, small);
+        assert_eq!(marks.iter().map(|m| m.0).collect::<Vec<_>>(), [7, 9]);
+        // The far side of a thin wall keeps facing away.
+        assert!(marks[1].1.iter().all(|v| v.at.z > 5.15));
+        let marks = cut_marks(&both(5.25), at, Vec3::Z, small);
+        assert_eq!(marks.iter().map(|m| m.0).collect::<Vec<_>>(), [7]);
+        // A box round a long triangle can hold the hit, the triangle not.
+        let slope = [
+            Vec3::new(-9.0, 0.0, 5.0),
+            Vec3::new(9.0, 20.0, 5.0),
+            Vec3::new(9.0, 0.0, 5.0),
+        ];
+        assert!(cut_marks(&[(7, slope)], Vec3::new(-5.0, 9.0, 5.0), Vec3::Z, small).is_empty());
+    }
+
+    // 0x82398A20 and 0x82296F7C: a round that does the wall no damage is
+    // looked up in the other table.
+    #[test]
+    fn a_harmless_hit_has_a_table_of_its_own() {
+        assert_eq!(*keys_for(true, &5, &6), 5);
+        assert_eq!(*keys_for(false, &5, &6), 6);
+    }
+
+    // 0x821C3FB0: a mark goes as its object does. An object put up anew,
+    // under its own key or another, keeps those still on a face of it.
+    #[test]
+    fn a_mark_goes_with_its_object() {
+        use crate::{CollisionShape, Physics};
+        let corners = wall(-1.0, false).concat();
+        let shape = CollisionShape::mesh(&corners, &[[0, 1, 2], [3, 4, 5]]).unwrap();
+        let put = |p: &mut Physics, key, x: f32| {
+            p.add_static(key, &shape, Vec3::X * x, Quat::IDENTITY);
+        };
+        let marked = |p: &Physics, key, x: f32| {
+            let at = Vec3::new(x, 0.1, -1.0);
+            let found = p.triangles_of(key, at, 0.2, PER_PART);
+            let mark = cut_marks(&found, at, Vec3::Z, kind_of(0)).remove(0);
+            Decal {
+                on: Some((key, p.static_body(key).unwrap())),
+                vertices: mark.1,
+                ..squares(0.3, 1)
+            }
+        };
+        let (a, b, c) = (
+            StaticKey::Object(1),
+            StaticKey::Entity(2),
+            StaticKey::Entity(3),
+        );
+        let mut p = Physics::new();
+        put(&mut p, a, 0.0);
+        put(&mut p, b, 9.0);
+        let mut d = Decals {
+            small: vec![marked(&p, a, 0.0), marked(&p, b, 9.0), squares(0.3, 1)],
+            ..Default::default()
+        };
+        let on = |d: &Decals| {
+            d.small
+                .iter()
+                .map(|d| d.on.map(|o| o.0))
+                .collect::<Vec<_>>()
+        };
+        d.keep_on(&p, |_| None);
+        assert_eq!(on(&d), [Some(a), Some(b), None]);
+        // Put up anew as it was: kept.
+        p.remove_static(a);
+        put(&mut p, a, 0.0);
+        d.keep_on(&p, |_| None);
+        assert_eq!(on(&d), [Some(a), Some(b), None]);
+        // Under another key: kept, as that one's.
+        p.remove_static(a);
+        put(&mut p, c, 0.0);
+        d.keep_on(&p, |k| (k == a).then_some(c));
+        assert_eq!(on(&d), [Some(c), Some(b), None]);
+        // Anew without the face the mark is on, and gone altogether.
+        p.remove_static(c);
+        put(&mut p, c, 3.0);
+        p.remove_static(b);
+        d.keep_on(&p, |_| None);
+        assert_eq!(on(&d), [None]);
     }
 
     #[test]
