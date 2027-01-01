@@ -19016,7 +19016,8 @@ fn world_sounds(
             npc::Shout::Flee => sound::CIVILIANS,
         };
         // The kinds' priorities (table 0x831335C0) are not mapped: 0.
-        audio.shout(sets[i % sets.len()], at, ear, 0);
+        let who = game.scene.people.speaker(i);
+        audio.shout(sets[i % sets.len()], at, ear, 0, who);
     }
     audio.flush_barks(dt);
     for tag in audio.take_lines_ended() {
