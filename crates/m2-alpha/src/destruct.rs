@@ -684,6 +684,44 @@ impl Destruction {
         }
     }
 
+    /// Whether a round of kind `kind` landing at `at` on `key` (`template`'s)
+    /// does any harm there: the damage table's cell for the part struck, by
+    /// its own `ModifierKey` or one above it, else the whole's, is over 0.
+    /// Its `Health`, or none, doesn't come into it. From the 360 code
+    /// (`Projectile_HitTest` 0x82296940 by 0x82398D48 and 0x823987D0, which
+    /// picks the round's mark by it).
+    pub fn harms(
+        world: &World,
+        props: &Props,
+        (key, template): (StaticKey, u32),
+        kind: u32,
+        at: Vec3,
+    ) -> bool {
+        let db = &world.index.template_db;
+        let keys = db.part_healths.get(&template).map_or(&[][..], |p| &p.keys);
+        let own = || {
+            let (e, parts, place) = match key {
+                StaticKey::Entity(e) => (e, props.model_parts(e)?, props.placed_bounds(e)?.0),
+                StaticKey::Object(i) => {
+                    let o = world.index.objects.get(i)?;
+                    let place = Mat4::from_rotation_translation(o.rotation, o.position);
+                    (self::key(i), world.object_model(i)?.parts.as_ref()?, place)
+                }
+                _ => return None,
+            };
+            let part = parts.part_at(place.inverse().transform_point3(at), |k| {
+                props.part_down(e, k)
+            })?;
+            part_wear::names(parts, part)
+                .iter()
+                .find_map(|n| keys.iter().find(|k| k.0 == *n))
+                .map(|k| k.1)
+        };
+        let own = if keys.is_empty() { None } else { own() };
+        let row = own.or_else(|| db.modifiers.get(&template).copied());
+        Self::cell(world, row, kind, 0.0) > 0.0
+    }
+
     /// What `hit` does to the parts of `key`, given the building as it
     /// stands, its parts' health and the way from the world to its model:
     /// `None` for what is worn whole: all but buildings, and what else has
@@ -2436,6 +2474,20 @@ mod tests {
     /// What a part that passes all on passes of each point (255 parts of
     /// 0.004).
     const ALL: f32 = 1.02;
+
+    /// From the 360 code (0x82296940 by 0x82398D48): whether a round does
+    /// harm goes by the part struck, a lamp on a building by the lamp's
+    /// own row; one of the island's or a state layer's.
+    #[test]
+    fn a_round_harms_by_the_part_it_strikes() {
+        let (world, props) = structure("Building");
+        let bullet = m2_assets::name_hash("Bullet");
+        for key in [StaticKey::Object(0), StaticKey::Entity(9)] {
+            let harms = |at| Destruction::harms(&world, &props, (key, 0x51), bullet, at);
+            assert!(!harms(ON_BODY), "{key:?}");
+            assert!(harms(ON_LAMP), "{key:?}");
+        }
+    }
 
     /// Every kind of structure hit by every weapon class loses what its
     /// row of the damage table gives, on its body by its own row, on its

@@ -6281,17 +6281,24 @@ fn park(physics: &mut Physics, vehicles: &mut [ParkedVehicle], player: &Player, 
 /// ([`Destruction::blast`]); supply crates, delivered and placed, break
 /// open (a puff of dust off their boards).
 /// Cuts the decals the 360's decal manager would hold this frame
-/// ([`m2_engine::decals`]): the `WindowSpawner` decal of each spawner
+/// ([`m2_engine::decals`]): the marks of the rounds that struck fixed
+/// objects ([`mark`]), and the `WindowSpawner` decal of each spawner
 /// started with its record's word 104 set
 /// ([`m2_engine::decals::window_decal`]; queued by the people as
 /// [`crate::npc::People::window_decals`]), unless its owner takes no
-/// decals (`DisableDecals`). Rounds and blasts make none: on the 360
-/// their marks are their impact effects' particles. The surface's normal
-/// is the nearest gathered triangle's facing (inferred).
+/// decals (`DisableDecals`). That one's surface normal is the nearest
+/// gathered triangle's facing (inferred). A blast's own decal is not made.
 fn make_decals(world: &World, props: &Props, combat: &mut Combat) {
     use m2_engine::decals::{self, Decal};
     let templates = &world.index.template_db;
     let made = combat.decals.made;
+    combat.decals.keep_on(&world.physics, |key| match key {
+        StaticKey::Object(i) => Some(StaticKey::Entity(crate::destruct::key(i))),
+        _ => None,
+    });
+    for s in &combat.struck {
+        mark(world, props, &mut combat.decals, s);
+    }
     let kind = decals::kind_of(decals::ODD_KIND);
     for (place, rotation, owner) in std::mem::take(&mut combat.window_decals) {
         if props
@@ -6320,6 +6327,7 @@ fn make_decals(world: &World, props: &Props, combat: &mut Combat) {
         combat.decals.keep(
             kind,
             Decal {
+                on: None,
                 texture,
                 vertices,
                 strength: 1.0,
@@ -6334,6 +6342,75 @@ fn make_decals(world: &World, props: &Props, combat: &mut Combat) {
             combat.decals.refused,
             combat.decals.small.len(),
             combat.decals.large.len()
+        );
+    }
+}
+
+/// The mark round `s` leaves on the fixed object it struck, if any.
+///
+/// From the 360 code (`Projectile_HitTest` 0x82296940 into `Decal_Project`
+/// 0x821E59A8, in this order): none of a round that has met the water,
+/// which doesn't ask for one; none on an object that takes no decals, or
+/// none of this round's `DamageKey`; then none once the frame has had its
+/// two small ones, a hit that goes on to leave no mark counting as well;
+/// none on the terrain; then one for each surface met near the hit, its
+/// texture by that surface and the round's key, in the table for a hit
+/// that harms what it struck or the one for a hit that does not.
+/// Without the tables (not loaded, not the original's case) none.
+fn mark(
+    world: &World,
+    props: &Props,
+    decals: &mut m2_engine::decals::Decals,
+    s: &crate::combat::Strike,
+) {
+    use m2_engine::decals::{self, Decal};
+    let (Some(key), Some(along)) = (s.key, s.flew) else {
+        return;
+    };
+    // What it struck lies under the water's surface: it met that first.
+    if (world.physics.water_at(s.at.x, s.at.z)).is_some_and(|w| s.at.y < w) {
+        return;
+    }
+    let db = &world.index.template_db;
+    let template = match key {
+        StaticKey::Object(i) | StaticKey::Member(i, _) => {
+            world.index.objects.get(i).map(|o| o.template)
+        }
+        StaticKey::Entity(e) => props.template_of(e),
+        StaticKey::Cell(_) => None,
+    };
+    if template.is_some_and(|t| db.no_decals.contains(&t) || db.undecaled.contains(&(t, s.kind))) {
+        decals.refused += 1;
+        return;
+    }
+    let kind = decals::kind_of(s.kind);
+    if !decals.may(kind) || matches!(key, StaticKey::Cell(_)) {
+        return;
+    }
+    let Some(body) = world.physics.static_body(key) else {
+        return;
+    };
+    let harms = template.is_some_and(|t| Destruction::harms(world, props, (key, t), s.kind, s.at));
+    let found = world
+        .physics
+        .triangles_of(key, s.at, kind.reach, decals::PER_PART);
+    for (surface, vertices) in decals::cut_marks(&found, s.at, along, kind) {
+        let keys = *decals::keys_for(harms, &&db.decal_keys, &&db.harmless_decal_keys);
+        let (Some(keys), Some(table)) = (keys, &db.decal_table) else {
+            return;
+        };
+        let Some(texture) = decals::texture_for(keys, table, surface, s.kind) else {
+            continue;
+        };
+        decals.keep(
+            kind,
+            Decal {
+                on: Some((key, body)),
+                texture,
+                vertices,
+                strength: 1.0,
+                fade: None,
+            },
         );
     }
 }
@@ -10500,6 +10577,248 @@ pub fn scope_next(
 
 #[cfg(test)]
 mod tests {
+    /// A wall across z at 0, facing -z: 4 m wide and 4 m high, its left
+    /// half of `surfaces.0` and its right of `surfaces.1`, stood as the
+    /// island's object 0 (template 0x51) and as prop 9, with decal tables
+    /// that mark concrete and brick (kind 5: 51 and 52, kind 6: 61 and 62)
+    /// and leave cloth unmarked. A round does a `PropFragile` harm.
+    fn marked_wall(surfaces: (&str, &str)) -> (m2_engine::World, crate::props::Props) {
+        use m2_engine::decals::{DecalKeys, DecalRecord, DecalTable};
+        use m2_math::glam::Quat;
+        let hash = m2_assets::name_hash;
+        let mut index = m2_engine::WorldIndex::default();
+        index.objects.push(m2_engine::world::ObjectPlacement {
+            entity: 0x900,
+            model: 1,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            named: false,
+            fade: None,
+            template: 0x51,
+        });
+        let db = &mut index.template_db;
+        let keys = |kind: u32| {
+            let rows = ["GENERIC", "CONCRETE", "BRICK", "FABRIC"].map(hash);
+            let columns = ["Any", "Bullet", "Rocket"].map(hash);
+            let (one, two) = (kind * 10 + 1, kind * 10 + 2);
+            let cells = vec![0, 0, 0, 0, one, one, 0, two, two, 0, 0, 0];
+            DecalKeys::from_cells(kind, rows.to_vec(), columns.to_vec(), cells)
+        };
+        db.decal_keys = Some(keys(5));
+        db.harmless_decal_keys = Some(keys(6));
+        db.decal_table = Some(DecalTable {
+            records: [51, 52, 61, 62]
+                .map(|key| DecalRecord {
+                    key,
+                    size: [0.08, 0.08, 0.02],
+                    textures: [key, 0],
+                    tail: [0; 3],
+                })
+                .to_vec(),
+        });
+        db.damage = Some(m2_engine::tuning::DamageTable::from_cells(
+            ["Any", "Building", "PropFragile"].map(hash).to_vec(),
+            ["Any", "Bullet"].map(hash).to_vec(),
+            vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        ));
+        db.modifiers.insert(0x51, hash("Building"));
+        let p = |x: f32, y: f32| Vec3::new(x, y, 0.0);
+        let corners = [
+            p(-2.0, 0.0),
+            p(-2.0, 4.0),
+            p(0.0, 4.0),
+            p(0.0, 0.0),
+            p(2.0, 4.0),
+            p(2.0, 0.0),
+        ];
+        let faces = [[0, 1, 2], [0, 2, 3], [3, 2, 4], [3, 4, 5]];
+        let (left, right) = (hash(surfaces.0), hash(surfaces.1));
+        let made_of = [left, left, right, right];
+        let shape = m2_engine::CollisionShape::mesh_of(&corners, &faces, &made_of).unwrap();
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        for (key, at) in [
+            (StaticKey::Object(0), Vec3::ZERO),
+            (StaticKey::Entity(9), Vec3::Z * 50.0),
+            (StaticKey::Cell(1), Vec3::Z * 90.0),
+        ] {
+            (world.physics).add_static(key, &shape, at, Quat::IDENTITY);
+        }
+        let mut props = crate::props::Props::default();
+        let parts = m2_engine::ModelParts::by_hand(&[], &[], Vec::new());
+        props.show_parts_for_test(9, Vec3::Z * 50.0, 0x51, parts, Default::default());
+        (world, props)
+    }
+
+    /// A `kind` round into `key` of [`marked_wall`] at `x`.
+    fn into_wall(key: StaticKey, kind: &str, x: f32) -> crate::combat::Strike {
+        let z = match key {
+            StaticKey::Entity(_) => 50.0,
+            StaticKey::Cell(_) => 90.0,
+            _ => 0.0,
+        };
+        crate::combat::Strike {
+            at: Vec3::new(x, 1.5, z),
+            damage: 0.0,
+            key: Some(key),
+            round: 10.0,
+            kind: m2_assets::name_hash(kind),
+            hers: true,
+            flew: Some(Vec3::Z),
+        }
+    }
+
+    /// The textures of the (small, large) marks that one frame's
+    /// `strikes` leave.
+    fn marks_of(
+        world: &m2_engine::World,
+        props: &crate::props::Props,
+        strikes: Vec<crate::combat::Strike>,
+    ) -> (Vec<u32>, Vec<u32>) {
+        let mut combat = crate::combat::Combat::default();
+        combat.struck = strikes;
+        super::make_decals(world, props, &mut combat);
+        let of = |d: &[m2_engine::decals::Decal]| d.iter().map(|d| d.texture).collect();
+        (of(&combat.decals.small), of(&combat.decals.large))
+    }
+
+    const WALL: StaticKey = StaticKey::Object(0);
+
+    /// Playtest item 27. From the 360 code (0x82296940 into 0x821E59A8): a
+    /// rifle round on a wall leaves one mark there, by what it is made of;
+    /// where two surfaces meet, one on each; on cloth, which the tables
+    /// leave empty, none. A blow isn't a round.
+    #[test]
+    fn a_round_marks_the_wall_it_strikes_by_its_surface() {
+        let (world, props) = marked_wall(("CONCRETE", "BRICK"));
+        let small = |strikes| marks_of(&world, &props, strikes).0;
+        for key in [WALL, StaticKey::Entity(9)] {
+            assert_eq!(small(vec![into_wall(key, "Bullet", -1.0)]), [61]);
+            assert_eq!(small(vec![into_wall(key, "Bullet", 1.0)]), [62]);
+        }
+        let mut both = small(vec![into_wall(WALL, "Bullet", 0.0)]);
+        both.sort();
+        assert_eq!(both, [61, 62]);
+        let mut blow = into_wall(WALL, "Bullet", -1.0);
+        blow.flew = None;
+        assert!(small(vec![blow]).is_empty());
+        let mut combat = crate::combat::Combat::default();
+        combat.struck = vec![into_wall(WALL, "Bullet", -1.0)];
+        super::make_decals(&world, &props, &mut combat);
+        let d = &combat.decals.small[0];
+        let middle = Vec3::new(-1.0, 1.5, 0.0);
+        assert!(d.vertices.iter().all(|v| v.at.distance(middle) < 0.24));
+        let (world, props) = marked_wall(("FABRIC", "FABRIC"));
+        let none = marks_of(&world, &props, vec![into_wall(WALL, "Bullet", -1.0)]);
+        assert_eq!(none, (vec![], vec![]));
+    }
+
+    /// From the 360 code: a rocket's mark goes in the large list.
+    #[test]
+    fn a_rocket_leaves_a_large_mark() {
+        let (world, props) = marked_wall(("CONCRETE", "CONCRETE"));
+        let got = marks_of(&world, &props, vec![into_wall(WALL, "Rocket", -1.0)]);
+        assert_eq!(got, (vec![], vec![61]));
+    }
+
+    /// From the 360 code (0x82398A20): kind 5's mark where the round does
+    /// what it struck harm, kind 6's where it does none.
+    #[test]
+    fn a_harmed_wall_is_marked_from_the_other_table() {
+        let (mut world, props) = marked_wall(("CONCRETE", "CONCRETE"));
+        let hit = |world: &_| marks_of(world, &props, vec![into_wall(WALL, "Bullet", 1.0)]).0;
+        assert_eq!(hit(&world), [61]);
+        let index = std::sync::Arc::get_mut(&mut world.index).unwrap();
+        let fragile = m2_assets::name_hash("PropFragile");
+        index.template_db.modifiers.insert(0x51, fragile);
+        assert_eq!(hit(&world), [51]);
+    }
+
+    /// From the 360 code (counter 0x82C2A5C0): two small marks a frame, a
+    /// hit that leaves none counting too; the terrain takes none.
+    #[test]
+    fn a_frame_has_two_small_marks_and_the_terrain_none() {
+        let (world, props) = marked_wall(("CONCRETE", "CONCRETE"));
+        let wall = || into_wall(WALL, "Bullet", 1.0);
+        let ground = || into_wall(StaticKey::Cell(1), "Bullet", 1.0);
+        let small = |strikes: Vec<_>| marks_of(&world, &props, strikes).0.len();
+        assert_eq!(small(vec![wall(), wall(), wall()]), 2);
+        assert_eq!(small(vec![ground()]), 0);
+        assert_eq!(small(vec![ground(), wall(), wall()]), 1);
+    }
+
+    /// From the 360 code: a round that has met the water asks for no mark
+    /// (flag 0x20000000 of its +0x9C, 0x82296940), so what it strikes
+    /// under the surface has none, nor counts it towards the frame's two.
+    #[test]
+    fn a_round_into_the_water_marks_nothing_under_it() {
+        let (mut world, props) = marked_wall(("CONCRETE", "CONCRETE"));
+        world.physics.set_water(2.0);
+        let low = || into_wall(WALL, "Bullet", 1.0);
+        let dry = || {
+            let mut s = low();
+            s.at.y = 3.0;
+            s
+        };
+        let small = |strikes: Vec<_>| marks_of(&world, &props, strikes).0.len();
+        assert_eq!(small(vec![low()]), 0);
+        assert_eq!(small(vec![low(), low(), dry()]), 1);
+    }
+
+    /// A table that did not load shows: no mark, rather than a generic one
+    /// that looks like it worked.
+    #[test]
+    fn without_its_table_a_round_leaves_no_mark() {
+        let (mut world, props) = marked_wall(("CONCRETE", "CONCRETE"));
+        let index = std::sync::Arc::get_mut(&mut world.index).unwrap();
+        index.template_db.harmless_decal_keys = None;
+        let got = marks_of(&world, &props, vec![into_wall(WALL, "Bullet", 1.0)]);
+        assert_eq!(got, (vec![], vec![]));
+    }
+
+    /// From the 360 code: an object with `DisableDecals` takes none, one
+    /// whose `DisableDamageEffect` names the round's key none of that
+    /// round's; neither counts towards the frame's two.
+    #[test]
+    fn an_object_that_takes_no_decals_has_no_marks() {
+        let (mut world, props) = marked_wall(("CONCRETE", "CONCRETE"));
+        let index = std::sync::Arc::get_mut(&mut world.index).unwrap();
+        let rocket = m2_assets::name_hash("Rocket");
+        index.template_db.undecaled.insert((0x51, rocket));
+        let hit = |world: &_, kind| marks_of(world, &props, vec![into_wall(WALL, kind, 1.0)]);
+        assert_eq!(hit(&world, "Rocket"), (vec![], vec![]));
+        assert_eq!(hit(&world, "Bullet"), (vec![61], vec![]));
+        let index = std::sync::Arc::get_mut(&mut world.index).unwrap();
+        index.template_db.no_decals.insert(0x51);
+        assert_eq!(hit(&world, "Bullet"), (vec![], vec![]));
+    }
+
+    /// A mark goes as its wall does (360: 0x821C3FB0), and stays as the
+    /// wall is put up again as a prop to break a part at a time.
+    #[test]
+    fn a_mark_goes_with_its_wall() {
+        let (mut world, props) = marked_wall(("CONCRETE", "CONCRETE"));
+        let mut combat = crate::combat::Combat::default();
+        combat.struck = vec![into_wall(WALL, "Bullet", 1.0)];
+        super::make_decals(&world, &props, &mut combat);
+        combat.struck.clear();
+        let mut left = |world: &_| {
+            super::make_decals(world, &props, &mut combat);
+            combat.decals.small.len()
+        };
+        assert_eq!(left(&world), 1);
+        let prop = StaticKey::Entity(crate::destruct::key(0));
+        world.physics.remove_static(WALL);
+        let corners = [(-2.0, 0.0), (0.0, 4.0), (2.0, 0.0)].map(|(x, y)| Vec3::new(x, y, 0.0));
+        let left_of_it = m2_engine::CollisionShape::mesh(&corners, &[[0, 1, 2]]).unwrap();
+        let turn = m2_math::glam::Quat::IDENTITY;
+        world
+            .physics
+            .add_static(prop, &left_of_it, Vec3::ZERO, turn);
+        assert_eq!(left(&world), 1);
+        world.physics.remove_static(prop);
+        assert_eq!(left(&world), 0);
+    }
+
     /// Behind a jeep like the Raven: with a gunner of a faction at peace
     /// with her in the bed, whose seat can't be hijacked, that entrance gives
     /// her no seat and nothing is offered; with the bed empty its gun is.
