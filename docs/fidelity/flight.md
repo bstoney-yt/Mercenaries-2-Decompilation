@@ -259,12 +259,12 @@ in part (see below).
   spans half the beam and half the length inward. The float takes the
   highest water found at any point (`Boat_HighestWaterOnGrid`
   0x82199D40, 0.05 m probe), then eases towards it
-  (`SpringWaterSmoothing`). Ported on the sea only: each float samples its
-  own grid, sized by `tuning.rs` `BoatFloat::samples`, and eases towards the
-  highest sea surface on it (`physics.rs` `float_water`; test
+  (`SpringWaterSmoothing`). Ported: each float samples its own grid, sized
+  by `tuning.rs` `BoatFloat::samples`, and eases towards the highest
+  surface on it (`physics.rs` `float_water`; test
   `each_boat_float_stands_in_the_highest_water_of_its_own_grid`, which
-  compares it with `sea::surface`). Reading inland water heights for the
-  floats is not ported.
+  compares it with `sea::surface`), a river's or pool's as well as the
+  sea's ([gap note](gaps/boats-on-inland-water.md)).
 - **The water height itself** (`Water_HeightAt` 0x821D15A0, which
   the floats and the water action's hull points use).
   - It finds the water body under the point (0x821D28D8).
@@ -278,13 +278,14 @@ in part (see below).
     surface); boats and hull points do not.
 
   `Water_SampleHeight` 0x821D1498, with the first wave only, is just
-  the cheap gate of `Water_IsBelowSurface`. Traced. Ported on the sea only:
-  the boats' floats read `sea.rs` `surface`, the first five waves (test
+  the cheap gate of `Water_IsBelowSurface`. Traced. Ported: the boats'
+  floats read `sea.rs` `surface`, the first five waves (test
   `the_surface_adds_the_first_five_waves`); `height`, the first wave only,
-  stays for the gate. Reading inland water heights for the floats is not
-  ported: `physics.rs` `float_boats` passes the sea level alone (none in
-  dry cells), not `water_at`, so a boat on a river or pool above the sea gets
-  no float push from that water.
+  stays for the gate. The level under each point is `water_at`'s
+  (`physics.rs` `float_boats`), rivers and pools with it (test
+  `a_boat_floats_on_a_river_above_the_sea_as_on_the_sea`). It differs
+  between water and dry points, where ours never goes under the sea's level
+  ([gap note](gaps/boats-on-inland-water.md)).
 - The record's `ShallowDepth`, `ShallowLinDamp`, `fShallowAngDamp` and
   `FlipOnLandEnable` are read by the schema. Their consumers were not
   found this round (Open).
@@ -316,7 +317,7 @@ in part (see below).
 
 ## Port checklist
 
-1. Helicopters and boats (round 79): the water items (on the sea only) and the dunked-rotor item are ported; see the port queue in [GAPS.md](GAPS.md) rows 28 to 30. Row 34 (round 80: the 5.0 lift) is ported only for a landed delivery, without the hold-entry case or the settle-height branch. No damage spin exists.
+1. Helicopters and boats (round 79): the water items and the dunked-rotor item are ported; see the port queue in [GAPS.md](GAPS.md) rows 28 to 30. Row 34 (round 80: the 5.0 lift) is ported only for a landed delivery, without the hold-entry case or the settle-height branch. No damage spin exists.
 2. Strike planes:
    - fly the Hermite curve through the path, two segments at a time, at
      constant speed;
