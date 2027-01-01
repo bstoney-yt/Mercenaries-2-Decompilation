@@ -41,8 +41,8 @@ in place of our earlier nine.
 
 ## What the longer reach may cost
 
-The slices and the fade are the last code change, in a commit of its own, so
-they can be left out without the rest.
+The slices and the fade are in a commit of their own, "Sun shadows reach 400 m
+in the original's slices", so they can be left out without the rest.
 
 It was **not measured**. Each slice's map is the same size as before, so
 filling it costs about the same; what grows is how many casters reach it. The
@@ -55,6 +55,8 @@ where the draw distance already ends things sooner. The city should be
 watched, and phones too. The longer slices also spread the second to fourth
 maps over more ground than before, so shadows there are a little coarser than
 they were, and still finer than the original's. No draw distance was changed.
+In a briefing that sets 2 m the shadows now end about 80 m off, as the
+original's do, where ours went on to 200 m: nearer, for sharper ones close by.
 The log's `pace:` line has the shadow stage's time and draws.
 
 The dark patches cost one small pass and, where no water is in view, a copy of
