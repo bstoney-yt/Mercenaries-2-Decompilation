@@ -1724,6 +1724,12 @@ impl Player {
         )
     }
 
+    /// Off her feet in a jump, a fall out of its take-off or a launch: not
+    /// the take-off, nor the landing. For `--air-swim-check`.
+    pub fn airborne(&self) -> bool {
+        matches!(self.leap, Leap::Air(_))
+    }
+
     /// In a jump or a fall, its landing included.
     pub fn leaping(&self) -> bool {
         self.leap != Leap::No
@@ -1750,6 +1756,23 @@ impl Player {
         self.waited = 0;
         self.floor_gone = false;
         self.ground_known = false;
+    }
+
+    /// [`drop_at`](Self::drop_at) with nothing kept of what she was doing
+    /// on foot, in the water or in the air: where a check starts a part
+    /// ([`crate::air_swim_check`]). `drop_at` alone keeps a swim, and she
+    /// does nothing about it until she has landed.
+    pub fn afresh_at(&mut self, at: Vec3) {
+        self.out_of_the_vehicle();
+        self.drop_at(at);
+        self.leap = Leap::No;
+        self.left_ground = false;
+        self.character.hold = 0.0;
+        self.jump_queued = false;
+        self.rise = None;
+        self.human = m2_engine::human_state::HumanState::default();
+        self.fall = on_foot::FallWatch::default();
+        self.fell = None;
     }
 
     /// Put down at `at` out of a vehicle she was just in (its door, where
