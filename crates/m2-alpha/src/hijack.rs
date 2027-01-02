@@ -348,6 +348,9 @@ pub struct Hijacks {
     /// Models' hardpoints (model, name hash), model space.
     points: HashMap<(u32, u32), Option<(Vec3, Quat)>>,
     near: Option<Candidate>,
+    /// Where her last exit clip left her, unless she was then put out as
+    /// without one ([`crate::roof_edge_check`] reads it).
+    pub(crate) exit_clip_end: Option<Vec3>,
     active: Option<Active>,
     /// Each vehicle's driver's seat, once looked up, by its model and
     /// label (its template's name, which picks the seat).
@@ -833,6 +836,7 @@ impl Hijacks {
             by_model: None,
             points: HashMap::new(),
             near: None,
+            exit_clip_end: None,
             seats: HashMap::new(),
             scripts_shown: HashMap::new(),
             seated_dead: None,
@@ -2875,8 +2879,12 @@ impl Hijacks {
             crate::game::clear_point_indexed(&world.physics, v, at)
                 .map(|(k, q)| (k, q.with_y(place.y)))
         };
+        self.exit_clip_end = None;
         match (inside, inside.then(clear).flatten()) {
-            (false, _) => crate::game::get_out_at(&world.physics, v, b.seat, p, place, facing),
+            (false, _) => {
+                crate::game::get_out_at(&world.physics, v, b.seat, p, place, facing);
+                self.exit_clip_end = Some(place);
+            }
             (true, Some((k, q))) => {
                 eprintln!("boarding: that is on the vehicle: clear point {k} instead");
                 crate::game::get_out_at(&world.physics, v, b.seat, p, q, facing);

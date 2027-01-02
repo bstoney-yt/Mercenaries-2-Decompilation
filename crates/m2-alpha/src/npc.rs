@@ -12282,6 +12282,38 @@ impl People {
         self.aboard.insert(entity);
     }
 
+    /// Whether the person of spawn `entity`, alive, is still on the way the
+    /// scripts sent them ([`People::walk`]).
+    pub fn is_sent(&self, entity: u32) -> bool {
+        self.one(entity)
+            .is_some_and(|n| matches!(n.brain, Brain::Route { .. }))
+    }
+
+    /// Where the person of spawn `entity` is, alive or dead, and how they
+    /// are being moved, in words (for checking).
+    pub fn moved_by(&self, entity: u32) -> Option<(Vec3, String)> {
+        let n = self.npcs.iter().find(|n| n.spawn == Some(entity))?;
+        let mut how = n.doing().to_owned();
+        if n.alive && matches!(n.brain, Brain::Route { .. }) {
+            how += match &n.route.way {
+                _ if n.through => ", gliding straight to the point",
+                Some(w) if w.points.len() >= 2 => ", along the way found",
+                _ if n.route.asked || n.route.pending.is_some() => ", still looking for a way",
+                _ => ", no way found",
+            };
+        }
+        if n.landed && !n.character.grounded {
+            how += ", in the air";
+        }
+        Some((n.character.position, how))
+    }
+
+    /// Whether the person of spawn `entity` is stopped before a ledge:
+    /// nobody is yet, their steering doesn't look for one.
+    pub fn held_before_ledge(&self, _entity: u32) -> bool {
+        false
+    }
+
     /// Where the person of spawn `entity` was last put.
     pub fn put_at(&self, entity: u32) -> Option<Vec3> {
         self.moved.get(&entity).copied()
