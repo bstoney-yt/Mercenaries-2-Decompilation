@@ -2122,6 +2122,28 @@ impl VehicleSpec {
         !self.tracked && !self.is_boat() && !self.is_helicopter() && !self.wheels.is_empty()
     }
 
+    /// What kind of target it is to a soldier: the kind of its physics
+    /// (0x822F4178), so by its template's record where it has one. In the
+    /// 360's data a ZBD2000 and an M113 have a tank's (`_TankPhysics`);
+    /// the port may drive such a one on its model's wheels, as a car
+    /// ([`is_car`](Self::is_car)). Without a record, by how it drives.
+    pub fn target_kind(&self) -> crate::ai_mover::TargetKind {
+        use crate::ai_mover::TargetKind;
+        if self.is_helicopter() {
+            TargetKind::Helicopter
+        } else if self.is_boat() {
+            TargetKind::Boat
+        } else if self.tuning.tank.is_some() {
+            TargetKind::Tank
+        } else if self.tuning.handling.is_some() || self.is_car() {
+            TargetKind::Car
+        } else if self.tracked {
+            TargetKind::Tank
+        } else {
+            TargetKind::Other
+        }
+    }
+
     /// Whether its turret's gun fires shells: a tank's, or one its
     /// template fires slower than [`CANNON_RATE`] (the Stryker's), not a
     /// machine gun. Not a helicopter whose driver's seat has mounts of its

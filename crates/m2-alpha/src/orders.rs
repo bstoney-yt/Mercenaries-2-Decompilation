@@ -38,6 +38,7 @@
 use std::collections::HashMap;
 
 use m2_engine::ai_board::{self, Boarding, Claims};
+use m2_engine::ai_mover::TargetKind;
 use m2_engine::seats;
 use m2_game::ai_order::{Aim, Order};
 use m2_game::events::World as _;
@@ -255,7 +256,9 @@ impl Orders {
                 };
                 let hers = aim == Aim::Object(m2_game::mission::PLAYER);
                 let Some(v) = riding else {
-                    game.scene.people.send_at(guid, at, priority > PERCEIVED);
+                    let kind = target_kind(game, aim);
+                    let people = &mut game.scene.people;
+                    people.send_at(guid, at, priority > PERCEIVED, kind);
                     return Status::Running;
                 };
                 let (seat, driver) = {
@@ -531,6 +534,26 @@ fn place(mission: &Mission, aim: Aim) -> Option<Vec3> {
     }
 }
 
+/// What a soldier sent at `aim` throws his grenades at, or not
+/// ([`TargetKind::takes_grenades`]): a vehicle by its kind, her as she is
+/// to all of them. A bare place has no record in the 360: taken as a
+/// person, so he throws there as before (invented).
+fn target_kind(game: &Game, aim: Aim) -> TargetKind {
+    let people = &game.scene.people;
+    match aim {
+        Aim::Object(m2_game::mission::PLAYER) => people.her_kind,
+        Aim::Object(g) => {
+            let mut vehicles = game.scene.vehicles.iter();
+            match vehicles.find(|v| v.guid == Some(g)) {
+                Some(v) => v.spec.target_kind(),
+                None if people.place_of(g).is_some() => TargetKind::Person,
+                None => TargetKind::Other,
+            }
+        }
+        Aim::Place(_) => TargetKind::Person,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Turn {
     Gone,
@@ -564,6 +587,32 @@ mod tests {
         assert!(o.cancel(7));
         assert!(!o.way_ended(7));
         assert!(!o.cancel(7));
+    }
+
+    // What one sent at an object holds for its kind (0x822C6B78 asks it
+    // before a grenade): a vehicle's own, hers by what she drives, and for
+    // a thing that is neither vehicle nor person none he throws at.
+    #[test]
+    fn one_sent_at_a_vehicle_knows_its_kind() {
+        use crate::scene::Scene;
+        let mut scene = Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+        for (guid, kind) in [(70, "car"), (71, "tank")] {
+            let mut spec = crate::npc::tests::tank(Default::default());
+            spec.kind = kind.into();
+            spec.tracked = kind == "tank";
+            let mut v = crate::tank_grenade_check::parked(spec, None);
+            v.guid = Some(guid);
+            scene.vehicles.push(v);
+        }
+        scene.people.her_kind = TargetKind::Boat;
+        let camera = crate::camera::FlyCamera::looking_at(Vec3::Y, Vec3::ZERO);
+        let game = Game::new(scene, camera);
+        let of = |aim| target_kind(&game, aim);
+        assert_eq!(of(Aim::Object(70)), TargetKind::Car);
+        assert_eq!(of(Aim::Object(71)), TargetKind::Tank);
+        assert_eq!(of(Aim::Object(99)), TargetKind::Other);
+        assert_eq!(of(Aim::Object(m2_game::mission::PLAYER)), TargetKind::Boat);
+        assert_eq!(of(Aim::Place([0.0; 3])), TargetKind::Person);
     }
 
     /// `"MedPri"` as the scripts write it is the default, 4.5: a foe in

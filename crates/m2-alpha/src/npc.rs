@@ -46,7 +46,8 @@ use std::collections::{HashMap, HashSet};
 use m2_engine::ai_anchor::{ANCHORING_SPAWNER, Anchor, SPAWNER_RADIUS};
 use m2_engine::ai_investigate::{Do as InvestigateDo, Investigate, Sense as InvestigateSense};
 use m2_engine::ai_mover::{
-    Mover, PROBE, Sense, Side, Spot, Stance as MoverStance, State as MoverState, side_point,
+    Mover, PROBE, Sense, Side, Spot, Stance as MoverStance, State as MoverState, TargetKind,
+    side_point,
 };
 use m2_engine::population::SpawnerSlot;
 use m2_engine::stagger::{Direction, Stagger};
@@ -176,6 +177,9 @@ pub struct VehicleSubject {
     pub hint: m2_engine::ai_target::Hint,
     /// Its `ModifierKey`: its row of the damage table.
     pub row: Option<u32>,
+    /// What kind of vehicle it is, for whether soldiers throw grenades at
+    /// it ([`m2_engine::VehicleSpec::target_kind`]).
+    pub kind: TargetKind,
 }
 
 /// A vehicle's `ObjectHint` where its template gives none: a ground
@@ -1973,6 +1977,9 @@ pub struct Npc {
     pub foe_at: Option<Vec3>,
     /// The armour class of the vehicle they go for, if it is one.
     foe_armour: Option<u32>,
+    /// What the one they go for is, unless that's her: a vehicle's kind,
+    /// else a person.
+    foe_kind: TargetKind,
     /// That vehicle's body, which their sight lines to it pass through.
     foe_body: Option<m2_engine::VehicleId>,
     /// Until they next look for a target, seconds.
@@ -2136,6 +2143,9 @@ pub struct Npc {
     /// The armour class of what she is in (`ObjectHint`'s `Armor`, 1 to
     /// 4; 1 on foot), from [`People::target_armour`].
     pub target_armour: u32,
+    /// What his target is, for whether he throws grenades at it: whom he
+    /// goes for, else her ([`People::her_kind`]).
+    pub target_kind: TargetKind,
     /// What his target is (`ObjectHint`), and what it takes of his gun's
     /// and his launcher's damage (the damage table's cells), for what
     /// each is worth against it ([`m2_engine::ai_target::weapon_worth`]).
@@ -2348,10 +2358,11 @@ pub struct Npc {
     /// Got to the end of a route the scripts gave (for checking).
     reached: bool,
     /// What an order has them do ([`crate::orders`]): face this point,
-    /// go for this one (and whether before a foe they see), and run their
+    /// go for this one (whether before a foe they see, and what is there),
+    /// and run their
     /// way at this speed, m/s.
     heed: Option<Vec3>,
-    sent_at: Option<(Vec3, bool)>,
+    sent_at: Option<(Vec3, bool, TargetKind)>,
     pace: Option<f32>,
     /// Where the one they follow is ([`Brain::Follow`]).
     follow_to: Vec3,
@@ -2882,6 +2893,7 @@ impl Npc {
             pace: None,
             foe_at: None,
             foe_armour: None,
+            foe_kind: TargetKind::Person,
             foe_body: None,
             lanes: m2_engine::ai_target::Lanes::default(),
             senses: m2_engine::ai_sense::SenseTable::default(),
@@ -2948,6 +2960,7 @@ impl Npc {
             grenade_pause_set: None,
             smart: SmarterAi::default(),
             target_armour: 1,
+            target_kind: TargetKind::Person,
             target_hint: m2_engine::ai_target::HUMAN,
             target_takes: [1.0; 2],
             weapon: None,
@@ -5576,6 +5589,7 @@ impl Npc {
                 dt,
                 at,
                 target: Some(goal),
+                target_kind: self.target_kind,
                 ground_distance: (goal - at).with_y(0.0).length(),
                 has_shot: seen && distance <= self.fire_hint().range,
                 out_of_area: self.anchor.is_some_and(|a| a.outside(goal)),
@@ -7722,6 +7736,10 @@ pub struct People {
     /// while she drives one that has one.
     pub her_visibility: Option<f32>,
     pub target_armour: u32,
+    /// What she is to soldiers who go for her: the vehicle she drives, as
+    /// the 360's minds hold that one for their target (0x822DF988), or a
+    /// person.
+    pub her_kind: TargetKind,
     /// What soldiers near her have been at (for checking).
     pub idle: IdleTally,
     /// Why calm people near her have not noticed her, for the log.
@@ -10186,6 +10204,10 @@ impl People {
                         .then(|| self.vehicle_subjects.get((w - VEHICLES) as usize))
                         .flatten()
                         .map(|v| v.armour);
+                    n.foe_kind = vehicle
+                        .then(|| self.vehicle_subjects.get((w - VEHICLES) as usize))
+                        .flatten()
+                        .map_or(TargetKind::Person, |v| v.kind);
                     n.foe_body = vehicle
                         .then(|| self.vehicle_subjects.get((w - VEHICLES) as usize))
                         .flatten()
@@ -10214,11 +10236,12 @@ impl People {
             }
             // Ordered at something: before her or another he sees only if
             // the order outranks them ([`crate::orders`]).
-            if let Some((to, first)) = n.sent_at
+            if let Some((to, first, kind)) = n.sent_at
                 && (first || n.slot.who.is_none())
             {
                 n.slot.clear();
                 n.foe_at = Some(to);
+                n.foe_kind = kind;
                 n.foe_reach = None;
                 n.foe_armour = None;
                 n.foe_body = None;
@@ -11211,6 +11234,10 @@ impl People {
         for (i, npc) in self.npcs.iter_mut().enumerate() {
             npc.smart = self.smarter;
             npc.target_armour = npc.foe_armour.unwrap_or(self.target_armour).max(1);
+            npc.target_kind = match npc.foe_at {
+                Some(_) => npc.foe_kind,
+                None => self.her_kind,
+            };
             // What his target is and what it takes of his weapons: a
             // vehicle's own `ObjectHint` and row; a person's, `human`'s
             // with his own row; hers, `human`'s with the armour of what
@@ -12229,11 +12256,11 @@ impl People {
         Some(((off + PI).rem_euclid(TAU) - PI).abs())
     }
 
-    /// An order has them go for what is at `to`, `first` if before a foe
-    /// they see.
-    pub fn send_at(&mut self, entity: u32, to: Vec3, first: bool) {
+    /// An order has them go for the `kind` of target at `to`, `first` if
+    /// before a foe they see.
+    pub fn send_at(&mut self, entity: u32, to: Vec3, first: bool, kind: TargetKind) {
         if let Some(n) = self.one_mut(entity) {
-            n.sent_at = Some((to, first));
+            n.sent_at = Some((to, first, kind));
         }
     }
 
@@ -18039,6 +18066,7 @@ pub(crate) mod tests {
             hint: VEHICLE_HINT,
             speed: 0.0,
             row: None,
+            kind: TargetKind::Car,
         };
         people.vehicle_subjects = vec![van(7, 30.0), van(8, 60.0)];
         let settle = |p: &mut People| {
@@ -18079,6 +18107,7 @@ pub(crate) mod tests {
             hint: VEHICLE_HINT,
             speed: 0.0,
             row: None,
+            kind: TargetKind::Car,
         };
         people.vehicle_subjects = vec![truck(150.0, 100.0)];
         people.war(&physics, None, 0.25);
@@ -18126,6 +18155,7 @@ pub(crate) mod tests {
                 hint: VEHICLE_HINT,
                 speed: 0.0,
                 row: None,
+                kind: TargetKind::Car,
             }];
             people.war(&physics, None, 0.25);
             people.npcs[0].foe_at.expect("he goes for one").z
@@ -18525,6 +18555,7 @@ pub(crate) mod tests {
             hint: VEHICLE_HINT,
             speed: 0.0,
             row: None,
+            kind: TargetKind::Car,
         }];
         people.war(&physics, None, 0.25);
         assert_eq!(
@@ -18573,6 +18604,7 @@ pub(crate) mod tests {
             hint: VEHICLE_HINT,
             speed: 0.0,
             row: None,
+            kind: TargetKind::Car,
         }];
         people.war(&physics, None, 0.25);
         let z = people.npcs[0].foe_at.expect("he goes for one").z;
@@ -18709,6 +18741,71 @@ pub(crate) mod tests {
             hid.throws = None;
         }
         assert!(throws(&mut hid, &wall, her, &mut rng).is_empty());
+    }
+
+    // The gate asks what his target is (0x822C6B78): another army's tank,
+    // helicopter or boat gets none of his grenades, its car does; nor does
+    // one the scripts send him at.
+    #[test]
+    fn a_soldier_throws_at_another_armys_car_and_at_no_tank() {
+        let dt = 1.0 / 60.0;
+        let throws = |kind: TargetKind, sent: bool| {
+            let mut physics = ground();
+            let mut people = People::default();
+            // Not on the wall clock: on a loaded machine his turn could wait.
+            people.budget.budget = f32::INFINITY;
+            let post = Brain::Post { facing: 0.0 };
+            // Six: one who lies down to fight throws none.
+            for k in 0..6 {
+                let at = Vec3::new(k as f32 * 2.0 - 5.0, 1.0, 0.0);
+                let mut n = Npc::new(0, &rig(), at, 0.0, post.clone(), Some(k + 1));
+                n.ai.pursue_speed = 0.0;
+                n.ai.combat_speed = 0.0;
+                n.faction = Some("Vza");
+                n.gun = Some(rifle());
+                n.landed = true;
+                n.spawn = Some(42 + k);
+                people.npcs.push(n);
+            }
+            people.set_relations([(("Vza", "All"), -80.0)].into_iter().collect());
+            let at = Vec3::new(0.0, 1.0, 20.0);
+            if sent {
+                for k in 0..6 {
+                    people.send_at(42 + k, at, true, kind);
+                }
+            } else {
+                people.vehicle_subjects = vec![VehicleSubject {
+                    faction: "All",
+                    judged_by: None,
+                    at,
+                    visibility: 300.0,
+                    armour: 1,
+                    threat: m2_engine::ai_target::VEHICLE_THREAT,
+                    priority: false,
+                    vehicle: None,
+                    hint: VEHICLE_HINT,
+                    speed: 0.0,
+                    row: None,
+                    kind,
+                }];
+            }
+            let mut thrown = 0;
+            for _ in 0..60 * 15 {
+                people.update(&mut physics, &[], Vec3::ZERO, None, dt);
+                let throws = people.npcs.iter_mut().filter_map(|n| n.throws.take());
+                thrown += throws.count();
+            }
+            let all = people.npcs.iter().all(|n| n.foe_at.is_some());
+            assert!(all, "{kind:?}: they go for it");
+            thrown > 0
+        };
+        for sent in [false, true] {
+            assert!(throws(TargetKind::Car, sent), "sent {sent}");
+            for kind in [TargetKind::Tank, TargetKind::Helicopter, TargetKind::Boat] {
+                assert!(!throws(kind, sent), "{kind:?}, sent {sent}");
+            }
+        }
+        assert!(throws(TargetKind::Person, true));
     }
 
     // One pause for all soldiers (0x83134260): the one whose throw starts
