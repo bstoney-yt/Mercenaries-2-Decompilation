@@ -153,6 +153,7 @@ pub fn bomb_blast(templates: &Templates) -> Option<Blast> {
         key: None,
         detail: 0,
         arc: 0.0,
+        parts: None,
     })
 }
 

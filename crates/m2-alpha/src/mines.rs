@@ -57,6 +57,7 @@ pub fn blast_of(db: &m2_engine::Templates, id: u32) -> Option<Blast> {
         key: (e.kind != 0).then_some(e.kind),
         detail: 0,
         arc: 0.0,
+        parts: None,
     })
 }
 

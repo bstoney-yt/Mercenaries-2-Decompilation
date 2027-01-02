@@ -665,6 +665,7 @@ impl Game {
                     key: (e.kind != 0).then_some(e.kind),
                     detail: 0,
                     arc: 0.0,
+                    parts: None,
                 })
             };
             combat.wreck_blasts = db
