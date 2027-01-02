@@ -22,6 +22,8 @@ use crate::route::{Mover, Route};
 use crate::support::{Aim, Entry, GPS_BEACON_SET, PDA_CLOSE, PDA_OPEN, Phase};
 use crate::winch_lift::{Lift, Shape};
 
+mod cover;
+
 /// How fast she turns the camera, radians a second (a quick hand on the
 /// mouse).
 const TURN: f32 = 5.0;
@@ -894,6 +896,9 @@ enum Goal {
     /// Take the action the scripts offer on their object `target` (a
     /// verified HVT's body), standing at `at`, offered within `reach`.
     Use { target: u32, at: Vec3, reach: f32 },
+    /// Out of sight at this spot till she has healed, badly hurt and under
+    /// fire ([`cover`]).
+    Cover(Vec3),
 }
 
 /// [`Autoplay::throw_plan`]: for (outpost, last call), the stand and
@@ -1019,6 +1024,7 @@ impl Goal {
             (Goal::Deliver(a), Goal::Deliver(b)) => a == b,
             (Goal::GetOut, Goal::GetOut) | (Goal::Hold, Goal::Hold) => true,
             (Goal::Use { target: a, .. }, Goal::Use { target: b, .. }) => a == b,
+            (Goal::Cover(a), Goal::Cover(b)) => a == b,
             _ => false,
         }
     }
@@ -1643,6 +1649,8 @@ pub struct Autoplay {
     /// How far the reused slots are read
     /// ([`crate::scene::Scene::reused_since`]).
     reused_seen: usize,
+    /// Her health as she minds it, and her hiding ([`cover`]).
+    health: cover::Health,
 }
 
 impl Autoplay {
@@ -1988,6 +1996,7 @@ impl Autoplay {
             }
             return Intent::default();
         }
+        self.mind_health(game);
         let chosen = self
             .choose(game, marks)
             .map(|c| self.by_hq_exit(game.focus(), c))
@@ -2542,6 +2551,7 @@ impl Autoplay {
                 }
             }
             Some(Goal::Hold) => Intent::default(),
+            Some(Goal::Cover(spot)) => self.hide_at(game, spot, dt),
             Some(Goal::GetOut) => match game.scene.player.as_ref().and_then(|p| p.driving) {
                 Some(i) => {
                     let speed = vehicle_state(game, i).map_or(0.0, |s| s.1);
@@ -2751,6 +2761,30 @@ impl Autoplay {
         self.not_coming.clear();
     }
 
+    /// Whether she, at `here`, wants pickup `p` ([`wanted`]), can get to it
+    /// and hasn't given up on it.
+    fn can_take(&self, game: &Game, here: Vec3, p: &crate::flights::Pickup) -> bool {
+        let none = Templates::default();
+        let world = game.scene.world.as_ref();
+        let templates = world.map_or(&none, |w| &w.index.template_db);
+        let swimming = (game.scene.player.as_ref()).is_some_and(|p| p.swimming());
+        // Nor what lies out of her depth: she can't fight swimming
+        // (OilCon002 round 17 swam 1100 s by the first post after a dead
+        // soldier's rifle in the harbour).
+        let sunk = world.is_some_and(|w| {
+            w.physics
+                .water_at(p.at.x, p.at.z)
+                .is_some_and(|s| s - p.at.y > crate::player::SWIM_START)
+        });
+        !sunk
+            && !(swimming && over_a_swimmer(here, p.at))
+            && !self.left_lying.contains(&p.key())
+            && wanted(templates, &game.combat, p)
+            // Nor what lies under the ground (PmcCon004 on 66b0def7: a
+            // pickup 29 m down, and her hop to it put her under the world).
+            && !world.is_some_and(|w| buried(&w.physics, p.at))
+    }
+
     /// The goal chosen (`chosen`), put off while [`bounds_to_come`].
     fn once_bounded(&self, game: &Game, chosen: (Goal, String)) -> (Goal, String) {
         let on_foot = (game.scene.player.as_ref()).is_some_and(|p| p.driving.is_none());
@@ -2841,6 +2875,10 @@ impl Autoplay {
                     game.scene.vehicles[i].spec.label
                 ),
             ));
+        }
+        // Badly hurt and under fire: out of sight before anything else.
+        if let Some(chosen) = self.hiding(game, game.focus()) {
+            return Some(chosen);
         }
         // Her weapons put away by the scripts and a strike to call (the
         // airstrike challenge, PmcCon018: weapons off, two practice laser
@@ -3221,7 +3259,6 @@ impl Autoplay {
             && game.combat.launcher_rounds.is_none_or(|r| r.total() == 0)
             && live.iter().any(|m| m.kind == "destroy");
         let rifle_out = game.combat.rifle_rounds.total() == 0;
-        let swimming = p.swimming();
         if driving.is_none()
             && let Some((from, d)) = game
                 .scene
@@ -3254,27 +3291,8 @@ impl Autoplay {
                     } else {
                         OPEN_NEAR
                     };
-                    // Nor what lies out of her depth: she can't fight
-                    // swimming (OilCon002 round 17 swam 1100 s by the first
-                    // post after a dead soldier's rifle in the harbour).
-                    let sunk = game.scene.world.as_ref().is_some_and(|w| {
-                        w.physics
-                            .water_at(p.at.x, p.at.z)
-                            .is_some_and(|s| s - p.at.y > crate::player::SWIM_START)
-                    });
                     (restock || (!hurry && !game.placed.is_pickup(p.from) && d < reach))
-                        && !sunk
-                        && !(swimming && over_a_swimmer(here, p.at))
-                        && !self.left_lying.contains(&p.key())
-                        && wanted(templates, &game.combat, p)
-                        // Nor what lies under the ground (PmcCon004 on
-                        // 66b0def7: a pickup 29 m down, and her hop to it
-                        // put her under the world).
-                        && !game
-                            .scene
-                            .world
-                            .as_ref()
-                            .is_some_and(|w| buried(&w.physics, p.at))
+                        && self.can_take(game, here, p)
                 })
                 .map(|p| (p.key(), p.at.distance(here)))
                 .min_by(|a, b| {
@@ -10702,6 +10720,242 @@ mod tests {
             game.scene.flights.leave(p);
         }
         game
+    }
+
+    /// Flat ground with her on foot at its middle and a soldier on to her
+    /// 20 m north with nothing between them; with `wall`, one 8 m wide and
+    /// 3 m high to the side of his line to her.
+    fn under_fire(wall: bool) -> (Game, Autoplay) {
+        use m2_engine::CollisionShape;
+        const GROUND: f32 = WATERLINE + 1.0;
+        let mut game = on_foot_among(vec![]);
+        let mut world = m2_engine::World::by_hand(m2_engine::WorldIndex::default()).unwrap();
+        let mut put = |key, half: Vec3, at: Vec3| {
+            let shape = CollisionShape::cuboid(half);
+            let at = at + Vec3::Y * GROUND;
+            world.physics.add_static(key, &shape, at, Quat::IDENTITY);
+        };
+        put(
+            StaticKey::Cell(1),
+            Vec3::new(200.0, 5.0, 200.0),
+            Vec3::Y * -5.0,
+        );
+        if wall {
+            put(
+                StaticKey::Cell(2),
+                Vec3::new(4.0, 1.5, 0.25),
+                Vec3::new(8.0, 1.5, 4.0),
+            );
+        }
+        world.physics.step(1.0 / 60.0);
+        game.scene.world = Some(world);
+        stand_at(&mut game, Vec3::Y * GROUND);
+        let mut n = crate::npc::Npc::new(
+            0,
+            &crate::npc::tests::rig(),
+            Vec3::new(0.0, GROUND, 20.0),
+            std::f32::consts::PI,
+            crate::npc::Brain::Post { facing: 0.0 },
+            Some(7),
+        );
+        (n.soldier, n.alert) = (true, true);
+        game.scene.people.npcs.push(n);
+        game.combat.hp = game.combat.max_hp;
+        (game, Autoplay::default())
+    }
+
+    /// A step of a tenth of a second, and where she hides after it.
+    fn hides(game: &mut Game, auto: &mut Autoplay) -> Option<Vec3> {
+        auto.step(game, &[], &[], &[], 0.1);
+        match auto.goal {
+            Some(Goal::Cover(spot)) => Some(spot),
+            _ => None,
+        }
+    }
+
+    /// Whether the soldier of [`under_fire`] sees her head at `at`.
+    fn he_sees(game: &Game, at: Vec3) -> bool {
+        let physics = &game.scene.world.as_ref().unwrap().physics;
+        game.scene.people.npcs[0].sees(physics, at + Vec3::Y * 1.6, true)
+    }
+
+    /// Badly hurt with a soldier firing at her she goes for cover, not for
+    /// him; less hurt, or with nobody on to her, she goes on as before. Bot
+    /// behaviour, not the game's.
+    #[test]
+    fn badly_hurt_under_fire_she_goes_for_cover() {
+        let (mut game, mut auto) = under_fire(true);
+        game.combat.hp = 50.0;
+        assert_eq!(hides(&mut game, &mut auto), None);
+        assert_eq!(auto.goal, Some(Goal::Shoot(0)));
+        game.combat.hp = 20.0;
+        let here = game.focus();
+        assert!(he_sees(&game, here));
+        let spot = hides(&mut game, &mut auto).expect("cover");
+        assert!(!he_sees(&game, spot), "{spot} is in his sight");
+        let intent = auto.step(&mut game, &[], &[], &[], 0.1);
+        assert!(intent.sprint && intent.movement != Vec2::ZERO);
+        assert!(!intent.trigger.fire && !intent.trigger.aim);
+        // Nobody on to her: nothing to hide from.
+        let (mut game, mut auto) = under_fire(true);
+        game.scene.people.npcs[0].alert = false;
+        game.combat.hp = 20.0;
+        assert_eq!(hides(&mut game, &mut auto), None);
+    }
+
+    /// Healed in her cover she goes back to what she was at.
+    #[test]
+    fn healed_she_comes_back_to_her_target() {
+        let (mut game, mut auto) = under_fire(true);
+        game.combat.hp = 20.0;
+        let spot = hides(&mut game, &mut auto).expect("cover");
+        stand_at(&mut game, spot);
+        // The healing as the game's: 7.5 s, then some 2 a second falling
+        // to 1 (`Combat::heal`, tested there).
+        for k in 0..600 {
+            let wait = k < 75;
+            let missing = game.combat.max_hp - game.combat.hp;
+            if !wait {
+                game.combat.hp += 0.00036 * missing * missing * 0.1;
+            }
+            let hurt = game.combat.hp < 0.6 * game.combat.max_hp;
+            let hid = hides(&mut game, &mut auto);
+            if !hurt {
+                assert_eq!(hid, None);
+                assert_eq!(auto.goal, Some(Goal::Shoot(0)));
+                return;
+            }
+            assert_eq!(hid, Some(spot), "{:.1} s", k as f32 * 0.1);
+            // Still, in cover: nothing to be seen of her.
+            let intent = auto.step(&mut game, &[], &[], &[], 0.0);
+            assert_eq!(intent.movement, Vec2::ZERO);
+        }
+        panic!("never healed: {}", game.combat.hp);
+    }
+
+    /// With no cover to be had she fights on and looks for it again; with
+    /// none of her health coming back she gives up hiding, and hides no more
+    /// till it rises; rising too slowly, she gives up after a while.
+    #[test]
+    fn with_no_cover_or_no_healing_she_does_not_freeze() {
+        // Open ground.
+        let (mut game, mut auto) = under_fire(false);
+        game.combat.hp = 20.0;
+        for _ in 0..600 {
+            assert_eq!(hides(&mut game, &mut auto), None);
+            assert_eq!(auto.goal, Some(Goal::Shoot(0)));
+        }
+        // How long she hides of 300 s, `rise` health coming back every 15 s,
+        // and the longest at a time.
+        let hid = |rise: f32| {
+            let (mut game, mut auto) = under_fire(true);
+            game.combat.hp = 5.0;
+            let (mut all, mut run, mut longest) = (0.0f32, 0.0f32, 0.0f32);
+            for k in 1..3000 {
+                if k % 150 == 0 {
+                    game.combat.hp += rise;
+                }
+                match hides(&mut game, &mut auto) {
+                    Some(spot) => {
+                        stand_at(&mut game, spot);
+                        (all, run) = (all + 0.1, run + 0.1);
+                    }
+                    None => {
+                        assert_eq!(auto.goal, Some(Goal::Shoot(0)));
+                        stand_at(&mut game, Vec3::Y * (WATERLINE + 1.0));
+                        run = 0.0;
+                    }
+                }
+                longest = longest.max(run);
+            }
+            (all, longest)
+        };
+        let (all, _) = hid(0.0);
+        assert!(all > 5.0 && all < 21.0, "{all}");
+        let (all, longest) = hid(1.0);
+        assert!(longest > 70.0 && longest < 76.0, "{longest}");
+        assert!(all < 240.0, "{all}");
+    }
+
+    /// Hit again while she hides, the wait for her healing (7.5 s from the
+    /// last hit) starts over, and so does the wait to give up on it: hit
+    /// 15 s in, she is still there when it comes. Hit again and again she
+    /// gives up after a while all the same.
+    #[test]
+    fn a_hit_while_hiding_starts_the_wait_for_healing_over() {
+        let (mut game, mut auto) = under_fire(true);
+        game.combat.hp = 20.0;
+        for k in 1..=300 {
+            match k {
+                150 => game.combat.hp -= 1.0,
+                230 => game.combat.hp += 2.0,
+                _ => {}
+            }
+            let spot = hides(&mut game, &mut auto);
+            let spot = spot.unwrap_or_else(|| panic!("gave up {:.1} s in", k as f32 * 0.1));
+            stand_at(&mut game, spot);
+        }
+        let (mut game, mut auto) = under_fire(true);
+        game.combat.hp = 30.0;
+        let gave_up = (1..=800).find(|k| {
+            if k % 50 == 0 {
+                game.combat.hp -= 1.0;
+            }
+            match hides(&mut game, &mut auto) {
+                Some(spot) => stand_at(&mut game, spot),
+                None => return true,
+            }
+            false
+        });
+        assert!(gave_up.is_some());
+    }
+
+    /// A spot she never gets to is left for another before she would hop,
+    /// and one he has come round to for one out of his sight.
+    #[test]
+    fn found_at_her_cover_she_moves_on() {
+        let (mut game, mut auto) = under_fire(true);
+        game.combat.hp = 20.0;
+        let spot = hides(&mut game, &mut auto).expect("cover");
+        // Held where she is.
+        let other = (0..120).find_map(|_| hides(&mut game, &mut auto).filter(|s| *s != spot));
+        assert!(other.is_some_and(|o| o.distance(spot) > 3.0), "{other:?}");
+        assert!(auto.hops.is_empty());
+        // There, and he comes round the wall.
+        let (mut game, mut auto) = under_fire(true);
+        game.combat.hp = 20.0;
+        let spot = hides(&mut game, &mut auto).expect("cover");
+        stand_at(&mut game, spot);
+        game.scene.people.npcs[0].character.position = spot + Vec3::new(0.0, 0.0, -15.0);
+        assert!(he_sees(&game, spot));
+        let other = (0..15).find_map(|_| hides(&mut game, &mut auto).filter(|s| *s != spot));
+        let other = other.expect("another spot");
+        assert!(!he_sees(&game, other), "{other} is in his sight");
+    }
+
+    /// Hiding she still fetches a health pickup close by, but not past the
+    /// one she hides from.
+    #[test]
+    fn hiding_she_fetches_health_close_by() {
+        for (z, fetched) in [(-8.0, true), (18.0, false)] {
+            let (mut game, mut auto) = under_fire(true);
+            game.combat.hp = 20.0;
+            game.scene.flights.leave(crate::flights::Pickup {
+                from: 7,
+                what: crate::flights::Leaves {
+                    template: 0x8000_0011,
+                    reach: 1.0,
+                    health: 25.0,
+                    ..Default::default()
+                },
+                at: Vec3::new(0.0, WATERLINE + 1.0, z),
+                yaw: 0.0,
+            });
+            let hid = hides(&mut game, &mut auto).is_some();
+            assert!(auto.health.hide.is_some());
+            assert_eq!(hid, !fetched);
+            assert_eq!(matches!(auto.goal, Some(Goal::Take(_))), fetched);
+        }
     }
 
     /// A vehicle parked at the origin.
