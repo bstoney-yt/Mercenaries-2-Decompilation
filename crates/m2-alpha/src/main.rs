@@ -63,6 +63,7 @@ mod binoculars;
 mod blip;
 mod boarding;
 mod breakables;
+mod bullet_mark_check;
 mod cache;
 mod camera;
 mod camera_check;
@@ -93,6 +94,7 @@ mod fence_sight_check;
 mod flicker;
 mod flights;
 mod flow;
+mod flyby_sound_check;
 mod frametimes;
 mod game;
 mod game_icon;
@@ -434,6 +436,9 @@ struct Options {
     /// `--coupled-guns-check`: how many rounds real vehicles' coupled guns
     /// and pods fire at a shot and a second ([`coupled_guns_check`]).
     coupled_guns_check: bool,
+    /// `--starter-talk-check`: the HQ's starter through a talk and back to
+    /// her seat ([`mission::starter_check`]).
+    starter_talk_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -726,6 +731,9 @@ struct Options {
     spawn_fade_check: bool,
     /// `--walk-check`: steps lost with the stick held ([`walk_check`]).
     walk_check: bool,
+    /// `--bullet-mark-check`: her rifle's round marks a wall
+    /// ([`bullet_mark_check`]).
+    bullet_mark_check: bool,
     /// `--jump-fire-check` ([`jump_fire_check`]).
     jump_fire_check: bool,
     /// `--knock-nearest <s>` with `--screenshot` on foot: that many
@@ -923,6 +931,9 @@ struct Options {
     /// then a helicopter set down on the sea, each held past its
     /// `Buoyancy` delay; PASS when each sinks and she is put out.
     sink_check: bool,
+    /// `--radio-song-check`: a radio in reach plays over each state of the
+    /// score the game's scripts allow ([`mission::radio_song_check`]).
+    radio_song_check: bool,
     /// `--walk-over-check`: pickups walked over ([`walk_over_check`]).
     walk_over_check: bool,
     /// `--used-spawner-check`: a spawner that sends once has its vehicle
@@ -950,6 +961,9 @@ struct Options {
     /// `--object-sound-check`: her C4 put down in the mission, its
     /// object-attached beep logged ([`mission::ObjectSoundCheck`]).
     object_sound_check: bool,
+    /// `--flyby-sound-check`: planes flown over her, by whether their sound
+    /// lasts as long as they do ([`flyby_sound_check`]).
+    flyby_sound_check: bool,
     /// `--credits-check`: in the mission, the scripts' end credits started
     /// and followed to the front end ([`mission::CreditsCheck`]).
     credits_check: bool,
@@ -1317,6 +1331,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--vehicle-sounds-check" => o.vehicle_sounds_check = true,
             "--gunner-wander-check" => o.gunner_wander_check = true,
             "--coupled-guns-check" => o.coupled_guns_check = true,
+            "--starter-talk-check" => o.starter_talk_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--papers-check" => o.papers_check = true,
@@ -1458,6 +1473,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 );
             }
             "--camera-check" => o.camera_check = Some(value()?),
+            "--radio-song-check" => o.radio_song_check = true,
             "--seated" => o.seated = true,
             "--board" => o.board = true,
             // Needs no `--drive`: it runs where `--board` does.
@@ -1531,6 +1547,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--roof-check" => {
                 o.roof_check = true;
+                o.drive = true;
+            }
+            "--flyby-sound-check" => {
+                o.flyby_sound_check = true;
                 o.drive = true;
             }
             "--slung-tank-check" => {
@@ -1818,6 +1838,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--passers-by-check" => o.passers_by_check = true,
             "--spawn-fade-check" => o.spawn_fade_check = true,
             "--walk-check" => o.walk_check = true,
+            "--bullet-mark-check" => o.bullet_mark_check = true,
             "--jump-fire-check" => o.jump_fire_check = true,
             "--walk-seconds" => o.walk_seconds = Some(value()?.parse()?),
             "--part-destroy-check" => {
@@ -2682,6 +2703,13 @@ fn run(
         let pass = beam_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
+    if options.radio_song_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--radio-song-check needs the game (--install)");
+        };
+        let pass = mission::radio_song_check::run(install);
+        errlog::exit(if pass { 0 } else { 1 });
+    }
     if options.round_check {
         let Some(install) = &install else {
             anyhow::bail!("--round-check needs the game (--install)");
@@ -2743,6 +2771,13 @@ fn run(
             anyhow::bail!("--coupled-guns-check needs the game (--install)");
         };
         let pass = coupled_guns_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.starter_talk_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--starter-talk-check needs the game (--install)");
+        };
+        let pass = mission::starter_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.fanfare_check {
@@ -4750,6 +4785,16 @@ fn screenshot_scene(
     } else if options.jump_fire_check && game.on_foot && game.scene.player.is_some() {
         let mut i = 0u32;
         jump_fire_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
+    } else if options.bullet_mark_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        bullet_mark_check::run(&mut game, tick, |game, intent| {
             game.step(intent, tick);
             i += 1;
             if i.is_multiple_of(30) {
@@ -10912,6 +10957,10 @@ fn drive_for_screenshot(
     }
     if options.roof_check {
         roof_check(game, tick);
+        return Ok(());
+    }
+    if options.flyby_sound_check {
+        flyby_sound_check::run(game, install, tick);
         return Ok(());
     }
     if options.slung_tank_check {
@@ -19053,7 +19102,8 @@ fn world_sounds(
             npc::Shout::Flee => sound::CIVILIANS,
         };
         // The kinds' priorities (table 0x831335C0) are not mapped: 0.
-        audio.shout(sets[i % sets.len()], at, ear, 0);
+        let who = game.scene.people.speaker(i);
+        audio.shout(sets[i % sets.len()], at, ear, 0, who);
     }
     audio.flush_barks(dt);
     for tag in audio.take_lines_ended() {

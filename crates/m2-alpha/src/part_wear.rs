@@ -57,7 +57,7 @@ pub struct Worn {
 
 /// The names a hit on a shape of `part` goes by: its part's node and those
 /// above it, or for a shape on no part the model's root.
-fn names(parts: &ModelParts, part: Option<usize>) -> Vec<u32> {
+pub fn names(parts: &ModelParts, part: Option<usize>) -> Vec<u32> {
     match part {
         Some(k) => parts.names_up(k),
         None => parts.node_name(0).into_iter().collect(),

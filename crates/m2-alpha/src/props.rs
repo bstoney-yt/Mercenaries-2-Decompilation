@@ -327,6 +327,10 @@ pub struct Props {
     /// How far any loaded model reaches from its origin, metres (its
     /// box's middle, and half its size beyond).
     widest: f32,
+    /// Tests: how many props [`maybe_within`](Self::maybe_within) has let
+    /// through to be looked up.
+    #[cfg(test)]
+    looked_up: std::cell::Cell<usize>,
     /// The templates whose objects are physics props (`_PropPhysics`), by
     /// id: those whose model has no body that moves come loose as one.
     pub physics_props: HashMap<u32, m2_engine::durability::PropPhysics>,
@@ -1284,8 +1288,8 @@ impl Props {
         self.make_body(physics, entity);
     }
 
-    /// Tests: `entity` shown at `at`, its model loaded (an empty one).
-    #[cfg(test)]
+    /// Tests and `--starter-talk-check`: `entity` shown at `at`, its model
+    /// loaded (an empty one).
     pub(crate) fn show_for_test(&mut self, entity: u32, at: Vec3) {
         let model = 0x7e57_0000 | entity;
         self.shown.insert(
@@ -1303,7 +1307,7 @@ impl Props {
         self.models.insert(
             model,
             Some(PropModel {
-                gpu: crate::npc::tests::empty_model(),
+                gpu: crate::npc::empty_model(),
                 collision: None,
                 wreck: None,
                 breakup: None,
@@ -1334,6 +1338,7 @@ impl Props {
         if let Some(Some(m)) = self.models.get_mut(&p.model) {
             m.gpu.bounds = bounds;
         }
+        self.note_reach(bounds);
     }
 
     /// Tests: `entity` shown at `at` as one of `template`, its model of
@@ -1359,6 +1364,8 @@ impl Props {
                 .unwrap_or_default();
             m.gpu.parts = Some(Arc::new(parts));
             m.gpu.part_states = Some(Arc::new(states));
+            let bounds = m.gpu.bounds;
+            self.note_reach(bounds);
         }
     }
 
@@ -1443,6 +1450,28 @@ impl Props {
         if let Some(Some(m)) = self.models.get_mut(&p.model) {
             m.gpu.state_fx = Arc::new(fx);
         }
+    }
+
+    /// Tests: from here on a blast looks up every prop, as before #1759.
+    #[cfg(test)]
+    pub(crate) fn look_up_all_for_test(&mut self) {
+        self.widest = f32::INFINITY;
+    }
+
+    /// Tests: how many props blasts have looked up.
+    #[cfg(test)]
+    pub(crate) fn looked_up_for_test(&self) -> usize {
+        self.looked_up.get()
+    }
+
+    /// Tests: part change `change` of `entity`, as its machines tell it.
+    #[cfg(test)]
+    pub(crate) fn change_part_for_test(
+        &mut self,
+        entity: u32,
+        change: m2_engine::part_runner::Change,
+    ) {
+        self.part_changes.push((entity, change));
     }
 
     /// Tests: `entity` taken down and put up again as it was placed, as
@@ -1959,12 +1988,27 @@ impl Props {
             .collect()
     }
 
+    /// Those shown that may have some of their model within `reach` metres
+    /// of `at`: near enough, by their place alone, for the widest model
+    /// loaded. A blast asks this of every prop up on the island, and few
+    /// are near it; the rest are passed over before anything of theirs is
+    /// looked up (#1759). The metre more is for rounding.
+    fn maybe_within(&self, at: Vec3, reach: f32) -> impl Iterator<Item = (&u32, &Prop)> {
+        let far = reach + self.widest + 1.0;
+        let near = self
+            .shown
+            .iter()
+            .filter(move |(_, p)| p.position.distance_squared(at) <= far * far);
+        #[cfg(test)]
+        let near = near.inspect(|_| self.looked_up.set(self.looked_up.get() + 1));
+        near
+    }
+
     /// Those standing whole with their models loaded that a blast at `at`
     /// reaching `reach` metres hits, the [`sturdy`](Self::sturdy) too, with
     /// how far each is from it ([`m2_engine::durability::blast_distance`]).
     pub fn reached(&self, at: Vec3, reach: f32) -> Vec<(u32, f32)> {
-        self.shown
-            .iter()
+        self.maybe_within(at, reach)
             .filter(|&(e, p)| {
                 !p.wrecked
                     && (!crate::destruct::adopted(*e) || self.parts_down.contains_key(e))
@@ -1990,8 +2034,7 @@ impl Props {
         reach: f32,
         strike: bool,
     ) -> Vec<(u32, f32)> {
-        self.shown
-            .iter()
+        self.maybe_within(at, reach)
             .filter(|&(&e, _)| match strike {
                 true => self.any_loose_mass(physics, e).is_some(),
                 false => self.loose_mass(physics, e).is_some(),
@@ -2133,7 +2176,9 @@ impl Props {
             }
         }
         if refused > 0 {
-            eprintln!("props: the disposer has no place for {refused} of the pieces: gone");
+            crate::spans::say!(
+                "props: the disposer has no place for {refused} of the pieces: gone"
+            );
         }
     }
 
@@ -2159,7 +2204,7 @@ impl Props {
     fn dispose_for(&mut self, physics: &mut Physics, pool: Pool, key: u32, seen: f32) -> Admit {
         let admit = self.disposer.admit(pool, key, self.clock, seen);
         if let Admit::Disposing(old) = admit {
-            eprintln!(
+            crate::spans::say!(
                 "props: the disposer takes {old:#x} away for {key:#x} ({} held)",
                 self.disposer.len()
             );
@@ -2504,7 +2549,7 @@ impl Props {
                 };
                 if let Some(pieces) = pieces {
                     match hit {
-                        Hit::Blast(blast, _) => eprintln!(
+                        Hit::Blast(blast, _) => crate::spans::say!(
                             "props: {entity:#x} ({:08x}) breaks apart into {} pieces, away from \
                              {:.1}, burning at {} points, intact walls {}",
                             p.model,
@@ -4110,6 +4155,15 @@ impl Props {
         near
     }
 
+    /// A model whose box is `(lo, hi)` came in: takes it into
+    /// [`widest`](Self::widest).
+    fn note_reach(&mut self, (lo, hi): (Vec3, Vec3)) {
+        let reach = ((lo + hi) * 0.5).length() + (hi - lo).length() * 0.5;
+        if reach.is_finite() {
+            self.widest = self.widest.max(reach);
+        }
+    }
+
     /// Uploads model `hash`, loaded (or not), and queues the props using it
     /// for their collision ([`BuildQueue`]).
     fn upload(
@@ -4134,11 +4188,7 @@ impl Props {
         materials.load_model_textures_at(backend, source, &cpu, level)?;
         let mut gpu = GpuModel::upload(backend, materials, &cpu)?;
         gpu.hold_texture_level(materials, level);
-        let (lo, hi) = gpu.bounds;
-        let reach = ((lo + hi) * 0.5).length() + (hi - lo).length() * 0.5;
-        if reach.is_finite() {
-            self.widest = self.widest.max(reach);
-        }
+        self.note_reach(gpu.bounds);
         let mut queued = Vec::new();
         if let Some(shape) = &cpu.collision {
             let mut through = Vec::new();
@@ -4600,7 +4650,7 @@ impl Props {
                 .map_or(key, |x| x.1);
             let kg = self.debris_masses.get(&made).copied();
             if sent.is_point(i) {
-                eprintln!(
+                crate::spans::say!(
                     "props: {e:#x}'s part (node {node}) goes off as a falling point at node {}",
                     at.unwrap_or(node)
                 );
@@ -4639,7 +4689,7 @@ impl Props {
                     (v + dv, w + dw)
                 });
             let id = physics.add_debris(&piece, start, velocity, spin);
-            eprintln!(
+            crate::spans::say!(
                 "props: {e:#x}'s part (node {node}) goes off as an object of its own at node {} \
                  ({:.0} kg, {})",
                 at.unwrap_or(node),
@@ -6121,6 +6171,30 @@ mod tests {
         assert_eq!(props.standing_near(Vec3::ZERO, 20.0), [2]);
     }
 
+    /// #1759: every blast looked up every prop on the island. Those too far
+    /// for any model to reach are passed over by their place, and what is
+    /// reached is the same, a long building's far end too.
+    #[test]
+    fn a_blast_looks_up_only_the_props_it_may_reach() {
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        for e in 1..=500 {
+            let at = Vec3::X * (200.0 + e as f32);
+            props.show_loose_for_test(&mut physics, e, at);
+        }
+        props.show_loose_for_test(&mut physics, 501, Vec3::X * 5.0);
+        // Placed 60 m off, its box to 10 m of the blast.
+        let long = (Vec3::new(0.0, -1.0, -1.0), Vec3::new(50.0, 1.0, 1.0));
+        props.show_box_for_test(502, Vec3::X * -60.0, 0, long);
+        let mut reached = props.reached(Vec3::ZERO, 20.0);
+        reached.sort_by_key(|r| r.0);
+        assert_eq!(reached.iter().map(|r| r.0).collect::<Vec<_>>(), [501, 502]);
+        assert_eq!(props.looked_up.get(), 2);
+        let loose = props.loose_near(&physics, Vec3::ZERO, 20.0, true);
+        assert_eq!(loose.iter().map(|l| l.0).collect::<Vec<_>>(), [501]);
+        assert_eq!(props.looked_up.get(), 4);
+    }
+
     #[test]
     fn a_blast_pushes_points_and_lasts_a_second() {
         let mut props = Props::default();
@@ -6295,9 +6369,15 @@ mod tests {
                 props.send_off(&mut physics);
                 first = Some(props.sent[&1][0].2);
             }
+            let wrote = crate::spans::WRITES.get();
             assert!(props.wreck(&mut physics, 1, Some(push)));
+            // Its line in one write (#1759).
+            assert_eq!(crate::spans::WRITES.get() - wrote, 1);
             props.due_sent = due;
+            let wrote = crate::spans::WRITES.get();
             props.send_off(&mut physics);
+            // The one part that goes off: its line in one write.
+            assert_eq!(crate::spans::WRITES.get() - wrote, 1);
             physics.step(1.0 / 60.0);
             let pieces = &props.broken[&1];
             assert_eq!(pieces.len(), 2);
@@ -6310,6 +6390,33 @@ mod tests {
             assert_eq!(sent, [3], "only what it has no piece of");
             assert_eq!(physics.debris_awake(), 3, "a body for each part");
         }
+    }
+
+    /// A part sent off that is too small for a body falls as a point, its
+    /// line logged in one write (#1759).
+    #[test]
+    fn a_small_part_sent_off_is_a_point_said_in_one_write() {
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        props.show_for_test(1, Vec3::ZERO);
+        let model = props.shown[&1].model;
+        let bit = LoosePiece::block(Some(1), Vec3::Y, Vec3::splat(0.01), 1.0);
+        let rest = vec![Mat4::IDENTITY; 2];
+        let bit = Loose::on_nodes(&[None, Some(0)], vec![bit], true, rest).unwrap();
+        let sent = m2_engine::SentOff::of_pieces(bit);
+        props
+            .models
+            .get_mut(&model)
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .sent_off = Some(Arc::new(sent));
+        props.due_sent = vec![(1, 1, None, 0xdeb)];
+        let wrote = crate::spans::WRITES.get();
+        props.send_off(&mut physics);
+        assert_eq!(props.points[&1].len(), 1);
+        assert!(!props.sent.contains_key(&1), "no body");
+        assert_eq!(crate::spans::WRITES.get() - wrote, 1);
     }
 
     /// What the jungle gate leaves in the 360 game (Xenia, 2026-12-17): of
@@ -6329,7 +6436,10 @@ mod tests {
                 (id, tonnes, 1.0)
             })
             .collect();
+        let wrote = crate::spans::WRITES.get();
         props.admit_pieces(&mut physics, &pieces);
+        // One line for all those with no place, in one write (#1759).
+        assert_eq!(crate::spans::WRITES.get() - wrote, 1);
         let stays: Vec<usize> = (pieces.iter().enumerate())
             .filter(|(_, p)| physics.debris_place(p.0).is_some())
             .map(|(k, _)| k)
@@ -6373,6 +6483,7 @@ mod tests {
         assert!(!props.admit_loose(&mut physics, 99), "refused for good");
         assert_eq!(props.disposer_pools().1, 1);
         // Hundreds of trees and others coming loose over many updates.
+        let wrote = crate::spans::WRITES.get();
         for round in 0..30u32 {
             for k in 0..20 {
                 let e = 1000 + round * 100 + k;
@@ -6387,7 +6498,10 @@ mod tests {
         assert_eq!(pools[0], 40, "the first pool its 40");
         // Those taken away are gone from the world.
         assert!(!props.shown.contains_key(&1), "the first tree went");
-        assert!(props.take_disposed().len() > 300);
+        let disposed = props.take_disposed().len();
+        assert!(disposed > 300);
+        // A line for each, each in one write (#1759).
+        assert_eq!(crate::spans::WRITES.get() - wrote, disposed);
     }
 
     /// What hibernation deletes (0x823FF5C0): a part sent off (spawned)

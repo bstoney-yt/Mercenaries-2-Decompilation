@@ -98,14 +98,14 @@ use and writes that name plus `.pws` (Inferred: the profile file names).
 | Damage, particle and sound tables | kinds 1-3 | read (`DamageTable`, `KeyTable`) |
 | Missing key | index 0 | index 0 |
 | Kind 4 | two floats per cell | not read |
-| Decal tables (5, 6) | five words per cell | not read |
+| Decal tables (5, 6) | five words per cell | the first word read (`decals.rs`); the effect and debris words not |
 | Key of a struck part | nearest node up the hierarchy with one | ported for `ModifierKey` (weapons.md) |
 | Missing `DamageKey` | 0xED057225 | 0 (`durability.rs`) |
 
 ## Port checklist
 
-1. Read the decal interaction tables (kinds 5 and 6) so impact debris
-   and decals can find their templates.
+1. Read the decal tables' debris words (kinds 5 and 6) so impact debris
+   can find its templates.
 2. Use 0xED057225 as the `DamageKey` of an object without one.
 3. Walk up the nodes for `ParticleKey` and `SoundKey` as for
    `ModifierKey`.

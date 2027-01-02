@@ -257,9 +257,9 @@ pub struct GameAudio {
     /// The rotors heard, by helicopter: a voice per loop.
     rotors: HashMap<u32, Vec<VoiceId>>,
     /// The strike aircraft in the air whose fly-past cue has been asked
-    /// for, by guid, and its voice (`None`: its set has no cue, or the
-    /// cue no sound).
-    flybys: HashMap<u32, Option<VoiceId>>,
+    /// for, by guid, and its voices: one a track of a mix that plays on (none:
+    /// its set has no cue, or the cue no sound).
+    flybys: HashMap<u32, Vec<VoiceId>>,
     /// Where [`Self::run_silent`] mixes to.
     silent_buffer: Vec<f32>,
     /// `Sound.LockListenerPosition`: the listener stays where it is.
@@ -1157,7 +1157,8 @@ const REMARK_GAP: f32 = 10.0;
 /// or a chatter line.
 #[derive(Clone, Debug)]
 enum Bark {
-    Set(u32, Vec3),
+    /// A stand-in shout: its voice set, where, and who gives it.
+    Set(u32, Vec3, String),
     Line(crate::npc::LinePost),
 }
 
@@ -2850,9 +2851,10 @@ impl GameAudio {
     /// A bark of voice set `set` said at `at` with `priority`, heard by
     /// her at `ear` only within the chatter radius (50 m): it joins the
     /// frame's list ([`GameAudio::flush_barks`]).
-    pub fn shout(&mut self, set: u32, at: Vec3, ear: Vec3, priority: u8) {
+    /// `who` gives it, for the log.
+    pub fn shout(&mut self, set: u32, at: Vec3, ear: Vec3, priority: u8, who: String) {
         self.chatter
-            .add(ear, at, None, priority, Bark::Set(set, at));
+            .add(ear, at, None, priority, Bark::Set(set, at, who));
     }
 
     /// A chatter line posted ([`crate::npc::LinePost`]), heard by her at
@@ -2876,7 +2878,13 @@ impl GameAudio {
         let talking = self.talkers.talking();
         for bark in self.chatter.flush(talking) {
             let played = match bark {
-                Bark::Set(set, at) => self.bark(set, Some(at)).then_some(None),
+                Bark::Set(set, at, who) => {
+                    let played = self.bark(set, Some(at));
+                    if played {
+                        eprintln!("chatter: {who} gives a stand-in shout of voice set {set:08x}");
+                    }
+                    played.then_some(None)
+                }
                 Bark::Line(post) => {
                     // The manager's pick, whether a voice then plays it
                     // or not (no voice banks loaded: an offscreen check).
@@ -5270,78 +5278,153 @@ impl GameAudio {
         }
     }
 
+    /// Starts fly-past cue `cue` of sound set `set`, read as `found`, at
+    /// `at` ([`flybys`](Self::flybys)): one that loops as its record has
+    /// it, a mix that plays on a voice a track.
+    fn start_flyby(&mut self, (cue, set): (u32, u32), found: &KeySounds, at: Vec3) -> Vec<VoiceId> {
+        // The row gives the cue's hash: no name to go by.
+        let loops = object_cue_loops(found, "").is_some();
+        let parts: Vec<(&KeySounds, f32, bool)> = match &found.layers {
+            Some(l) => l
+                .iter()
+                .map(|l| (&l.sounds, l.start, l.sounds.plays_on()))
+                .collect(),
+            None => vec![(found, 0.0, loops)],
+        };
+        let mut voices = Vec::new();
+        for (sounds, after, looping) in parts {
+            let pick = self.random();
+            let (gain, pitch) = sounds.started(self.random(), self.random());
+            let Some(buffer) = sounds.pick(pick).cloned() else {
+                continue;
+            };
+            let mut play = Play {
+                pitch,
+                looping,
+                ..Play::at(buffer, at).gain(gain)
+            };
+            if let Some(f) = sounds.falloff.or(found.falloff) {
+                play = play.falloff(f);
+            }
+            if loops && let Some(r) = sounds.record() {
+                play = play.as_recorded(r, self.random());
+            }
+            play.wait += after;
+            eprintln!(
+                "sound: fly-past, set {set:08x}, cue {cue:08x}: sound {:08x} ({:.2} s{}) at \
+                 {at:.0}, level {gain:.4}, rate {pitch:.4} (its record's ranges: {:?}), in over \
+                 {:.1} s, out over {:.1} s",
+                play.buffer.hash,
+                play.buffer.seconds(),
+                if looping { ", looped" } else { "" },
+                sounds.start,
+                play.ramps.0,
+                play.ramps.1
+            );
+            voices.push(self.out.with(|m| m.play(play)));
+        }
+        voices
+    }
+
+    /// Whether sound set `set` has a row for a fly-past
+    /// (`--flyby-sound-check`, as the next four).
+    pub fn has_flyby(&self, set: u32) -> bool {
+        (self.gun_cues)
+            .cue_of(set, m2_engine::spawn_sound::FLYBY_EVENT)
+            .is_some()
+    }
+
+    /// How many tracks of set `set`'s fly-past cue loop (0: it plays once,
+    /// [`object_cue_loops`]) and its longest sound, seconds: `None` while it is being read, `Some(None)`
+    /// for one with no sound.
+    pub fn flyby_cue(&mut self, set: u32) -> Option<Option<(usize, f32)>> {
+        self.keys_loaded();
+        let cue = (self.gun_cues).cue_of(set, m2_engine::spawn_sound::FLYBY_EVENT);
+        let Some(cue) = cue else {
+            return Some(None);
+        };
+        let Some(found) = self.keys.get(&cue) else {
+            if self.install.is_none() {
+                return Some(None);
+            }
+            self.ask_key(cue);
+            return None;
+        };
+        Some(found.as_ref().map(|k| {
+            let seconds = k.sounds.iter().map(|(s, _)| s.seconds());
+            let tracks = match &k.layers {
+                Some(l) => l.iter().filter(|l| l.sounds.plays_on()).count(),
+                None => usize::from(object_cue_loops(k, "").is_some()),
+            };
+            (tracks, seconds.fold(0.0, f32::max))
+        }))
+    }
+
+    /// The voices strike aircraft `guid` was given.
+    pub fn flyby_voices(&self, guid: u32) -> Vec<VoiceId> {
+        self.flybys.get(&guid).cloned().unwrap_or_default()
+    }
+
+    /// How many of `voices` are heard: with a wave, near enough and past
+    /// their wait.
+    pub fn heard_of(&self, voices: &[VoiceId]) -> usize {
+        (self.out).with(|m| voices.iter().filter(|&&v| m.is_heard(v)).count())
+    }
+
+    /// How many of `voices` are not over yet, heard or not.
+    pub fn playing_of(&self, voices: &[VoiceId]) -> usize {
+        (self.out).with(|m| voices.iter().filter(|&&v| m.is_playing(v)).count())
+    }
+
     /// Keeps the strike aircraft in the air (`flying`: each one's guid,
     /// where it is and its sound set) heard where they are: each plays
     /// the cue the `Sounds` table gives its set for a fly-past
-    /// ([`m2_engine::spawn_sound::FLYBY_EVENT`]) once, from when it is
-    /// first seen, and the sound stays on it. One gone from the list
-    /// falls silent, as an entity's sounds stop when it goes. A set with
-    /// no such row, or a cue nothing answers, is silent: nothing stands
-    /// in for it.
+    /// ([`m2_engine::spawn_sound::FLYBY_EVENT`]) from when it is first
+    /// seen, and the sound stays on it. A set with no such row, or a cue
+    /// nothing answers, is silent: nothing stands in for it.
     ///
-    /// The cue's own record gives its level and how far it carries. That
-    /// it plays once through (rather than looping) is inferred: the 360
-    /// starts it again at each leg of the flight, and the port's flights
-    /// have one leg.
+    /// From the 360 code: 0x82395258 starts the cue, kept on the plane as
+    /// an engine loop is, and the message says nothing of looping: the
+    /// cue's data does ([`object_cue_loops`]). As the plane goes its sounds
+    /// are let go (0x82403918 -> 0x82366C28), each over its record's ramp
+    /// out (0x828378E8). From the 360 data: the seven such cues found loop,
+    /// each a mix of one to three tracks whose records loop and ramp in and
+    /// out ([`Play::as_recorded`]). A cue whose data does not say it loops
+    /// plays once through.
+    ///
+    /// Not done: the tracks' levels by distance
+    /// (docs/fidelity/gaps/flyby-engine-sound.md).
     pub fn flybys(&mut self, flying: &[(u32, Vec3, u32)]) {
-        let gone: Vec<u32> = self
-            .flybys
-            .keys()
-            .filter(|g| !flying.iter().any(|f| f.0 == **g))
-            .copied()
-            .collect();
-        for guid in gone {
-            if let Some(Some(voice)) = self.flybys.remove(&guid) {
-                self.out.with(|m| m.stop(voice));
+        let out = &self.out;
+        self.flybys.retain(|guid, voices| {
+            let there = flying.iter().any(|f| f.0 == *guid);
+            if !there {
+                out.with(|m| voices.iter().for_each(|&v| m.let_go(v)));
             }
-        }
+            there
+        });
         for &(guid, at, set) in flying {
-            match self.flybys.get(&guid) {
-                Some(Some(voice)) => {
-                    let voice = *voice;
-                    self.out.with(|m| m.set_position(voice, at));
-                    continue;
-                }
-                Some(None) => continue,
-                None => {}
+            if let Some(voices) = self.flybys.get(&guid) {
+                (self.out).with(|m| voices.iter().for_each(|&v| m.set_position(v, at)));
+                continue;
             }
             let cue = self
                 .gun_cues
                 .cue_of(set, m2_engine::spawn_sound::FLYBY_EVENT);
             let Some(cue) = cue.filter(|_| set != 0) else {
                 eprintln!("sound: fly-past, set {set:08x}: no Sounds row, silent");
-                self.flybys.insert(guid, None);
+                self.flybys.insert(guid, Vec::new());
                 continue;
             };
             match self.keys.get(&cue) {
                 Some(Some(found)) => {
                     let found = found.clone();
-                    let pick = self.random();
-                    let (gain, pitch) = found.started(self.random(), self.random());
-                    let voice = found.pick(pick).cloned().map(|buffer| {
-                        eprintln!(
-                            "sound: fly-past, set {set:08x}, cue {cue:08x}: sound {:08x} \
-                             ({:.2} s) at {at:.0}, level {gain:.4}, rate {pitch:.4} (its \
-                             record's ranges: {:?})",
-                            buffer.hash,
-                            buffer.seconds(),
-                            found.start
-                        );
-                        let play = Play {
-                            pitch,
-                            ..Play::at(buffer, at).gain(gain)
-                        };
-                        let play = match found.falloff {
-                            Some(f) => play.falloff(f),
-                            None => play,
-                        };
-                        self.out.with(|m| m.play(play))
-                    });
-                    self.flybys.insert(guid, voice);
+                    let voices = self.start_flyby((cue, set), &found, at);
+                    self.flybys.insert(guid, voices);
                 }
                 Some(None) => {
                     eprintln!("sound: fly-past, cue {cue:08x}: nothing found for it, silent");
-                    self.flybys.insert(guid, None);
+                    self.flybys.insert(guid, Vec::new());
                 }
                 // Not read yet: asked for, and tried again next tick.
                 None => {
@@ -5575,7 +5658,7 @@ impl GameAudio {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     #[test]
     fn others_engines_hear_the_slide_brake_and_surface_too() {
@@ -5726,6 +5809,152 @@ mod tests {
             audio.object_sound(TOWER, cue, at, true);
             assert!(!audio.out.with(|m| m.is_playing(p.voices[0])));
         }
+    }
+
+    const PLANE: u32 = 0x7001;
+    pub(crate) const PLANES: u32 = 0x9557;
+
+    /// A silent audio whose set [`PLANES`] has a fly-past cue of a tenth of
+    /// a second, as `change` makes it.
+    pub(crate) fn audio_with_flyby(change: impl FnOnce(&mut KeySounds)) -> GameAudio {
+        const CUE: u32 = 0x1234_5678;
+        let mut audio = audio_with_key(CUE);
+        let event = m2_engine::spawn_sound::FLYBY_EVENT;
+        let any = m2_assets::animation_table::ANY;
+        audio.gun_cues = GunCues::from_rows([[PLANES, event, any, CUE]]);
+        let mut found = KeySounds::clone(audio.keys[&CUE].as_ref().unwrap());
+        change(&mut found);
+        audio.keys.insert(CUE, Some(Arc::new(found)));
+        audio
+    }
+
+    /// The record of a looping track that ramps over `envelope`, and the
+    /// memory of its one variant.
+    fn looping_record(envelope: Option<(f32, f32)>) -> m2_engine::audio::Variants {
+        use m2_assets::voice::{Record, StartDraw, Variation};
+        m2_engine::audio::Variants {
+            record: Record {
+                cue: 0,
+                volume: 1.0,
+                min_distance: 200.0,
+                max_distance: 600.0,
+                start: StartDraw::FLAT,
+                positional: true,
+                exponent: 1.0,
+                envelope,
+                wait: (0.0, 0.0),
+                loops: true,
+                variants: vec![(1, 0, 1.0)],
+                variation: Variation::Random,
+            },
+            sound: vec![Some(0)],
+            memory: Default::default(),
+        }
+    }
+
+    /// Makes `found` a mix that plays on, of tracks with these starts and
+    /// ramps.
+    pub(crate) fn looping_mix(found: &mut KeySounds, tracks: &[(f32, (f32, f32))]) {
+        let one = found.clone();
+        let layer = |&(start, ramps): &(f32, (f32, f32))| m2_engine::audio::Layer {
+            start,
+            looping: m2_assets::voice::TrackLoop::ONCE,
+            sounds: KeySounds {
+                variants: Some(looping_record(Some(ramps))),
+                ..one.clone()
+            },
+        };
+        found.looped = Some(true);
+        found.layers = Some(Arc::new(tracks.iter().map(layer).collect()));
+    }
+
+    /// The loudest of `seconds` of what `audio` plays.
+    fn loudest(audio: &GameAudio, seconds: f32) -> f32 {
+        let mut out = vec![0.0; (seconds * 48_000.0) as usize * 2];
+        audio.out.with(|m| m.mix(&mut out));
+        out.iter().fold(0.0, |a, b| a.max(b.abs()))
+    }
+
+    /// A fly-past cue its cue list says loops plays on past its sound's
+    /// length, on its plane, and stops when the plane is gone.
+    #[test]
+    fn a_looping_fly_past_plays_until_its_plane_is_gone() {
+        let mut audio = audio_with_flyby(|k| k.looped = Some(true));
+        for x in 0..10 {
+            audio.flybys(&[(PLANE, Vec3::new(x as f32, 0.0, 1.0), PLANES)]);
+            assert!(loudest(&audio, 0.1) > 0.0, "silent at step {x}");
+            assert_eq!(audio.out.with(|m| m.voice_count()), 1);
+        }
+        audio.flybys(&[]);
+        assert_eq!(audio.out.with(|m| m.voice_count()), 0);
+    }
+
+    /// One its cue list says plays once does so, and is not started again
+    /// while its plane flies on.
+    #[test]
+    fn a_fly_past_of_one_shot_plays_once() {
+        let mut audio = audio_with_flyby(|k| k.looped = Some(false));
+        let flying = [(PLANE, Vec3::Z, PLANES)];
+        audio.flybys(&flying);
+        assert!(loudest(&audio, 0.05) > 0.0);
+        loudest(&audio, 0.1);
+        for _ in 0..3 {
+            audio.flybys(&flying);
+            assert_eq!(loudest(&audio, 0.1), 0.0);
+        }
+    }
+
+    /// A mix that plays on sounds a voice a track, each ramping in and,
+    /// once its plane is gone, out as its own record says.
+    #[test]
+    fn a_fly_past_ramps_in_and_out_as_its_records_say() {
+        let mut audio =
+            audio_with_flyby(|k| looping_mix(k, &[(0.0, (0.4, 0.6)), (0.0, (0.6, 1.0))]));
+        audio.flybys(&[(PLANE, Vec3::Z, PLANES)]);
+        let voices = audio.flyby_voices(PLANE);
+        assert_eq!(voices.len(), 2);
+        let first = loudest(&audio, 0.05);
+        loudest(&audio, 0.6);
+        let full = loudest(&audio, 0.05);
+        assert!(first > 0.0 && first < full * 0.5, "{first} of {full}");
+        audio.flybys(&[]);
+        assert_eq!(audio.playing_of(&voices), 2);
+        loudest(&audio, 0.55);
+        let fading = loudest(&audio, 0.1);
+        assert!(fading > 0.0 && fading < full * 0.5, "{fading} of {full}");
+        assert_eq!(audio.playing_of(&voices), 1);
+        loudest(&audio, 0.4);
+        assert_eq!(audio.playing_of(&voices), 0);
+    }
+
+    /// A track that starts later in the mix is silent until then, and loops
+    /// from there on.
+    #[test]
+    fn a_fly_pasts_later_track_waits_for_its_start() {
+        let none = (0.0, 0.0);
+        let mut audio = audio_with_flyby(|k| looping_mix(k, &[(0.0, none), (0.5, none)]));
+        audio.flybys(&[(PLANE, Vec3::Z, PLANES)]);
+        let voices = audio.flyby_voices(PLANE);
+        let one = loudest(&audio, 0.4);
+        assert_eq!(audio.heard_of(&voices), 1);
+        loudest(&audio, 0.2);
+        let both = loudest(&audio, 0.1);
+        assert_eq!(audio.heard_of(&voices), 2);
+        assert!(one > 0.0 && both > one * 1.5, "{one}, then {both}");
+    }
+
+    /// A looping one too far off to be heard as its plane sets out is heard
+    /// as it comes near. Played once, it was refused as too faint.
+    #[test]
+    fn a_fly_past_begun_out_of_earshot_is_heard_on_coming_near() {
+        let mut audio = audio_with_flyby(|k| {
+            k.falloff = m2_engine::audio::Falloff::of_record(200.0, 600.0, 1.0);
+            k.looped = Some(true);
+        });
+        audio.flybys(&[(PLANE, Vec3::Z * 900.0, PLANES)]);
+        assert_eq!(loudest(&audio, 0.3), 0.0);
+        audio.flybys(&[(PLANE, Vec3::Z * 100.0, PLANES)]);
+        assert!(loudest(&audio, 0.1) > 0.0);
     }
 
     /// A mix that plays on sounds a voice a track, all stopped together.

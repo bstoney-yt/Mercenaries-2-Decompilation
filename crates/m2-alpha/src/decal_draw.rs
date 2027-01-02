@@ -202,6 +202,7 @@ mod tests {
     fn the_buffer_is_the_360s_and_keeps_the_newest_by_texture() {
         assert_eq!(CAPACITY, 5485);
         let decal = |n: usize, texture: u32, a: f32| Decal {
+            on: None,
             texture,
             vertices: vec![
                 DecalVertex {

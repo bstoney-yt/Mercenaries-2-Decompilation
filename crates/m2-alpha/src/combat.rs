@@ -2231,6 +2231,9 @@ pub struct Strike {
     pub kind: u32,
     /// Whether to her account: not a soldier's or a crew's.
     pub hers: bool,
+    /// The way a round flew (unit), which leaves its mark there
+    /// ([`m2_engine::decals`]); none for a blow.
+    pub flew: Option<Vec3>,
 }
 
 /// A round with no blast striking something ([`Combat::round_strikes`]):
@@ -3214,7 +3217,7 @@ pub struct Combat {
     /// The game's damage table: what each kind of round and blast does to
     /// people and vehicles.
     pub damage_table: Option<DamageTable>,
-    /// The decal manager's decals cut into the world
+    /// The decals cut into the world: rounds' marks and window spawners'
     /// ([`m2_engine::decals`]; made in [`crate::game`]'s `hit_world`).
     pub decals: m2_engine::decals::Decals,
     /// Started window spawners' decals to cut: spawn place, rotation and
@@ -3428,6 +3431,8 @@ pub struct Combat {
     /// Hurts since [`take_hurts`](Self::take_hurts): damage and where
     /// from, for the HUD.
     hurts: Vec<(f32, Option<Vec3>)>,
+    /// How many hits did her nothing, by why ([`Self::spared_line`]).
+    spared: crate::HashMap<&'static str, u32>,
     /// The emplaced gun she mans, if any ([`crate::placed`]): fire fires
     /// it, and nothing she carries.
     pub manned: Option<Manned>,
@@ -3901,6 +3906,7 @@ impl Default for Combat {
             impact_kinds: std::collections::BTreeMap::new(),
             tally: Tally::default(),
             hurts: Vec::new(),
+            spared: crate::HashMap::default(),
             hurt_by_her: Default::default(),
             blame: Blame::Hers,
             others_strike: false,
@@ -6544,6 +6550,7 @@ impl Combat {
                 round: damage,
                 kind: round_kind(ammo.key),
                 hers: true,
+                flew: Some(aim),
             });
         }
         if let Some((d, Some(j))) = hit
@@ -7147,6 +7154,7 @@ impl Combat {
                     round,
                     kind: round_kind(gun.and_then(|g| g.damage_key)),
                     hers: false,
+                    flew: Some(dir),
                 });
             }
         }
@@ -8091,6 +8099,22 @@ impl Combat {
         self.hurt_player_as(f, damage, Some(from), true)
     }
 
+    /// The log's line for a hit that did her nothing, because of `why`:
+    /// the first, then each time their number has doubled.
+    fn spared_line(
+        &mut self,
+        why: &'static str,
+        damage: f32,
+        from: Option<Vec3>,
+    ) -> Option<String> {
+        let n = self.spared.entry(why).or_insert(0);
+        *n += 1;
+        let from = from.map_or("nowhere".to_owned(), |p| format!("{p:.1}"));
+        n.is_power_of_two().then(|| {
+            format!("combat: a hit of {damage:.1} from {from} does her nothing: {why} ({n} so far)")
+        })
+    }
+
     fn hurt_player_as(
         &mut self,
         f: &mut Field<'_>,
@@ -8098,12 +8122,21 @@ impl Combat {
         from: Option<Vec3>,
         crushed: bool,
     ) -> f32 {
-        if self.down > 0.0 || self.untouchable() {
-            return 0.0;
-        }
         // Riding, only a crusher or a `bIsPlayerVulnerable` seat lets a hit
         // through (0x822889F8).
-        if !crushed && self.seat_shields_her(f) {
+        let spared = if self.down > 0.0 {
+            Some("she is down")
+        } else if self.untouchable() {
+            Some("the scripts hold her invincible")
+        } else if !crushed && self.seat_shields_her(f) {
+            Some("her seat shields her")
+        } else {
+            None
+        };
+        if let Some(why) = spared {
+            if let Some(line) = self.spared_line(why, damage, from) {
+                eprintln!("{line}");
+            }
             return 0.0;
         }
         let damage = self.survival_damage(damage, from.is_some(), crushed);
@@ -10476,6 +10509,7 @@ impl Combat {
                     round: damage,
                     kind: round_kind(key),
                     hers: !army,
+                    flew: Some(dir),
                 });
             }
         }
@@ -10570,6 +10604,7 @@ impl Combat {
             round: damage,
             kind: key.unwrap_or(0),
             hers: !army,
+            flew: Some(dir),
         });
     }
 
@@ -10895,6 +10930,7 @@ impl Combat {
                 round: MELEE_ROUND,
                 kind: m2_assets::name_hash("MeleeBash"),
                 hers: true,
+                flew: None,
             });
         }
     }
@@ -10951,6 +10987,7 @@ impl Combat {
             round: self.rifle.damage,
             kind: round_kind(self.rifle.ammo.and_then(|a| a.key)),
             hers: true,
+            flew: None,
         }
     }
 
@@ -11375,6 +11412,7 @@ impl Combat {
                     round: damage,
                     kind: round_kind(shot.ammo.and_then(|a| a.key)),
                     hers: true,
+                    flew: Some(dir),
                 });
             }
             Some(i) => {
@@ -13526,6 +13564,8 @@ pub(crate) mod tests {
         }
         let hers: Vec<_> = combat.struck.iter().map(|s| s.hers).collect();
         assert_eq!(hers, [false, false, false, true, true]);
+        // Each is a round that flew, and leaves its mark by it.
+        assert!(combat.struck.iter().all(|s| s.flew == Some(Vec3::Z)));
     }
 
     // 0x8228B5F0: a person's bump hurts her only when the prop moves at
@@ -15079,6 +15119,73 @@ pub(crate) mod tests {
         // What it wears of the world is the struck row's `MeleeBash` cell
         // itself (0x8222B2E8): a blow of one.
         assert_eq!((s.round, s.kind), (1.0, m2_assets::name_hash("MeleeBash")));
+        // It is no round, and leaves no mark.
+        assert_eq!(s.flew, None);
+    }
+
+    /// A wall and a vehicle both within a blow's reach, one behind the
+    /// other: the blow is heard as the nearer, and what it strikes of the
+    /// world is the nearer too. That one thing is struck is the port's own:
+    /// the 360 strikes each object its box query returns (0x8222B1A0).
+    #[test]
+    fn a_bash_is_heard_as_the_nearer_of_a_wall_and_a_vehicle() {
+        let wall = StaticKey::Entity(7);
+        let reach = box_reach(&m2_engine::melee::HIGH);
+        let dt = 1.0 / 60.0;
+        for (wall_at, vehicle_at, struck, key) in [
+            (0.6, 1.0, Struck::Static(Some(wall), 0), Some(wall)),
+            (1.0, 0.6, Struck::Vehicle(0), None),
+        ] {
+            let mut physics = ground();
+            let mut player = Player::new(0.0, 0.0, 0.0, None);
+            let mut people = People::default();
+            for _ in 0..3 {
+                player.update(&physics, Default::default(), dt);
+            }
+            assert!(player.landed);
+            let feet = player.character.position;
+            let chest = feet + Vec3::Y * m2_engine::melee::HIGH.middle.y;
+            // A hull 0.2 m deep, to have room for a wall behind it.
+            let mut v = crate::scene::tests::parked(None, None);
+            v.spec.hull = (Vec3::new(-1.5, 0.0, -0.1), Vec3::new(1.5, 2.0, 0.1));
+            v.spec.bounds = v.spec.hull;
+            let id = physics.add_vehicle(&v.spec, feet + Vec3::Z * vehicle_at, 0.0);
+            v.id = Some(id);
+            physics.step(dt);
+            let hit = physics.cast_ray_vehicle(chest, Vec3::Z, reach, None);
+            assert!(matches!(hit, Some((_, Some(i))) if i == id), "{hit:?}");
+            physics.add_static(
+                wall,
+                &m2_engine::CollisionShape::cuboid(Vec3::new(1.5, 2.0, 0.05)),
+                feet + Vec3::Z * wall_at,
+                Quat::IDENTITY,
+            );
+            physics.step(dt);
+            // Both are within the blow's reach.
+            let past = physics.cast_ray_vehicle(chest, Vec3::Z, reach, Some(id));
+            assert!(matches!(past, Some((_, None))), "{past:?}");
+            let mut vehicles = vec![v];
+            let mut combat = Combat::default();
+            combat.step(
+                &mut Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &Arsenal::default(),
+                    explosives: &mut [],
+                },
+                Trigger {
+                    melee: true,
+                    ..Trigger::default()
+                },
+                dt,
+            );
+            let heard: Vec<_> = combat.blows.iter().map(|b| b.struck).collect();
+            assert_eq!(heard, [struck], "wall {wall_at}, vehicle {vehicle_at}");
+            let keys: Vec<_> = combat.struck.iter().map(|s| s.key).collect();
+            assert_eq!(keys, [key], "wall {wall_at}, vehicle {vehicle_at}");
+        }
     }
 
     // With the damage table, a blow hurts by the row's `MeleeBash` cell:
@@ -15207,6 +15314,25 @@ pub(crate) mod tests {
         combat.hijack_vehicle = None;
         combat.hurt_vehicle(&mut physics, &mut v, 0, 5.0);
         assert!(v.wrecked);
+    }
+
+    // Hits that do her nothing are told with why, the first and then as
+    // their number doubles (play of 2026-12-29: 207 pistol hits, no damage,
+    // and nothing in the log to say why).
+    #[test]
+    fn hits_that_do_her_nothing_say_why() {
+        let mut combat = Combat::default();
+        let from = Some(Vec3::new(1.0, 2.0, 3.0));
+        let told: Vec<u32> = (1..=207)
+            .filter(|_| combat.spared_line("she is down", 5.0, from).is_some())
+            .collect();
+        assert_eq!(told, [1, 2, 4, 8, 16, 32, 64, 128]);
+        let line = combat.spared_line("the scripts hold her invincible", 5.0, from);
+        assert_eq!(
+            line.unwrap(),
+            "combat: a hit of 5.0 from [1.0, 2.0, 3.0] does her nothing: \
+             the scripts hold her invincible (1 so far)"
+        );
     }
 
     // The vehicle sinking under her is a hit too: none while either
@@ -17349,7 +17475,10 @@ pub(crate) mod tests {
             combat.fly(f, 1.0 / 60.0);
         }
         let hit = combat.struck.iter().find(|s| s.key == Some(key));
-        hit.expect("the wall is struck").round
+        let hit = hit.expect("the wall is struck");
+        let flew = hit.flew.expect("a round's mark goes by its way");
+        assert!(flew.dot(Vec3::Z) > 0.99, "{by:?}: {flew}");
+        hit.round
     }
 
     // 0x82296940: a shell's own damage falls by its `DamageDropoff` a metre
