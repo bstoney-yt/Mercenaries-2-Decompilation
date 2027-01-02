@@ -931,6 +931,30 @@ impl Player {
         }
     }
 
+    /// Whether water deep enough may take her now: on her feet or in the
+    /// air, not in a take-off or a landing.
+    ///
+    /// From the 360 code: the in-air state (0x82171270) makes the ground
+    /// state's depth test and goes to swimming too. A velocity set outright
+    /// (a ditch, +0x250) is held one step without the state machine
+    /// (0x8217A2D0), and a jump reaches the in-air state only after its
+    /// jumping one ([`in_the_air`]), so neither swims at once. The in-air
+    /// state does nothing while the byte at the person's +0x234 is set,
+    /// which 0x8217C4A8 copies each step from her grapple's +4: on while
+    /// its rope exists (0x82174238), off as it lets go (0x82172990). Not
+    /// ported: reeled in low over deep water she may start to swim here,
+    /// while the port's line goes on placing her ([`crate::grapple`]).
+    ///
+    /// Not as in the 360: its ground state makes the test through a
+    /// take-off and a landing too (they are the animation's, not Havok's).
+    fn water_takes(&self) -> bool {
+        match self.leap {
+            Leap::No => true,
+            Leap::Air(_) => self.left_ground && self.character.hold <= 0.0,
+            Leap::Windup(..) | Leap::Land(..) => false,
+        }
+    }
+
     /// Swims her when the water under her is out of her depth
     /// ([`SWIM_START`]), `direction` the way she is told to go: she floats
     /// at the surface, drawn there ([`Player::model_matrix`]), goes at her swimming speed for her pace ([`Player::swim_speeds`]) and plays
@@ -970,9 +994,11 @@ impl Player {
         let depth = ground.map_or(f32::INFINITY, |g| water - g);
         match self.swim {
             // From the 360 code: in when the water is half her standing
-            // capsule over her feet (0x82171330), not in a jump.
+            // capsule over her feet, on the ground (0x82171330) and in the
+            // air (0x82171270) alike, where the water may take her
+            // ([`water_takes`](Self::water_takes)).
             None if on_foot::swim::enters_water(at.y, self.character.height, water)
-                && self.leap == Leap::No =>
+                && self.water_takes() =>
             {
                 eprintln!("player: out of her depth ({depth:.1} m) at {at:.1}: she swims");
                 eprintln!(
@@ -991,7 +1017,16 @@ impl Player {
                 self.grabbing = None;
                 self.picking = None;
                 self.subduing = None;
+                // Whatever she was doing ends, out of the air or from the
+                // ground alike: her action, which may hold her still, and
+                // a jump's rise. Inferred: the tables have a `Swim` stance
+                // entered from any handle (the samples above); the 360's
+                // change of state there is not traced (0x8217C4A8 sets only
+                // that she swims). Invented: `Upright` `Idle` stands in
+                // for that stance, which the port does not keep.
                 self.leap = Leap::No;
+                self.human = m2_engine::human_state::HumanState::default();
+                self.rise = None;
             }
             // Out when the ground holds the swim shape more than its
             // radius above the water (0x821715F8), and only where her
@@ -2232,10 +2267,11 @@ impl Player {
             direction
         };
         if self.update_swim(physics, swim_push, self.swim_speeds[pace], dt) {
-            // In the water no fall is being measured (inferred: the 360
-            // does not send the fall's distance under two flags of the
-            // physics object that were not traced; a dive must not cost
-            // her health when she walks out).
+            // In the water no fall is being measured, nor is the one that
+            // ended in it (invented: a dive must not cost her health). The
+            // 360 sends the fall down to the water as she starts to swim
+            // (0x8217C4A8, 0x8217C410); whether it costs a player anything
+            // is open (docs/fidelity/gaps/swimming-from-the-air.md).
             self.fall = on_foot::FallWatch::default();
             self.camera(physics, dt);
             return;
@@ -5055,6 +5091,149 @@ pub(crate) mod tests {
             p.update(&physics, Intent::default(), dt);
         }
         assert!(!p.swimming());
+    }
+
+    /// On the ground of [`ground`], at y 10, with a body that draws nothing
+    /// (her jump's states run only with one).
+    fn on_the_bed(physics: &Physics) -> Player {
+        let body = (crate::npc::tests::empty_model(), crate::npc::empty_rig());
+        let mut p = Player::new(0.0, 0.0, 0.0, Some(body));
+        p.swim_speeds = [1.0, 2.0, 3.0, 5.0];
+        for _ in 0..usize::from(SETTLED) + 1 {
+            p.update(physics, Intent::default(), 1.0 / 60.0);
+        }
+        assert!(p.landed);
+        p
+    }
+
+    /// Put out of a car 84 m under the surface, going down at 39.4 m/s
+    /// with the bed 47 m lower (ChiCon003, 2027-01-01), she swims, as the
+    /// 360's in-air state has it (0x82171270). Before, she fell to the bed
+    /// and took the whole drop.
+    #[test]
+    fn put_out_of_a_vehicle_in_mid_water_she_swims_and_never_reaches_the_bed() {
+        let mut physics = ground();
+        let mut p = on_the_bed(&physics);
+        physics.set_water(141.0);
+        let tall = p.character.height;
+        // In the air by the state table, as from a jump.
+        p.human = m2_engine::human_state::HumanState {
+            stance: "Upright".to_owned(),
+            action: "Jump".to_owned(),
+        };
+        p.launch(Vec3::new(0.0, 57.0, 0.0), Vec3::new(0.0, -39.4, 0.0));
+        let dt = 1.0 / 60.0;
+        let (mut swam, mut lowest) = (None, f32::INFINITY);
+        for k in 0..60 * 25 {
+            p.update(&physics, Intent::default(), dt);
+            lowest = lowest.min(p.character.position.y);
+            assert!(p.fell.is_none(), "hurt {k} steps on: {:?}", p.fell);
+            if p.swimming() && swam.is_none() {
+                swam = Some(k);
+            }
+        }
+        // The held step (1/30 s, two of these) runs first.
+        assert_eq!(swam, Some(2));
+        assert!(lowest > 54.0, "{lowest}");
+        assert!((p.character.position.y - 141.0).abs() < 0.1);
+        assert!(p.character.height < tall);
+        // Nothing of the jump is left to hold her still in the water.
+        assert_eq!(p.human, Default::default());
+        assert!(!p.leaping());
+    }
+
+    /// A jump off a quay into 30 m of water does the same.
+    #[test]
+    fn a_jump_from_a_quay_into_deep_water_ends_in_a_swim() {
+        let mut physics = ground();
+        physics.set_water(40.0);
+        // Its top 2 m over the water, its edge 1 m ahead of her.
+        let quay = CollisionShape::cuboid(Vec3::new(5.0, 16.0, 5.0));
+        physics.add_static(
+            StaticKey::Cell(7),
+            &quay,
+            Vec3::new(0.0, 26.0, -4.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let mut p = on_the_bed(&physics);
+        assert!((p.character.position.y - 42.0).abs() < 0.2);
+        let run = |jump| Intent {
+            movement: Vec2::Y,
+            sprint: true,
+            jump,
+            ..Intent::default()
+        };
+        let (mut entered, mut lowest) = (None, f32::INFINITY);
+        for k in 0..60 * 15 {
+            let leaping = p.leap;
+            let go = if entered.is_none() {
+                run(k == 0)
+            } else {
+                Intent::default()
+            };
+            p.update(&physics, go, 1.0 / 60.0);
+            lowest = lowest.min(p.character.position.y);
+            assert!(p.fell.is_none(), "hurt {k} steps on: {:?}", p.fell);
+            if p.swimming() && entered.is_none() {
+                entered = Some(leaping);
+            }
+        }
+        assert!(matches!(entered, Some(Leap::Air(_))), "{entered:?}");
+        assert!(lowest > 37.0, "{lowest}");
+        assert!((p.character.position.y - 40.0).abs() < 0.1);
+    }
+
+    /// Onto dry ground, or through water too shallow to swim in, a fall
+    /// lands and hurts as before; wading she does not swim.
+    #[test]
+    fn a_fall_onto_ground_or_into_shallow_water_still_lands_and_hurts() {
+        for water in [None, Some(10.5)] {
+            let mut physics = ground();
+            if let Some(w) = water {
+                physics.set_water(w);
+            }
+            let mut p = on_the_bed(&physics);
+            p.launch(Vec3::new(0.0, 30.0, 0.0), Vec3::ZERO);
+            let mut fell = None;
+            for _ in 0..60 * 4 {
+                p.update(&physics, Intent::default(), 1.0 / 60.0);
+                assert!(!p.swimming(), "{water:?}");
+                fell = fell.or(p.fell.take());
+            }
+            let fell = fell.expect("hurt");
+            assert_eq!(fell.damage, on_foot::HERO_FALLS.damage_heavy, "{water:?}");
+            assert!(p.character.grounded && !p.leaping());
+            assert!((p.character.position.y - 10.0).abs() < 0.2);
+            let forward = Intent {
+                movement: Vec2::Y,
+                ..Intent::default()
+            };
+            for _ in 0..60 {
+                p.update(&physics, forward, 1.0 / 60.0);
+                assert!(!p.swimming(), "{water:?}");
+            }
+            assert!(p.character.position.z > 2.0);
+        }
+    }
+
+    /// The take-off is as it was: no swim starts in it, and the jump's
+    /// first step on the ground is not in the air yet ([`in_the_air`]).
+    #[test]
+    fn water_takes_her_in_the_air_but_not_in_a_take_off_or_a_held_step() {
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        assert!(p.water_takes());
+        p.leap = Leap::Windup(0.0, 7, 0.1);
+        assert!(!p.water_takes());
+        p.leap = Leap::Air(0.0);
+        p.left_ground = false;
+        assert!(!p.water_takes());
+        p.left_ground = true;
+        assert!(p.water_takes());
+        p.launch(Vec3::ZERO, Vec3::ZERO);
+        assert!(!p.water_takes());
+        p.character.hold = 0.0;
+        assert!(p.water_takes());
     }
 
     #[test]

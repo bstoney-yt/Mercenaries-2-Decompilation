@@ -408,6 +408,10 @@ mod tests {
 
         let p = game.scene.player.as_mut().unwrap();
         p.swim_at(LEDGE.with_y(SEA));
+        clean(&mut game);
+        assert!(!game.scene.player.as_ref().unwrap().swimming());
+        let p = game.scene.player.as_mut().unwrap();
+        p.swim_at(LEDGE.with_y(SEA));
         let told = stand(&mut game, TICK).unwrap();
         let p = game.scene.player.as_ref().unwrap();
         assert!(!p.swimming() && !p.leaping() && p.character.grounded);
@@ -463,14 +467,14 @@ mod tests {
         }
     }
 
-    /// The whole check, without the fix: she sinks to the bed both times,
-    /// and each part says so from a dry start.
+    /// The whole check. Without the fix it fails in both parts: she sinks
+    /// to the bed, 36 m down, and loses her health there.
     #[test]
-    fn the_whole_check_fails_without_the_fix() {
+    fn the_whole_check_passes_on_a_made_up_pier() {
         let mut game = pier();
         let told = verdict(&parts(&mut game, TICK));
-        assert!(told.starts_with("FAIL 2 of 2 parts: "), "{told}");
-        assert_eq!(told.matches("she went down to -72.0").count(), 2, "{told}");
+        assert!(told.starts_with("PASS "), "{told}");
         assert_eq!(told.matches("from dry ground").count(), 2, "{told}");
+        assert_eq!(told.matches("out of the air").count(), 2, "{told}");
     }
 }
