@@ -244,8 +244,10 @@ pub fn leaves_box(o: &Obstacle, a: Vec3, b: Vec3) -> Option<f32> {
 /// height) leaves the box of the body under `a` where the floor 1 m on
 /// past the edge stands more than [`LEDGE_FALL`] below the floor 1 m
 /// before it (two rays 50 m down from 1 m over the higher end): the
-/// ledge, at its point of leaving and that fraction of the way.
-fn ledge(world: &mut impl PathWorld, a: Vec3, b: Vec3) -> Option<(Obstacle, f32)> {
+/// ledge, at its point of leaving, that fraction of the way and the fall
+/// (a ray that meets nothing counts as its whole 50 m). People's steering
+/// asks the same of the way just ahead (0x822C2908).
+pub fn ledge(world: &mut impl PathWorld, a: Vec3, b: Vec3) -> Option<(Obstacle, f32, f32)> {
     let mut o = world.under(a)?;
     let t = leaves_box(&o, a, b)?;
     let exit = a.lerp(b, t);
@@ -263,7 +265,7 @@ fn ledge(world: &mut impl PathWorld, a: Vec3, b: Vec3) -> Option<(Obstacle, f32)
     o.point = exit;
     o.ground = false;
     o.ledge = true;
-    Some((o, t))
+    Some((o, t, before - after))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -512,12 +514,12 @@ impl<W: PathWorld> Search<'_, W> {
         };
         let met = self.world.sweep(a + up, b + up, half);
         let met = match (met, ledge) {
-            (Some(o), Some((l, t))) => {
+            (Some(o), Some((l, t, _))) => {
                 let at = |q: Vec3| (q - (a + up)).length() / ((b - a).length().max(1e-4));
                 Some(if at(o.point) < t { o } else { l })
             }
             (Some(o), None) => Some(o),
-            (None, l) => l.map(|(l, _)| l),
+            (None, l) => l.map(|(l, ..)| l),
         };
         if let Some(o) = met {
             self.detour(p, &o);

@@ -348,6 +348,9 @@ pub struct Hijacks {
     /// Models' hardpoints (model, name hash), model space.
     points: HashMap<(u32, u32), Option<(Vec3, Quat)>>,
     near: Option<Candidate>,
+    /// Where her last exit clip left her, unless she was then put out as
+    /// without one ([`crate::roof_edge_check`] reads it).
+    pub(crate) exit_clip_end: Option<Vec3>,
     active: Option<Active>,
     /// Each vehicle's driver's seat, once looked up, by its model and
     /// label (its template's name, which picks the seat).
@@ -833,6 +836,7 @@ impl Hijacks {
             by_model: None,
             points: HashMap::new(),
             near: None,
+            exit_clip_end: None,
             seats: HashMap::new(),
             scripts_shown: HashMap::new(),
             seated_dead: None,
@@ -2859,13 +2863,17 @@ impl Hijacks {
         let facing = p.facing;
         let local = at.inverse().transform_point3(place);
         eprintln!(
-            "boarding: her exit clips end at local {:.2?}",
-            local.to_array()
+            "boarding: her exit clips end at local {:.2?}, the clip's own height {:.2}",
+            local.to_array(),
+            at.inverse().transform_point3(end).y
         );
         // Where she stands is kept unless it is not clear (0x822A2648 asks
-        // 0x8229A8D8, which also fails her standing on a vehicle all round:
-        // a tank's exit clips leave her on its hull); then the clear point
-        // search's first place she fits (0x822A13D0, 0x8239F440). Here
+        // 0x8229A8D8); then the clear point search's first place she fits
+        // (0x822A13D0, 0x8239F440). On the vehicle itself is not clear
+        // either in ours. The 360 does not ask that here (0x822A2998 passes
+        // on its callers' zero, from 0x822A5D04, 0x822A5D44 and 0x8229BC28)
+        // and leaves her on the hull: not done, the height a tank's clip
+        // ends at is not measured (docs/fidelity/gaps/roof-edges.md). Here
         // "on the vehicle" is its body under her feet
         // ([`crate::game::on_vehicle`]) and "fits" is a clear
         // ray from the vehicle's middle at chest height; with none, she
@@ -2875,8 +2883,12 @@ impl Hijacks {
             crate::game::clear_point_indexed(&world.physics, v, at)
                 .map(|(k, q)| (k, q.with_y(place.y)))
         };
+        self.exit_clip_end = None;
         match (inside, inside.then(clear).flatten()) {
-            (false, _) => crate::game::get_out_at(&world.physics, v, b.seat, p, place, facing),
+            (false, _) => {
+                crate::game::get_out_at(&world.physics, v, b.seat, p, place, facing);
+                self.exit_clip_end = Some(place);
+            }
             (true, Some((k, q))) => {
                 eprintln!("boarding: that is on the vehicle: clear point {k} instead");
                 crate::game::get_out_at(&world.physics, v, b.seat, p, q, facing);

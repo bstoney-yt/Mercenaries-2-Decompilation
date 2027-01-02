@@ -10192,7 +10192,8 @@ pub struct AboardSeat {
 }
 
 /// Gets her out of `v` at the end of her exit clips: as [`get_out`],
-/// standing at `place` (world space), where the last clip left her.
+/// standing at `place` (world space), where the last clip left her, or
+/// falling from there ([`falls_from`]).
 pub(crate) fn get_out_at(
     physics: &Physics,
     v: &ParkedVehicle,
@@ -10203,13 +10204,36 @@ pub(crate) fn get_out_at(
 ) {
     get_out(physics, v, seat, player);
     let place = above_ground(physics, place);
-    player.step_out_at(physics, place);
+    let falls = falls_from(physics, place);
+    if falls {
+        player.launch(place, Vec3::ZERO);
+    } else {
+        player.step_out_at(physics, place);
+    }
     player.facing = facing;
     eprintln!(
-        "boarding: out of the {} where her clip ends, at {:.2?}",
+        "boarding: out of the {} where her clip ends, at {:.2?}{}",
         v.spec.label,
-        place.to_array()
+        place.to_array(),
+        if falls { ": she falls" } else { "" }
     );
+}
+
+/// Whether she falls from `place`, where an exit's clip has left her,
+/// rather than standing on what is under it.
+///
+/// From the 360 code: the exit (0x822A2648) keeps her where the clip left
+/// her if her body is clear there (0x8229A8D8, asked about the terrain
+/// over her and solid things round her, not about ground below) and hands
+/// that place to her physics (0x8225BAD0). That she then falls is
+/// inferred. It has no height in it, so the limit is approximated:
+/// [`get_out`]'s ([`m2_engine::seats::FALL_FROM`]), under which she is put
+/// down as before. What she would land on counts too, not only fixed
+/// ground: a deck or another vehicle under her.
+fn falls_from(physics: &Physics, place: Vec3) -> bool {
+    use m2_engine::seats::{FALL_FROM, Leave, leave_entrance};
+    leave_entrance(over_ground(physics, place)) == Leave::Fall
+        && crate::player::footing(physics, place).is_none_or(|y| place.y - y >= FALL_FROM)
 }
 
 /// Gets her out of `v` as [`exit_plan`] has it, to drop to the ground
@@ -11487,6 +11511,87 @@ mod tests {
             bed_test_report(Some(place), bounds, Some(bed), off)
         );
         assert!(bed_test_report(None, bounds, Some(bed), off).contains("passes"));
+    }
+
+    /// Her tick by tick after [`super::get_out_at`] put her out 3.5 m to the
+    /// side of a vehicle whose 4 m square stand is `top` metres up: her
+    /// height, and whether she is on her feet.
+    fn out_by_her_clip(top: f32) -> Vec<(f32, bool)> {
+        use m2_engine::{CollisionShape, StaticKey};
+        use m2_math::glam::{Quat, Vec3};
+        let mut physics = m2_engine::Physics::new();
+        let ground = CollisionShape::cuboid(Vec3::new(50.0, 0.5, 50.0));
+        let at = Vec3::new(0.0, -0.5, 0.0);
+        physics.add_static(StaticKey::Cell(1), &ground, at, Quat::IDENTITY);
+        if top > 0.0 {
+            let stand = CollisionShape::cuboid(Vec3::new(2.0, top * 0.5, 2.0));
+            let at = Vec3::Y * top * 0.5;
+            physics.add_static(StaticKey::Object(1), &stand, at, Quat::IDENTITY);
+        }
+        physics.step(1.0 / 60.0);
+        let spec = crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default());
+        let id = physics.add_vehicle(&spec, Vec3::Y * top, 0.0);
+        let v = crate::scene::ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: Some(id),
+            wrecked: false,
+            guid: None,
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            mount_fired: Vec::new(),
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            gone: false,
+        };
+        let mut p = crate::player::Player::new(0.0, 0.0, 0.0, None);
+        p.landed = true;
+        let end = Vec3::new(3.5, top, 0.0);
+        super::get_out_at(&physics, &v, None, &mut p, end, 0.5);
+        assert!(p.landed && p.driving.is_none() && p.facing == 0.5);
+        let mut seen = vec![(p.character.position.y, p.character.grounded)];
+        for _ in 0..180 {
+            p.update(&physics, crate::player::Intent::default(), 1.0 / 60.0);
+            let at = p.character.position;
+            assert!((at - end).with_y(0.0).length() < 0.3, "straight down: {at}");
+            seen.push((at.y, p.character.grounded));
+        }
+        seen
+    }
+
+    // 0x822A2648: past a roof's edge she stays where the clip left her, and
+    // falls from there; she was put on the ground below at once.
+    #[test]
+    fn out_by_her_clip_past_a_roofs_edge_she_falls_from_where_it_ends() {
+        let seen = out_by_her_clip(8.0);
+        assert!((seen[0].0 - 8.0).abs() < 1e-3, "{:?}", seen[0]);
+        assert!(seen[1].0 > 7.9 && !seen[1].1, "{:?}", seen[1]);
+        assert!(seen[30].0 > 4.0 && !seen[30].1, "{:?}", seen[30]);
+        let down = seen.last().unwrap();
+        assert!(down.0.abs() < 0.2 && down.1, "{down:?}");
+    }
+
+    // On flat ground, and with less than 3 m under her, she is on her feet
+    // below at once, as before.
+    #[test]
+    fn out_by_her_clip_on_flat_ground_she_stands_at_once() {
+        for top in [0.0, 2.0] {
+            for (y, _) in out_by_her_clip(top) {
+                assert!(y.abs() < 0.1, "{top}: {y}");
+            }
+        }
     }
 
     // Out of a vehicle that died under her: 10 m/s at 45 degrees, 7.07
