@@ -425,6 +425,10 @@ m2-alpha [options]
                          car's 3.2 m from her, standing and walking: her
                          body plays the stagger to its end while it moves
                          her; PASS/FAIL
+  --grenade-check        check: (on foot) a grenade's blast 10 m from her hurts
+                         her a little with no stagger, one 3 m off hurts her
+                         much and staggers her, one behind a wall does
+                         neither; PASS/FAIL
   --scripted-prop-check  check: (runs the mission) an intercom spawned beside
                          her as the outposts' scripts do is turned as they
                          ask, and its action is offered beside it; PASS/FAIL

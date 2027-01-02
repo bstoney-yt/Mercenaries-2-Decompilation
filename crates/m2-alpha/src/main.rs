@@ -100,6 +100,7 @@ mod gamehud;
 mod gps;
 mod gps_check;
 mod grapple;
+mod grenade_check;
 mod gunner_wander_check;
 mod gunships;
 mod halt;
@@ -562,6 +563,9 @@ struct Options {
     /// `--stumble-check`: what her body plays while a blast moves her
     /// ([`stumble_check`]).
     stumble_check: bool,
+    /// `--grenade-check`: what her grenade's blast does her far off, near
+    /// and behind a wall ([`grenade_check`]).
+    grenade_check: bool,
     /// `--disguise-check`: her vehicle disguise and a run-over
     /// ([`disguise_check`]).
     disguise_check: bool,
@@ -1779,6 +1783,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--stagger-check" => o.stagger_check = true,
             "--stumble-check" => o.stumble_check = true,
+            "--grenade-check" => o.grenade_check = true,
             "--disguise-check" => o.disguise_check = true,
             "--provoked-disguise-check" => o.provoked_disguise_check = true,
             "--look-pickup" => {
@@ -4731,6 +4736,16 @@ fn screenshot_scene(
         let mut i = 0u32;
         stumble_check::run(&mut game, tick, |game, intent| {
             game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
+    } else if options.grenade_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        grenade_check::run(&mut game, tick, |game| {
+            game.step(Intent::default(), tick);
             i += 1;
             if i.is_multiple_of(30) {
                 render(&mut backend, game, fov, aspect, None)?;
