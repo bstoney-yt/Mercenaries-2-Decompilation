@@ -115,6 +115,32 @@ impl Side {
 /// How far each side-step probe reaches, metres (0x820C77A4).
 pub const PROBE: f32 = 2.0;
 
+/// What a fighter's target is, as the 360's record of it says
+/// (`Stimulus_Refresh` 0x822F4178: a person by its physics kind 1, a
+/// vehicle by its own, 2 a car, 3 a tank, 4 a helicopter, 10 a boat). His
+/// target while a player drives is the vehicle (0x822DF988).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TargetKind {
+    #[default]
+    Person,
+    /// A `_CarPhysicsV2`, motorbikes too.
+    Car,
+    /// A `_TankPhysics`, whatever it runs on.
+    Tank,
+    Helicopter,
+    Boat,
+    /// Anything else: an object the scripts have him attack.
+    Other,
+}
+
+impl TargetKind {
+    /// Whether the grenade gate lets him throw at one: a person, or a car
+    /// by 0x822CB190. From the 360 code (0x822C6B78).
+    pub fn takes_grenades(self) -> bool {
+        matches!(self, TargetKind::Person | TargetKind::Car)
+    }
+}
+
 /// What the block is told each tick.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sense {
@@ -125,6 +151,8 @@ pub struct Sense {
     /// The target's position, as his record of it has it (+0x60's +0x80),
     /// or no target.
     pub target: Option<Vec3>,
+    /// What the target is (the record's kind bits).
+    pub target_kind: TargetKind,
     /// The target's distance over the ground, metres (the record's +0x60).
     pub ground_distance: f32,
     /// He has a shot: the fire line clear (mind +0xCC bit 0x80) and the
@@ -441,6 +469,7 @@ impl Mover {
         self.grenade_wait < 0.0
             && s.has_grenade
             && s.grenade_pause_out
+            && s.target_kind.takes_grenades()
             && (GRENADE_NEAR..=GRENADE_FAR).contains(&s.ground_distance)
             && s.has_shot
             && !s.one_shot
@@ -816,6 +845,7 @@ mod tests {
             dt: 0.1,
             at: Vec3::ZERO,
             target: Some(Vec3::new(0.0, 0.0, 30.0)),
+            target_kind: TargetKind::Person,
             ground_distance: 30.0,
             has_shot: true,
             out_of_area: false,
@@ -1133,6 +1163,28 @@ mod tests {
         }
         assert_eq!(throw_speed(10.0), 15.0);
         assert!((throw_speed(40.0) - 20.0).abs() < 1e-5);
+    }
+
+    // The gate asks what the target is (0x822C6B78, 0x822CB190).
+    #[test]
+    fn grenades_go_at_people_and_cars_only() {
+        for (kind, thrown) in [
+            (TargetKind::Person, true),
+            (TargetKind::Car, true),
+            (TargetKind::Tank, false),
+            (TargetKind::Helicopter, false),
+            (TargetKind::Boat, false),
+            (TargetKind::Other, false),
+        ] {
+            let s = Sense {
+                has_grenade: true,
+                target_kind: kind,
+                ..sense()
+            };
+            let mut m = at_state(State::Stand, State::Idle);
+            let o = run(&mut m, &s, 0.7, 0.5);
+            assert_eq!(o.throw.is_some(), thrown, "{kind:?}");
+        }
     }
 
     #[test]

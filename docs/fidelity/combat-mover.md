@@ -194,7 +194,8 @@ one returns (default 1).
 
 The gate (0x822C6B78): his grenade timer `+0xB4` out, a grenade to throw
 (mind `+0x4EC`), the shared pause (a single global) out, the target 10 to
-40 m off and on foot or reachable, has a shot, a fresh record (age 0),
+40 m off and a person or a car (0x822CB190; no tank, helicopter or boat,
+[grenades-at-tanks.md](gaps/grenades-at-tanks.md)), has a shot, a fresh record (age 0),
 not in a one-shot, his area not barring it (`+0x274 + 0xC` bit 12). The
 throw speed is `15 + (d - 10) / 30 x 5` m/s (15 to 20), aimed at the
 target plus a random offset up to 2 m, solved for a -9.8 m/s2 arc

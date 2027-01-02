@@ -3451,6 +3451,14 @@ impl Game {
             .and_then(|i| self.scene.vehicles.get(i))
             .and_then(|v| v.spec.tuning.armour)
             .unwrap_or(1);
+        // And whether they throw grenades at it.
+        self.scene.people.her_kind = self
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| self.scene.vehicles.get(i))
+            .map_or(Default::default(), |v| v.spec.target_kind());
         // The armies' vehicles, for those at war with them. A vehicle's
         // side is its crew's; an empty one is nobody's.
         let driven = self.scene.player.as_ref().and_then(|p| p.driving);
@@ -3481,6 +3489,7 @@ impl Game {
                         .id
                         .map_or(0.0, |id| physics.map_or(0.0, |p| p.vehicle_speed(id))),
                     row: v.spec.tuning.key,
+                    kind: v.spec.target_kind(),
                 })
             })
             .collect();

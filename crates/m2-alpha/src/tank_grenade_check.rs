@@ -142,7 +142,7 @@ pub(crate) fn throws(spec: Option<VehicleSpec>) -> anyhow::Result<Option<f32>> {
     player.landed = true;
     if let Some(spec) = spec.map(lowered) {
         let id = world.physics.add_vehicle(&spec, Vec3::Y * 0.1, 0.0);
-        scene.vehicles = vec![parked(spec, id)];
+        scene.vehicles = vec![parked(spec, Some(id))];
         player.driving = Some(0);
         player.seated = true;
     }
@@ -207,11 +207,12 @@ fn lowered(mut spec: VehicleSpec) -> VehicleSpec {
     spec
 }
 
-fn parked(spec: VehicleSpec, body: m2_engine::VehicleId) -> ParkedVehicle {
+/// `spec` parked, nobody in it, its body `body`.
+pub(crate) fn parked(spec: VehicleSpec, body: Option<m2_engine::VehicleId>) -> ParkedVehicle {
     ParkedVehicle {
         spec,
         model: crate::npc::empty_model(),
-        id: Some(body),
+        id: body,
         wrecked: false,
         guid: None,
         spot: None,
@@ -239,14 +240,36 @@ fn parked(spec: VehicleSpec, body: m2_engine::VehicleId) -> ParkedVehicle {
 mod tests {
     use super::*;
 
-    use m2_engine::tuning::{Handling, VehicleTuning};
+    use m2_engine::tuning::{Handling, TankTuning, VehicleTuning};
+
+    /// A tank's physics, made up: only that there is one counts.
+    const TANK: TankTuning = TankTuning {
+        max_speed: 10.0,
+        brake: 4.0,
+        steer_speed: 10.0,
+        steer_inertia: (0.9, 0.5),
+        friction: (0.1, 1.0),
+        engine_height: 0.0,
+        gravity_factor: 1.0,
+        steer_loss: 0.0,
+        high_speed_grip: 1.0,
+        ang_damp: [1.0; 3],
+        centre_of_mass: [0.0; 3],
+        torque: 1000.0,
+        engine_inertia: 0.9,
+        curve: [(0.0, 1.0), (0.3, 0.6), (0.6, 0.4), (1.0, 0.1)],
+        springs: (20.0, 2.0, 0.3, 0.5),
+    };
 
     /// Whether he throws at her in a vehicle 3 m wide and 6 m long that the
     /// port drives as a `kind`, its data as given.
     fn at(kind: &str, tuning: VehicleTuning) -> bool {
         let mut spec = crate::npc::tests::tank(tuning);
         spec.kind = kind.into();
-        spec.tracked = false;
+        spec.tracked = kind == "tank";
+        if matches!(kind, HELICOPTER | BOAT) {
+            spec.wheels.clear();
+        }
         throws(Some(spec)).unwrap().is_some()
     }
 
@@ -268,5 +291,33 @@ mod tests {
                 ..Default::default()
             }
         ));
+    }
+
+    #[test]
+    fn he_throws_at_no_tank_she_is_in() {
+        assert!(!at("tank", VehicleTuning::default()));
+    }
+
+    // The ZBD2000: wheels in the port, a tank's physics in its data.
+    #[test]
+    fn he_throws_at_no_wheeled_one_with_a_tanks_physics() {
+        let tank = Some(TANK);
+        assert!(!at(
+            "apc",
+            VehicleTuning {
+                tank,
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn he_throws_at_no_helicopter_she_is_in() {
+        assert!(!at(HELICOPTER, VehicleTuning::default()));
+    }
+
+    #[test]
+    fn he_throws_at_no_boat_she_is_in() {
+        assert!(!at(BOAT, VehicleTuning::default()));
     }
 }
