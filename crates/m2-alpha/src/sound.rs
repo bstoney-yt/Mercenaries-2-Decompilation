@@ -1157,7 +1157,8 @@ const REMARK_GAP: f32 = 10.0;
 /// or a chatter line.
 #[derive(Clone, Debug)]
 enum Bark {
-    Set(u32, Vec3),
+    /// A stand-in shout: its voice set, where, and who gives it.
+    Set(u32, Vec3, String),
     Line(crate::npc::LinePost),
 }
 
@@ -2850,9 +2851,10 @@ impl GameAudio {
     /// A bark of voice set `set` said at `at` with `priority`, heard by
     /// her at `ear` only within the chatter radius (50 m): it joins the
     /// frame's list ([`GameAudio::flush_barks`]).
-    pub fn shout(&mut self, set: u32, at: Vec3, ear: Vec3, priority: u8) {
+    /// `who` gives it, for the log.
+    pub fn shout(&mut self, set: u32, at: Vec3, ear: Vec3, priority: u8, who: String) {
         self.chatter
-            .add(ear, at, None, priority, Bark::Set(set, at));
+            .add(ear, at, None, priority, Bark::Set(set, at, who));
     }
 
     /// A chatter line posted ([`crate::npc::LinePost`]), heard by her at
@@ -2876,7 +2878,13 @@ impl GameAudio {
         let talking = self.talkers.talking();
         for bark in self.chatter.flush(talking) {
             let played = match bark {
-                Bark::Set(set, at) => self.bark(set, Some(at)).then_some(None),
+                Bark::Set(set, at, who) => {
+                    let played = self.bark(set, Some(at));
+                    if played {
+                        eprintln!("chatter: {who} gives a stand-in shout of voice set {set:08x}");
+                    }
+                    played.then_some(None)
+                }
                 Bark::Line(post) => {
                     // The manager's pick, whether a voice then plays it
                     // or not (no voice banks loaded: an offscreen check).
