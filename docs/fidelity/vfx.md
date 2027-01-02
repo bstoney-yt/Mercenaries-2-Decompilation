@@ -97,7 +97,9 @@ native's helper. It starts an effect at a world corner from a table
 
 ## Decals
 
-Decals are cut from the world's own triangles. Traced:
+Decals are cut from the struck object's own triangles. Who asks for a
+round's mark, which table it is looked up in, and what the port does:
+[gaps/bullet-marks.md](gaps/bullet-marks.md). Traced:
 
 - `Decal_Project` (0x821E59A8) builds a box from the hit point and
   normal. It gives up if the hit object has a `DisableDecals` component
@@ -113,13 +115,14 @@ Decals are cut from the world's own triangles. Traced:
   | `Explosion` | 0x16930AFE | 3.0 | large |
   | `RocketLarge` | 0xB7F083AA | 3.0 | large |
   | `ExplosionLarge` | 0xDC0A895F | 3.0 | large |
-  | any other | | 0.2 (and 0.16) | small |
+  | any other | | gathers within 0.2 m, half-box 0.16 m | small |
 
 - Small decals (bullet marks) are limited to 2 a frame (counter
   0x82C2A5C0).
-- On a ragdoll or skinned body, at most 500 triangles are gathered
-  (0x821E7CB0). On the world, `Decal_ClipToPart` (0x821E4F40) does the
-  same per part, at most 500 each.
+- From the struck model at most 500 triangles are gathered (0x821E7CB0).
+  A `TerrainObject` goes through `Decal_ClipToPart` (0x821E4F40) instead,
+  whose one triangle has its three corners in one place (0x821E8608), so
+  nothing is seen on the terrain.
 - `Decal_Build` (0x821E9668) stores the projection: the box's normal,
   and depth × 4.
 - The decal store is at 0x82C2A56C. Its two lists are 0x82C2A598 (large)
@@ -233,12 +236,8 @@ read by the body code (0x821831B0). Open: what it shakes.
    - start impact effects only at strength 5 or more, and collision
      effects only at 20 or more with 3 slots free;
    - range-gate the listed effects by squared camera distance.
-2. **Decals** (none in the port yet):
-   - cut them from world triangles, at most 500 a part;
-   - use depth 0.9 or 3.0 for large and 0.2 for small kinds;
-   - allow at most 2 small decals a frame;
-   - honour `DisableDecals` and the per-part flags;
-   - lay three ground marks under low explosions.
+2. **Decals**: rounds' marks are ported
+   ([gaps/bullet-marks.md](gaps/bullet-marks.md)); a blast's are not.
 3. **Camera shake:** replace the port's invented support shake with:
    - kicks that fade to nothing at 50 m;
    - up to 16 timed shakes, starting after distance ÷ 340 s, with the
@@ -291,7 +290,6 @@ read by the body code (0x821831B0). Open: what it shakes.
 
 - The slot count is inferred from the layout; the table's set-up was not
   found.
-- The decal lists' caps and how long a decal lasts.
 - Decal kind 0x9620FEB7, and shake types 2, 3 and 5's names.
 - Whether the game draws tyre marks at all.
 - What the `Shake` record (0.5) shakes.

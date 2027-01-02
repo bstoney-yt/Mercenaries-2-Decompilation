@@ -84,16 +84,16 @@ A blast's marks also differ, and are left as they are. On the 360
 ([vfx.md](../vfx.md#decals)): it cuts the explosion's own decal into the
 object under it (`Decal_Project` 0x821E59A8), or it lays three marks
 (0x821D2E60). The port does neither: `make_decals` (`game.rs`) cuts only
-window spawners' decals. Two things in the notes don't agree with that code:
+rounds' marks and window spawners' decals. One thing in the notes doesn't
+agree with that code:
 
 - `vfx.md` calls the three "ground marks". Their height is taken from the
   water (`Water_HeightAt` 0x821D15A0), and 0x821D2E60 reads the water
   surface's height and is otherwise called only by a vehicle check
   (0x82188660). That they are rings on water is **Inferred**.
-- `m2-engine` `decals.rs` says no explosion function cuts a decal. The caller,
-  0x82292E30, also runs the blast's rays and damage (0x82292778, 0x82291B88),
-  so it is one. The same file records that in Xenia a grenade left the decal
-  lists empty. Which holds in play is **Unknown**.
+
+A look in Xenia found the decal lists empty after a grenade. Whether blasts
+leave a decal in play is **Unknown**.
 
 ## Looked at and left
 

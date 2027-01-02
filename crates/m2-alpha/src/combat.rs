@@ -2231,6 +2231,9 @@ pub struct Strike {
     pub kind: u32,
     /// Whether to her account: not a soldier's or a crew's.
     pub hers: bool,
+    /// The way a round flew (unit), which leaves its mark there
+    /// ([`m2_engine::decals`]); none for a blow.
+    pub flew: Option<Vec3>,
 }
 
 /// A round with no blast striking something ([`Combat::round_strikes`]):
@@ -3214,7 +3217,7 @@ pub struct Combat {
     /// The game's damage table: what each kind of round and blast does to
     /// people and vehicles.
     pub damage_table: Option<DamageTable>,
-    /// The decal manager's decals cut into the world
+    /// The decals cut into the world: rounds' marks and window spawners'
     /// ([`m2_engine::decals`]; made in [`crate::game`]'s `hit_world`).
     pub decals: m2_engine::decals::Decals,
     /// Started window spawners' decals to cut: spawn place, rotation and
@@ -6547,6 +6550,7 @@ impl Combat {
                 round: damage,
                 kind: round_kind(ammo.key),
                 hers: true,
+                flew: Some(aim),
             });
         }
         if let Some((d, Some(j))) = hit
@@ -7150,6 +7154,7 @@ impl Combat {
                     round,
                     kind: round_kind(gun.and_then(|g| g.damage_key)),
                     hers: false,
+                    flew: Some(dir),
                 });
             }
         }
@@ -10504,6 +10509,7 @@ impl Combat {
                     round: damage,
                     kind: round_kind(key),
                     hers: !army,
+                    flew: Some(dir),
                 });
             }
         }
@@ -10598,6 +10604,7 @@ impl Combat {
             round: damage,
             kind: key.unwrap_or(0),
             hers: !army,
+            flew: Some(dir),
         });
     }
 
@@ -10923,6 +10930,7 @@ impl Combat {
                 round: MELEE_ROUND,
                 kind: m2_assets::name_hash("MeleeBash"),
                 hers: true,
+                flew: None,
             });
         }
     }
@@ -10979,6 +10987,7 @@ impl Combat {
             round: self.rifle.damage,
             kind: round_kind(self.rifle.ammo.and_then(|a| a.key)),
             hers: true,
+            flew: None,
         }
     }
 
@@ -11403,6 +11412,7 @@ impl Combat {
                     round: damage,
                     kind: round_kind(shot.ammo.and_then(|a| a.key)),
                     hers: true,
+                    flew: Some(dir),
                 });
             }
             Some(i) => {
@@ -13554,6 +13564,8 @@ pub(crate) mod tests {
         }
         let hers: Vec<_> = combat.struck.iter().map(|s| s.hers).collect();
         assert_eq!(hers, [false, false, false, true, true]);
+        // Each is a round that flew, and leaves its mark by it.
+        assert!(combat.struck.iter().all(|s| s.flew == Some(Vec3::Z)));
     }
 
     // 0x8228B5F0: a person's bump hurts her only when the prop moves at
@@ -15107,6 +15119,8 @@ pub(crate) mod tests {
         // What it wears of the world is the struck row's `MeleeBash` cell
         // itself (0x8222B2E8): a blow of one.
         assert_eq!((s.round, s.kind), (1.0, m2_assets::name_hash("MeleeBash")));
+        // It is no round, and leaves no mark.
+        assert_eq!(s.flew, None);
     }
 
     /// A wall and a vehicle both within a blow's reach, one behind the
@@ -17461,7 +17475,10 @@ pub(crate) mod tests {
             combat.fly(f, 1.0 / 60.0);
         }
         let hit = combat.struck.iter().find(|s| s.key == Some(key));
-        hit.expect("the wall is struck").round
+        let hit = hit.expect("the wall is struck");
+        let flew = hit.flew.expect("a round's mark goes by its way");
+        assert!(flew.dot(Vec3::Z) > 0.99, "{by:?}: {flew}");
+        hit.round
     }
 
     // 0x82296940: a shell's own damage falls by its `DamageDropoff` a metre
