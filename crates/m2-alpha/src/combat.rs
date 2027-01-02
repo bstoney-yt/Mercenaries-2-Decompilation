@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use m2_engine::durability::BurnDown;
 use m2_engine::tuning::DamageTable;
-use m2_engine::weapons::{AimWander, Ammo, Blast, Feel, Flight, OwnDamage, Throwable, WeaponSpec};
+use m2_engine::weapons::{
+    AimWander, Ammo, Blast, BlastPart, Feel, Flight, OwnDamage, Throwable, WeaponSpec,
+};
 use m2_engine::{GpuModel, Physics, Skeleton, StateFx, StaticKey, VehicleId};
 use m2_math::glam::{Mat4, Quat, Vec3};
 
@@ -4055,6 +4057,7 @@ pub fn left_blast(db: &m2_engine::Templates, t: u32) -> Option<Blast> {
         key: (e.kind != 0).then_some(e.kind),
         detail: 0,
         arc: 0.0,
+        parts: None,
     })
 }
 
@@ -7868,13 +7871,11 @@ impl Combat {
     /// A blast at `at` of `DamageKey` `key` reached her: alive after it,
     /// she staggers as the 360 has area damage do
     /// ([`m2_engine::stagger`]: the long stagger, for the explosion keys
-    /// only). The way it travelled is taken as from the blast to her
-    /// (inferred).
-    fn blast_staggers_her(&self, f: &mut Field<'_>, at: Vec3, key: Option<u32>) {
-        let direction = (f.player.character.position - at).with_y(0.0);
+    /// only), by the `way` the hit came ([`blast_reach`]).
+    fn blast_staggers_her(&self, f: &mut Field<'_>, way: Vec3, key: Option<u32>) {
         f.player.stagger(
             &m2_engine::stagger::Event {
-                direction,
+                direction: way.with_y(0.0),
                 direct: false,
                 melee: false,
                 key,
@@ -12204,6 +12205,52 @@ impl Combat {
         }
     }
 
+    /// Where a blast `b` at `at` can find her, a metre over her feet
+    /// (0x82291B88's box search of the physics world): on foot, or seated
+    /// in a `bIsRiderVulnerable` seat, whose rider's body stays in the
+    /// world ([`Player::seat_exposed`]). And which of the blasts it joins
+    /// ([`Blast::apart`]) reach her there, each with its share and way
+    /// ([`blast_reach`]): each is searched for with its own reach and
+    /// casts its own rays.
+    fn blasts_on_her(
+        &self,
+        f: &Field<'_>,
+        at: Vec3,
+        b: &Blast,
+        cone: Option<(f32, f32)>,
+    ) -> (Option<Vec3>, Vec<(BlastPart, f32, Vec3)>) {
+        use m2_engine::blast_cover;
+        let c = &f.player.character;
+        let her_at = match f.player.driving {
+            None => Some(c.position + Vec3::Y),
+            Some(_) => f.player.seat_exposed,
+        };
+        let Some(p) = her_at
+            .filter(|&p| cone.is_none_or(|(arc, facing)| blast_cover::in_arc(arc, facing, at, p)))
+        else {
+            return (her_at, Vec::new());
+        };
+        let feet = p - Vec3::Y;
+        let lo = feet - Vec3::new(c.radius, 0.0, c.radius);
+        let hi = feet + Vec3::new(c.radius, c.height, c.radius);
+        let hits = (b.apart().into_iter())
+            .filter_map(|part| {
+                let reach = part.radius.max(0.5);
+                if !blast_cover::found(at, reach, lo, hi) {
+                    return None;
+                }
+                let boxed = |p: Vec3| (p - at).abs().max_element() <= reach;
+                let others = (f.people.npcs.iter())
+                    .filter(|n| boxed(n.character.position))
+                    .count();
+                let mode = blast_cover::mode(part.detail, others + usize::from(boxed(c.position)));
+                let (share, way) = blast_reach(f.physics, mode, at, feet, f.player.facing)?;
+                Some((part, share, way))
+            })
+            .collect();
+        (her_at, hits)
+    }
+
     /// [`explode_blast`](Self::explode_blast) of a round whose own
     /// `DamageKey` is `key` (a rocket's `Rocket`): a vehicle part with a
     /// key of its own at the blast's heart (a tank's weak point) has the
@@ -12246,10 +12293,6 @@ impl Combat {
                 surface: None,
             });
         }
-        // Her cell: the damage table's `Hero` row for the blast's own key,
-        // a key the table lacks finding its first column (0x82291640 ->
-        // 0x823987D0); without a table, the cells as read.
-        let hers = self.on_her(b.key);
         let reach = b.radius.max(0.5);
         let in_cone = |p: Vec3| {
             cone.is_none_or(|(arc, facing)| m2_engine::blast_cover::in_arc(arc, facing, at, p))
@@ -12268,6 +12311,8 @@ impl Combat {
             .count()
             + usize::from(boxed(f.player.character.position));
         let mode = m2_engine::blast_cover::mode(b.detail, targets);
+        // What of it gets to her, taken before it moves anyone.
+        let (her_at, her_hits) = self.blasts_on_her(f, at, &b, cone);
         let physics: &Physics = f.physics;
         let through = |feet: Vec3, facing: f32, gun: Option<u32>| {
             let clear: Vec<bool> = m2_engine::blast_cover::rays(mode, at, feet, facing)
@@ -12337,22 +12382,10 @@ impl Combat {
             |d| b.damage_at(d),
             (b.key, Some(mode)),
         );
-        // Where a blast finds her (0x82291B88's box search of the physics
-        // world): on foot, or seated in a `bIsRiderVulnerable` seat, whose
-        // rider's body stays in the world ([`Player::seat_exposed`]).
-        let her_at = match f.player.driving {
-            None => Some(f.player.character.position + Vec3::Y),
-            Some(_) => f.player.seat_exposed,
-        };
         let d = her_at
             .unwrap_or(f.player.character.position + Vec3::Y)
             .distance(at);
-        let her_found = her_at.is_some_and(|p| {
-            let c = &f.player.character;
-            let (lo, hi) = body(p - Vec3::Y, c.radius, c.height);
-            m2_engine::blast_cover::found(at, reach, lo, hi) && in_cone(p)
-        });
-        if d < reach * 2.0 && !(her_found && !self.spare_her) {
+        if d < reach * 2.0 && (her_hits.is_empty() || self.spare_her) {
             eprintln!(
                 "blast: {:08x} {d:.1} m off spares her: {}",
                 b.template,
@@ -12361,7 +12394,7 @@ impl Combat {
                 } else if her_at.is_none() {
                     "she is in a closed seat"
                 } else {
-                    "past its reach"
+                    "past its reach, or behind cover"
                 }
             );
         }
@@ -12369,27 +12402,38 @@ impl Combat {
         // damage has no grounded test (0x82291B88's target filter is the
         // body's type, an angle and a player's group). A seated rider is
         // among its targets only in an exposed seat (above).
-        if her_found && !self.spare_her {
-            {
+        if !self.spare_her {
+            for (part, share, way) in &her_hits {
                 let before = self.hp;
-                // Her feet: where she stands, or her open seat's place.
-                let feet = her_at.map_or(f.player.character.position, |p| p - Vec3::Y);
-                let cover = through(feet, f.player.facing, None);
-                if cover < 1.0 {
+                if *share < 1.0 {
                     eprintln!(
-                        "blast: {:08x}: {cover:.1} of it gets past what is between",
-                        b.template
+                        "blast: {:08x}: {share:.1} of it gets past what is between",
+                        part.template
                     );
                 }
-                let lost = self.hurt_player(f, hit_by(d) * hers * cover, Some(at));
+                let d = way.length();
+                let hit = m2_engine::blast_cover::found_damage(
+                    part.damage,
+                    part.min_damage,
+                    part.radius.max(0.5),
+                    d,
+                );
+                // Her cell: the damage table's `Hero` row for the blast's
+                // own key, a key the table lacks finding its first column
+                // (0x82291640 -> 0x823987D0); without a table, the cells
+                // as read.
+                let hers = self.on_her(part.key);
+                let lost = self.hurt_player(f, hit * hers * share, Some(at));
                 eprintln!("hurt: her health {before:.1} -> {:.1}", self.hp);
                 eprintln!(
-                    "blast: {:08x} reaches her {d:.1} m off: {:.1} x {hers} = {lost:.1} lost",
-                    b.template,
-                    hit_by(d)
+                    "blast: {:08x} reaches her {d:.1} m off: {hit:.1} x {hers} = {lost:.1} lost",
+                    part.template
                 );
                 self.tally.taken_blasts += lost;
-                self.blast_staggers_her(f, at, b.key);
+            }
+            // After all of it, so that one it kills does not stagger.
+            for (part, _, way) in her_hits {
+                self.blast_staggers_her(f, way, part.key);
             }
         }
         for (i, v) in f.vehicles.iter_mut().enumerate() {
@@ -12785,16 +12829,20 @@ impl Combat {
         let on_foot = (f.player.driving.is_none() && f.player.landed)
             .then(|| f.player.character.position + Vec3::Y);
         let seated = f.player.driving.and(f.player.seat_exposed);
+        // What she takes, and the way it comes.
         let her = on_foot.or(seated).and_then(|p| {
-            let d = p.distance(at);
-            if mode.is_some() {
+            if let Some(mode) = mode {
                 let c = &f.player.character;
                 let feet = p - Vec3::Y;
                 let (lo, hi) = body(feet, c.radius, c.height);
-                m2_engine::blast_cover::found(at, radius, lo, hi)
-                    .then(|| found_d(d) * through(feet, f.player.facing, None) * hers)
+                if !m2_engine::blast_cover::found(at, radius, lo, hi) {
+                    return None;
+                }
+                let (share, way) = blast_reach(physics, mode, at, feet, f.player.facing)?;
+                Some((found_d(way.length()) * share * hers, way))
             } else {
-                (d < radius && !shielded(p, None)).then(|| at_d(d) * hers)
+                let d = p.distance(at);
+                (d < radius && !shielded(p, None)).then(|| (at_d(d) * hers, p - at))
             }
         });
         let mut wrecking = Vec::new();
@@ -12859,7 +12907,7 @@ impl Combat {
             }
         }
         self.blast_explosives((f.explosives, f.physics), at, radius, at_d, (key, mode));
-        if let Some(d) = her {
+        if let Some((d, way)) = her {
             // For checking what hurts her (autoplay logs).
             eprintln!(
                 "blast: at {at:.1}, she takes {d:.0}{}",
@@ -12870,7 +12918,7 @@ impl Combat {
                 }
             );
             self.tally.taken_blasts += self.hurt_player(f, d, Some(at));
-            self.blast_staggers_her(f, at, key);
+            self.blast_staggers_her(f, way, key);
         }
         if killed {
             self.remarks.push(Remark::Kill(Vec::new()));
@@ -13279,6 +13327,28 @@ fn cast_shot(
         best = Some((t, None));
     }
     best
+}
+
+/// What of a blast at `at` that found her gets to her at `feet`, by the
+/// rays of `mode`: the share of its damage and the way it comes, as long as
+/// the distance it falls off over ([`m2_engine::blast_cover::reached`]);
+/// `None` when all are stopped. One that casts none goes to a metre over
+/// her feet (invented: the original's point for those was not read).
+fn blast_reach(
+    physics: &Physics,
+    mode: m2_engine::blast_cover::Rays,
+    at: Vec3,
+    feet: Vec3,
+    facing: f32,
+) -> Option<(f32, Vec3)> {
+    if mode == m2_engine::blast_cover::Rays::None {
+        return Some((1.0, feet + Vec3::Y - at));
+    }
+    let rays = m2_engine::blast_cover::rays(mode, at, feet, facing);
+    let clear: Vec<bool> = (rays.iter())
+        .map(|&(from, to)| way_clear(physics, from, to, None))
+        .collect();
+    m2_engine::blast_cover::reached(&rays, &clear)
 }
 
 /// Whether nothing stands between `from` and `to`, bar emplaced gun `gun`:
@@ -13770,6 +13840,7 @@ pub(crate) mod tests {
             key: Some(m2_assets::name_hash("Explosion")),
             detail: 0,
             arc: 0.0,
+            parts: None,
         }
     }
 
@@ -13867,6 +13938,7 @@ pub(crate) mod tests {
                 key: None,
                 detail: 2,
                 arc: 180.0,
+                parts: None,
             };
             // The gun points +z: she is ahead of it at -3, behind at +3.
             combat
@@ -13920,6 +13992,7 @@ pub(crate) mod tests {
             key: None,
             detail: 2,
             arc: 0.0,
+            parts: None,
         };
         combat.explode_keyed(&mut field, Vec3::new(0.0, 0.1, 0.0), Some(b), None);
         let mut lying = [None; 2];
@@ -14209,6 +14282,7 @@ pub(crate) mod tests {
                 key: None,
                 detail,
                 arc: 0.0,
+                parts: None,
             };
             combat.explode_keyed(&mut field, at, Some(b), None);
             120.0 - combat.hp
@@ -14216,6 +14290,238 @@ pub(crate) mod tests {
         assert!(lost(1, false) > 0.0);
         assert_eq!(lost(1, true), 0.0);
         assert!((lost(2, true) - lost(2, false)).abs() < 1e-3 && lost(2, true) > 0.0);
+    }
+
+    /// A blast as the 360's data has the hand grenade's: its own, an
+    /// `Explosion` of 5 m, and its fragments', a `Bullet` of 12 m, joined as
+    /// `weapons.rs` joins them, with the two kept beside it.
+    fn grenade_blast() -> Blast {
+        let h = m2_assets::name_hash;
+        let part = |template, radius, damage, min_damage, key| BlastPart {
+            template,
+            radius,
+            damage,
+            min_damage,
+            key: Some(h(key)),
+            detail: 0,
+        };
+        Blast {
+            template: 0x8000_a5f0,
+            radius: 12.0,
+            damage: 200.0,
+            min_damage: 40.0,
+            max_force: 50.0,
+            key: Some(h("Explosion")),
+            detail: 0,
+            arc: 0.0,
+            parts: Some([
+                part(0x8000_a5f0, 5.0, 160.0, 50.0, "Explosion"),
+                part(0x8000_a5f1, 12.0, 200.0, 40.0, "Bullet"),
+            ]),
+        }
+    }
+
+    /// The damage table's `Hero` row as read.
+    fn hero_row() -> DamageTable {
+        let h = m2_assets::name_hash;
+        DamageTable::from_cells(
+            vec![h("Hero")],
+            vec![0xed05_7225, h("Bullet"), h("Explosion")],
+            vec![0.0, 0.25, 0.2],
+        )
+    }
+
+    /// `act` done to her, standing, with a wall of half sizes `.1` at `.0`
+    /// from her feet if given: her health of `hp` lost, whether she
+    /// staggers and the `Combat` after it. `act` has her feet's place.
+    fn on_her_standing(
+        hp: f32,
+        clamp: bool,
+        wall: Option<(Vec3, Vec3)>,
+        act: impl FnOnce(&mut Combat, &mut Field<'_>, Vec3),
+    ) -> (f32, bool, Combat) {
+        let (mut physics, mut player) = crate::player::tests::stagger_scene();
+        let feet = player.character.position;
+        if let Some((at, half)) = wall {
+            physics.add_static(
+                StaticKey::Entity(77),
+                &m2_engine::CollisionShape::cuboid(half),
+                feet + at,
+                Quat::IDENTITY,
+            );
+            physics.step(1.0 / 60.0);
+        }
+        let mut combat = Combat {
+            hp,
+            max_hp: 100.0,
+            health_clamp: clamp,
+            damage_table: Some(hero_row()),
+            ..Combat::default()
+        };
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut People::default(),
+            vehicles: &mut Vec::new(),
+            arsenal: &Arsenal::default(),
+            explosives: &mut [],
+        };
+        act(&mut combat, &mut field, feet);
+        (hp - combat.hp, player.staggers_long(), combat)
+    }
+
+    /// The grenade's blast `off` from her feet, no wall: what she loses of
+    /// 100 and whether she staggers.
+    fn grenade_off(off: Vec3) -> (f32, bool) {
+        let (lost, staggers, _) = on_her_standing(100.0, false, None, |c, f, feet| {
+            c.explode_keyed(f, feet + off, Some(grenade_blast()), None);
+        });
+        (lost, staggers)
+    }
+
+    /// Each of a grenade's two blasts hurts and staggers her by its own
+    /// reach and kind. Along a world axis: 10.7, 9.1 and 9.0 m off only the
+    /// fragments find her (measured in the original: 10, 12 and 13 lost, no
+    /// reaction); 3 m off both do, and the `Explosion` staggers her (by the
+    /// rule of 0x824220B0; not measured that near).
+    #[test]
+    fn a_grenades_fragments_hurt_her_past_its_own_blast_and_never_stagger() {
+        for (d, want) in [(10.7, 10.0), (9.1, 12.0), (9.0, 12.5)] {
+            let (lost, staggers) = grenade_off(Vec3::Z * d);
+            assert!((lost - want).abs() < 0.5, "{d} m: {lost} against {want}");
+            assert!(!staggers, "{d} m");
+        }
+        let (lost, staggers) = grenade_off(Vec3::Z * 3.0);
+        // 160 over 5 m at 0.2 and 200 over 12 m at 0.25, 3.1 m off.
+        let d = Vec3::new(0.085, 0.825, 2.985).length();
+        let want = 32.0 * (1.0 - d / 5.0) + 50.0 * (1.0 - d / 12.0);
+        assert!((lost - want).abs() < 0.5, "{lost} against {want}");
+        assert!(staggers);
+    }
+
+    /// On a diagonal the fragments' search box reaches past their 12 m: at
+    /// 16.2 m she takes their least and does not stagger, at 19.2 m nothing
+    /// (both as measured in the original, whose bearings are not known).
+    #[test]
+    fn a_grenades_fragments_find_her_in_the_corner_of_their_box() {
+        let diagonal = Vec3::new(1.0, 0.0, 1.0).normalize();
+        assert_eq!(grenade_off(diagonal * 16.2), (10.0, false));
+        assert_eq!(grenade_off(diagonal * 19.2), (0.0, false));
+    }
+
+    /// A known difference, not the original's behaviour: 8.7 m off the
+    /// original cost its player 24 and did stagger them, so there its main
+    /// blast reached them. By its rule as read it does not, at any bearing,
+    /// and nothing read explains it, so ours has the fragments alone
+    /// (`docs/fidelity/gaps/grenade-two-blasts.md`).
+    #[test]
+    fn known_gap_a_grenades_own_blast_misses_her_at_8_7_m() {
+        for way in [Vec3::Z, Vec3::new(1.0, 0.0, 1.0).normalize()] {
+            let (lost, staggers) = grenade_off(way * 8.7);
+            assert!((lost - 13.75).abs() < 0.5, "{lost}");
+            assert!(!staggers);
+        }
+    }
+
+    /// A wall across every ray leaves no hit at all, so neither damage nor
+    /// a stagger (0x82292778); a low one across one of the two leaves half
+    /// the damage, and the stagger. Both ways a blast reaches her.
+    #[test]
+    fn a_wall_across_every_ray_keeps_her_from_the_stagger_too() {
+        let off = Vec3::new(0.0, 0.05, 3.0);
+        let wall = |top: f32| {
+            Some((
+                Vec3::new(0.0, top * 0.5, 1.5),
+                Vec3::new(3.0, top * 0.5, 0.1),
+            ))
+        };
+        let grenade = |c: &mut Combat, f: &mut Field<'_>, feet: Vec3| {
+            c.explode_keyed(f, feet + off, Some(grenade_blast()), None);
+        };
+        let strike = |c: &mut Combat, f: &mut Field<'_>, feet: Vec3| {
+            let explosion = m2_assets::name_hash("Explosion");
+            let by = (0.2, explosion, None);
+            c.harm(f, feet + off, (7.0, 160.0), 50.0, (false, Some(0)), by);
+        };
+        let took = |wall, strikes: bool| {
+            let (lost, staggers, mut c) = on_her_standing(100.0, false, wall, |c, f, feet| {
+                if strikes {
+                    strike(c, f, feet);
+                } else {
+                    grenade(c, f, feet);
+                }
+            });
+            (lost, staggers, c.take_hurts().len())
+        };
+        for strikes in [false, true] {
+            let (open, staggers, _) = took(None, strikes);
+            assert!(open > 15.0 && staggers, "{open}");
+            let (half, staggers, _) = took(wall(0.8), strikes);
+            assert!((half - open * 0.5).abs() < 1.0, "{half} of {open}");
+            assert!(staggers, "one ray is clear");
+            assert_eq!(took(wall(4.0), strikes), (0.0, false, 0));
+        }
+    }
+
+    /// Both blasts in one step against the health clamp (0x822889F8): each
+    /// is held at its floor, she lives and staggers. Without the clamp they
+    /// kill her, and she does not stagger.
+    #[test]
+    fn the_clamp_holds_both_of_a_grenades_blasts() {
+        let near = |clamp| {
+            on_her_standing(20.0, clamp, None, |c, f, feet| {
+                c.explode_keyed(f, feet + Vec3::Z * 3.0, Some(grenade_blast()), None);
+            })
+        };
+        let (_, staggers, c) = near(true);
+        assert_eq!(c.hp, CLAMP_FLOOR);
+        assert!(c.survival && c.down <= 0.0 && staggers);
+        let (_, staggers, c) = near(false);
+        assert!(c.hp <= 0.0 && c.down > 0.0 && !staggers);
+        assert_eq!(c.tally.downs, 1);
+    }
+
+    /// Everyone and everything but her takes the joined blast as before:
+    /// keeping its two parts beside it changes nothing for a soldier, a
+    /// vehicle or an explosive.
+    #[test]
+    fn others_take_a_grenades_joined_blast_as_before() {
+        let took = |parts: bool| {
+            let mut physics = ground();
+            let dt = 1.0 / 60.0;
+            let mut people = People::default();
+            let post = Brain::Post { facing: 0.0 };
+            let soldier = Npc::new(0, &rig(), Vec3::new(4.0, 1.0, 0.0), 0.0, post, Some(1));
+            people.npcs.push(soldier);
+            for _ in 0..30 {
+                people.update(&mut physics, &[], Vec3::ZERO, None, dt);
+            }
+            people.npcs[0].hp = 1000.0;
+            let mut tank = crate::scene::tests::parked(None, None);
+            let at = Vec3::new(-7.0, 0.1, 0.0);
+            tank.id = Some(physics.add_vehicle(&tank.spec, at, 0.0));
+            physics.step(dt);
+            let mut vehicles = vec![tank];
+            let blast = grenade_blast();
+            let blast = Blast {
+                parts: blast.parts.filter(|_| parts),
+                ..blast
+            };
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut Player::new(0.0, 0.0, 60.0, None),
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &Arsenal::default(),
+                explosives: &mut [],
+            };
+            let mut combat = Combat::default();
+            combat.explode_keyed(&mut field, Vec3::Y * 0.1, Some(blast), None);
+            (1000.0 - people.npcs[0].hp, vehicles[0].damage)
+        };
+        let (man, tank) = took(true);
+        assert!(man > 100.0 && tank > 50.0, "{man} {tank}");
+        assert_eq!((man, tank), took(false));
     }
 
     // A car's wreck on her: `fx_Explosion_Large` (7 m, 160 to 150, her
@@ -14235,6 +14541,7 @@ pub(crate) mod tests {
             key: Some(m2_assets::name_hash(key)),
             detail: 0,
             arc: 0.0,
+            parts: None,
         };
         let a = blast(0x8000_5695, 7.0, 160.0, 150.0, 300.0, "Explosion");
         let b = blast(0x8000_a27b, 15.0, 300.0, 40.0, 500.0, "Bullet");
@@ -16583,6 +16890,7 @@ pub(crate) mod tests {
                     key: None,
                     detail: 0,
                     arc: 0.0,
+                    parts: None,
                 }),
                 timer: None,
                 timer_blast: None,
@@ -18376,6 +18684,7 @@ pub(crate) mod tests {
                 key: None,
                 detail: 0,
                 arc: 0.0,
+                parts: None,
             }),
             damaged_at: Some(440.0),
             damaged: false,
@@ -18814,7 +19123,10 @@ pub(crate) mod tests {
         let b = test_blast();
         assert_eq!(combat.foliage_blasts, [(at, b.radius, b.max_force)]);
         let lost = before - combat.hp;
-        let blast = 100.0 * (1.0 - 1.0 / REACH);
+        // Its distance is the average of its two rays' (0x82292778): to her
+        // leg, and from half a metre up to her head.
+        let d = Vec3::new(0.085, 0.825, -0.015).length();
+        let blast = 100.0 * (1.0 - d / REACH);
         assert!((lost - blast * 0.2).abs() < 0.01, "{lost}");
         assert!(combat.down == 0.0 && !field.player.down);
         for _ in 0..4 {

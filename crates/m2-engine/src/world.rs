@@ -4849,6 +4849,7 @@ mod tests {
             key: None,
             detail: 0,
             arc: 0.0,
+            parts: None,
         };
         crate::weapons::WeaponSpec {
             template,

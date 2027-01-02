@@ -18,6 +18,11 @@
 //!   from the blast to hardpoint 0x4C7733ED; two rays, from the blast to
 //!   hardpoint 0xA76C9842 and from 0.5 m over the blast to 0x705C4508
 //!   ([`rays`]).
+//! - With none of a person's rays clear no hit is sent: no damage, and
+//!   nothing for the stagger picker. Otherwise the average of the clear
+//!   ones, each from its start to the point aimed at, is what the hit goes
+//!   by (0x82292778): its length is the distance the damage falls off over,
+//!   its way the hit's ([`reached`]; 0x82291640, a person's case).
 //!
 //! From samples: the three hardpoints are nodes of every person model read
 //! (six checked), at rest 1.23 m up (0x4C7733ED, the chest), 0.49 m up and
@@ -84,6 +89,20 @@ pub fn share(mode: Rays, clear: &[bool]) -> f32 {
         Rays::One => n.min(1.0),
         Rays::Two => n * 0.5,
     }
+}
+
+/// What of a blast gets to a person by its `rays`, `clear` each one's
+/// result (0x82292778): the share of its damage, and the average of the
+/// clear rays, whose length is the distance and whose way is the hit's
+/// (0x82291640). `None` when none is clear: no hit at all. Not for a blast
+/// that casts none ([`Rays::None`]), which hurts whatever it finds.
+pub fn reached(rays: &[(Vec3, Vec3)], clear: &[bool]) -> Option<(f32, Vec3)> {
+    let (mut n, mut sum) = (0.0, Vec3::ZERO);
+    for (&(from, to), _) in rays.iter().zip(clear).filter(|&(_, &c)| c) {
+        n += 1.0;
+        sum += to - from;
+    }
+    (n > 0.0).then(|| (n / rays.len() as f32, sum / n))
 }
 
 /// The rays (from, to) at a body that is not a person (a vehicle) whose
@@ -201,6 +220,25 @@ mod tests {
         let one = rays(Rays::One, Vec3::ZERO, Vec3::ZERO, 0.0);
         assert_eq!(one, vec![(Vec3::ZERO, CHEST)]);
         assert!(rays(Rays::None, Vec3::ZERO, Vec3::ZERO, 0.0).is_empty());
+    }
+
+    /// The distance is the average clear ray's: for a blast on the ground,
+    /// both clear, to about 0.8 m over her feet; with one clear that one's;
+    /// with none there is no hit.
+    #[test]
+    fn a_hit_goes_by_the_average_of_the_clear_rays() {
+        let r = rays(Rays::Two, Vec3::ZERO, Vec3::X * 3.0, 0.0);
+        let (share, way) = reached(&r, &[true, true]).expect("a hit");
+        assert_eq!(share, 1.0);
+        assert!((way - Vec3::new(3.085, 0.825, -0.015)).length() < 1e-4);
+        let (share, way) = reached(&r, &[true, false]).expect("a hit");
+        assert_eq!((share, way), (0.5, r[0].1));
+        let (share, way) = reached(&r, &[false, true]).expect("a hit");
+        assert_eq!((share, way), (0.5, r[1].1 - r[1].0));
+        assert_eq!(reached(&r, &[false, false]), None);
+        let one = rays(Rays::One, Vec3::ZERO, Vec3::X * 3.0, 0.0);
+        assert_eq!(reached(&one, &[true]), Some((1.0, one[0].1)));
+        assert_eq!(reached(&one, &[false]), None);
     }
 
     #[test]

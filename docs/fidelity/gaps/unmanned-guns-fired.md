@@ -88,8 +88,8 @@ database and damage table, read for this note.
 | Heavy round 0x800056ad (boats' side guns, jeeps' .50) | damage: **not known**, it is read from the player's PC data and neither the code nor the log gives it; 0.40 of it reaches her | damage 15, 0.2 less a metre from 20 m, at least 12; her share 0.40: 6 to 4.8 health a hit. 360 data | Share: same. Damage: not compared. The log's tally (99 health by 21 rounds of all kinds, 4.7 a hit) neither proves nor rules out a difference |
 | Its gun 0x80006eb4 | rate and reach from the PC data, not known here; bursts by its hint | 450 a minute, reach 75 m. 360 data; cycle 0x822F0098 | Cycle: Recovered code, ported. Numbers not compared |
 | Soldiers' rifle rounds (key `Bullet`) | damage: not known, as above; 0.25 of it reaches her | share 0.25. `Assault Rifle (VZ)` 0x80006b64: damage 9, 0.15 less a metre from 15 m, at least 4.5: 2.25 to 1.1 health a hit. `Automatic Rifle` 0x80006b6a: damage 14, 0.25 less from 20 m, at least 7: 3.5 to 1.75. 360 data | Share: same. Damage not compared |
-| Hand grenade 0x8000a5f0 | one blast, 200 over 12 m, at 0.20: 36.0 at 1.2 m, 31.4 at 2.6 m | two blasts: its own, 160 over 5 m at 0.20, and its fragments', 200 over 12 m at 0.25. 360 data; fall-off 0x82291640 | **Differs: ours is the milder.** Not fixed: see below |
-| Boats' rocket blast 0x8000568c | did her nothing, blocked each time | 200 over 5 m, with 300 over 15 m linked. 360 data | Joined into one in the same way. Not a cause |
+| Hand grenade 0x8000a5f0 | when this was written one blast, 200 over 12 m, at 0.20: 36.0 at 1.2 m, 31.4 at 2.6 m; now two for her, as the original's | two blasts: its own, 160 over 5 m at 0.20, and its fragments', 200 over 12 m at 0.25. 360 data; fall-off 0x82291640 | **Differed, ours was the milder; fixed since**: [grenade-two-blasts.md](grenade-two-blasts.md) |
+| Boats' rocket blast 0x8000568c | did her nothing, blocked each time | 200 over 5 m, with 300 over 15 m linked. 360 data | Was joined into one in the same way, now two for her. Not a cause |
 | Soldiers' rate of fire | the gun's own rate, in bursts and pauses by its hint and the distance | both rifles 450 a minute; 0x80006b64 bursts of 0.8 s with 10.8 s between far off, 0.8 s and 1.8 s close; 0x80006b6a 0.5 s and 6 s, 3 s and 0.5 s close. 360 data; the pause doubled out of her view, 0x822F0098 | Rule: Recovered code, ported (`FireCycle`). Our numbers come from the PC data and were not compared |
 | Soldiers' reach | under 1.1 of the gun's `FireRange`, 80 m without a hint (`npc::reaches`) | the same rule (0x822C95D8); `FireRange` 70 m for 0x80006b64, 80 m for 0x80006b6a: 77 m and 88 m. 360 data | Rule: Recovered code, ported. Our numbers not compared |
 | Accuracy of soldiers on foot | wandering aim point | the same (0x822BFD90, 0x822BFCA8, 0x822BFFC0) | Recovered code, ported |
@@ -108,9 +108,10 @@ database and damage table, read for this note.
   rider's own accuracy record, which the port does not carry to the gun. It
   bears on every manned gun; AllCon050's deaths by the same round look like
   one (Inferred: the jeeps there have a gunner).
-- **Linked blasts are joined into one** (`Parts::blast`,
-  `crates/m2-engine/src/weapons.rs`): widest reach, hardest damage, the first
-  one's key. For the hand grenade she takes less than by the 360's records.
+- **Linked blasts are joined into one for everyone but her**
+  (`Blast::joined`, `crates/m2-engine/src/weapons.rs`): widest reach,
+  hardest damage, the first one's key. She has taken each for itself since
+  [grenade-two-blasts.md](grenade-two-blasts.md).
 - **Pursuit** still counts armed seats, manned or not, when it decides how to
   drive (`rider_list`, `crates/m2-alpha/src/pursuers.rs`).
 - **Which seat of a kind.** `Vehicle.Enter` takes the vehicle's first seat of

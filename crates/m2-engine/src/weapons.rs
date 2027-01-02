@@ -357,6 +357,23 @@ pub struct Blast {
     /// within half that of its facing ([`crate::blast_cover::in_arc`]); 0
     /// all round.
     pub arc: f32,
+    /// The two blasts it joins, its own first, when its explosion has an
+    /// `Explosive` of its own and links one more. The original sets each
+    /// off for itself (inferred from the wreck's two blasts, measured in
+    /// Xenia); here only the player takes them apart.
+    pub parts: Option<[BlastPart; 2]>,
+}
+
+/// One of the two blasts a [`Blast`] joins ([`Blast::parts`]): the same
+/// fields, as its own template has them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlastPart {
+    pub template: u32,
+    pub radius: f32,
+    pub damage: f32,
+    pub min_damage: f32,
+    pub key: Option<u32>,
+    pub detail: u32,
 }
 
 impl Blast {
@@ -365,6 +382,53 @@ impl Blast {
     /// ([`crate::durability::blast_damage`], from the 360 code).
     pub fn damage_at(&self, distance: f32) -> f32 {
         crate::durability::blast_damage(self.damage, self.min_damage, self.radius, distance)
+    }
+
+    /// This blast alone, as a part of one that joins it.
+    fn part(&self) -> BlastPart {
+        BlastPart {
+            template: self.template,
+            radius: self.radius,
+            damage: self.damage,
+            min_damage: self.min_damage,
+            key: self.key,
+            detail: self.detail,
+        }
+    }
+
+    /// The blasts the player takes: each of the two it joins
+    /// ([`parts`](Self::parts)), else itself.
+    pub fn apart(&self) -> Vec<BlastPart> {
+        self.parts
+            .map_or_else(|| vec![self.part()], |parts| parts.to_vec())
+    }
+
+    /// Explosion `template`, whose `DamageKey` is `key`, as one blast of
+    /// its own `Explosive` and those it links: the widest reach and hardest
+    /// heart of them, of its own kind.
+    fn joined(
+        template: u32,
+        key: Option<u32>,
+        own: Option<Self>,
+        linked: impl Iterator<Item = Self>,
+    ) -> Option<Self> {
+        let linked: Vec<Self> = linked.collect();
+        let parts = match (own, linked.as_slice()) {
+            (Some(own), [one]) => Some([own.part(), one.part()]),
+            _ => None,
+        };
+        let all: Vec<Self> = own.into_iter().chain(linked).collect();
+        let widest = all
+            .iter()
+            .copied()
+            .max_by(|a, b| a.radius.total_cmp(&b.radius))?;
+        Some(Self {
+            template,
+            damage: all.iter().map(|b| b.damage).fold(widest.damage, f32::max),
+            key: key.or(widest.key),
+            parts,
+            ..widest
+        })
     }
 }
 
@@ -1763,6 +1827,7 @@ impl Parts<'_> {
             key: self.damage_key(id),
             detail: Self::first(&self.explosive, id, name_hash("Detail")).unwrap_or(0),
             arc: f("Arc").unwrap_or(0.0),
+            parts: None,
         })
     }
 
@@ -1770,7 +1835,8 @@ impl Parts<'_> {
     /// of the explosions it links (`PhysicalLink`: C4's primary 1 m blast
     /// links its secondary; the fuel-air rocket's has none of its own),
     /// the widest reach and hardest heart of them. A simplification: the
-    /// game sets each off.
+    /// game sets each off. It keeps the two apart beside it for the player
+    /// ([`Blast::parts`]).
     fn blast(&self, id: u32) -> Option<Blast> {
         let linked = self
             .links
@@ -1778,17 +1844,7 @@ impl Parts<'_> {
             .iter()
             .filter_map(|r| self.links.word(r, LINK))
             .filter_map(|t| self.own_blast(t));
-        let all: Vec<Blast> = self.own_blast(id).into_iter().chain(linked).collect();
-        let widest = all
-            .iter()
-            .copied()
-            .max_by(|a, b| a.radius.total_cmp(&b.radius))?;
-        Some(Blast {
-            template: id,
-            damage: all.iter().map(|b| b.damage).fold(widest.damage, f32::max),
-            key: self.damage_key(id).or(widest.key),
-            ..widest
-        })
+        Blast::joined(id, self.damage_key(id), self.own_blast(id), linked)
     }
 
     fn ammo(&self, id: u32) -> Ammo {
@@ -2497,6 +2553,48 @@ mod tests {
         }
     }
 
+    /// An explosion linking its fragments keeps both blasts, each of its own
+    /// kind, and joins them as it did; one with no link, or with no
+    /// `Explosive` of its own, has no two to keep.
+    #[test]
+    fn a_linked_blast_is_kept_apart_from_its_own() {
+        let blast = |template, radius, damage, min_damage, key: &str| Blast {
+            template,
+            radius,
+            damage,
+            min_damage,
+            max_force: 250.0,
+            key: Some(name_hash(key)),
+            detail: 0,
+            arc: 0.0,
+            parts: None,
+        };
+        let main = blast(7, 5.0, 160.0, 50.0, "Explosion");
+        let frags = blast(8, 12.0, 200.0, 40.0, "Bullet");
+        let joined = |own, linked: &[Blast]| {
+            Blast::joined(7, main.key, own, linked.iter().copied()).expect("a blast")
+        };
+        let both = joined(Some(main), &[frags]);
+        assert_eq!(both.parts, Some([main.part(), frags.part()]));
+        assert_eq!(both.apart(), [main.part(), frags.part()]);
+        assert_eq!(
+            Blast {
+                parts: None,
+                ..both
+            },
+            Blast {
+                template: 7,
+                key: main.key,
+                ..frags
+            },
+            "joined as before"
+        );
+        assert_eq!(joined(Some(main), &[]), main);
+        assert_eq!(main.apart(), [main.part()]);
+        assert_eq!(joined(None, &[frags]).parts, None);
+        assert!(Blast::joined(7, None, None, std::iter::empty()).is_none());
+    }
+
     // The AMX-30: a heavy MG beside its gun; the PGZ95: its own bursting
     // gun and missiles, no machine gun.
     #[test]
@@ -2510,6 +2608,7 @@ mod tests {
             key: None,
             detail: 0,
             arc: 0.0,
+            parts: None,
         };
         let shell = Ammo {
             blast: Some(blast),
@@ -2549,6 +2648,7 @@ mod tests {
                 key: None,
                 detail: 0,
                 arc: 0.0,
+                parts: None,
             }),
             ..ammo(40.0, 40.0, (0.0, 0.0))
         };
