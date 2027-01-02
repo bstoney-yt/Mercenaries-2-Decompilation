@@ -187,6 +187,7 @@ mod subtitles;
 mod support;
 mod support_press;
 mod tank_camera_log;
+mod tank_grenade_check;
 mod tank_pad;
 mod touch;
 mod touch_break;
@@ -415,6 +416,9 @@ struct Options {
     /// `--bike-bars-check`: whether motorbikes' handlebars are drawn turning
     /// ([`bike_bars_check`]).
     bike_bars_check: bool,
+    /// `--tank-grenade-check`: what hostile soldiers throw grenades at
+    /// ([`tank_grenade_check`]).
+    tank_grenade_check: bool,
     /// `--crew-gun-check`: which guns of crewed vehicles fire at her
     /// ([`crew_gun_check`]).
     crew_gun_check: bool,
@@ -1312,6 +1316,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--soldier-round-check" => o.soldier_round_check = true,
             "--bike-bars-check" => o.bike_bars_check = true,
             "--crew-gun-check" => o.crew_gun_check = true,
+            "--tank-grenade-check" => o.tank_grenade_check = true,
             "--mounted-gun-check" => o.mounted_gun_check = true,
             "--vehicle-round-check" => o.vehicle_round_check = true,
             "--vehicle-sounds-check" => o.vehicle_sounds_check = true,
@@ -2701,6 +2706,13 @@ fn run(
             anyhow::bail!("--bike-bars-check needs the game (--install)");
         };
         let pass = bike_bars_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.tank_grenade_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--tank-grenade-check needs the game (--install)");
+        };
+        let pass = tank_grenade_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.crew_gun_check {
