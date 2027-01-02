@@ -19694,6 +19694,87 @@ mod tests {
         assert!(slow_push_ok(true, 0.6, 0.2));
     }
 
+    /// The soldier's part of `--roof-edge-check` as the game runs it, in a
+    /// world made by hand: his template has a model of its own, which is not
+    /// in yet and comes in only by the drawing's [`scene::Scene::update`]. It
+    /// passes on the platform alone, and fails with him penned in short of
+    /// the edge (he stays up there, but not for the ledge) or with another
+    /// roof 1 m under the edge (he goes on).
+    #[test]
+    fn the_roof_edge_check_wants_the_ledge_to_hold_him() {
+        use m2_math::glam::{Quat, Vec3};
+        let top = Vec3::Y * 8.0;
+        for (what, why) in [
+            ("free", None),
+            ("penned in", Some("he stayed on the platform, but")),
+            ("no drop", Some("he left the platform at [")),
+        ] {
+            let mut index = m2_engine::WorldIndex::default();
+            let info = m2_engine::world::TemplateInfo {
+                model: Some(0x501d),
+                vehicle: None,
+                engine: None,
+                person: true,
+                human: true,
+            };
+            index.template_db.by_name.insert("vz soldier".into(), info);
+            let mut world = m2_engine::World::by_hand(index).unwrap();
+            world.physics = npc::tests::ground();
+            roof_edge_check::add_platform(&mut world.physics, top);
+            let mut add = |k: u32, half: Vec3, at: Vec3| {
+                let shape = m2_engine::CollisionShape::cuboid(half);
+                let key = m2_engine::StaticKey::Entity(k);
+                world.physics.add_static(key, &shape, at, Quat::IDENTITY);
+            };
+            match what {
+                "penned in" => {
+                    for (k, way) in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z]
+                        .iter()
+                        .enumerate()
+                    {
+                        let half = Vec3::new(1.0, 2.0, 1.0) - way.abs() * 0.9;
+                        add(k as u32, half, top + way * 1.0 + Vec3::Y * 2.0);
+                    }
+                }
+                "no drop" => add(9, Vec3::new(5.0, 3.5, 10.0), Vec3::new(0.0, 3.5, 15.0)),
+                _ => {}
+            }
+            world.physics.step(1.0 / 60.0);
+            let mut backend = m2_render::NullBackend::new();
+            let scene = scene::Scene::new(&mut backend).unwrap();
+            let camera = camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+            let mut game = Game::new(scene, camera);
+            let mut her = player::Player::new(20.0, 0.0, 0.0, None);
+            her.landed = true;
+            game.scene.player = Some(her);
+            game.scene.world = Some(world);
+            // No game files here, so nothing is read: what the drawing took
+            // the request for is put in as read.
+            let mut draw = |game: &mut Game| {
+                let asked = game.scene.people.wanted.clone();
+                let at = game.focus();
+                game.scene.update(&mut backend, at)?;
+                assert!(
+                    game.scene.people.wanted.is_empty(),
+                    "the drawing takes them"
+                );
+                for (_, template) in asked {
+                    (game.scene.people).add_kind(npc::tests::kind(&template, true));
+                }
+                Ok(())
+            };
+            let told =
+                roof_edge_check::soldier_stays(&mut game, &mut draw, 1.0 / 60.0, top).unwrap();
+            match (why, told) {
+                (None, told) => assert!(told.unwrap().contains("held before a ledge"), "{what}"),
+                (Some(why), told) => {
+                    let told = told.unwrap_err();
+                    assert!(told.contains(why), "{what}: {told}");
+                }
+            }
+        }
+    }
+
     /// The use press that takes the support menu's item starts no hijack as
     /// well, though the menu is shut by the time the hijack is asked.
     #[test]

@@ -601,6 +601,18 @@ const NUDGE: f32 = 0.01;
 /// 0.0001 and `SLOWEST` is lifted to it.
 const EASE_NEAR: f32 = 2.0;
 const SLOWEST: f32 = 0.1;
+/// The steering's look for a ledge ahead ([`EdgeWatch`]): at where this
+/// many seconds at the speed asked for lead (0x822C38C8's 1.5,
+/// 0x820BB6AC, times 0x822C2908's 2, 0x820C77A4).
+const EDGE_AHEAD: f32 = EDGE_TRAVEL * 2.0;
+/// What it keeps of the heading it looked along: this many seconds' travel
+/// (0x822C38C8, 0x820BB6AC).
+const EDGE_TRAVEL: f32 = 1.5;
+/// Headed elsewhere since: the unit heading now dotted with that travel is
+/// under this, metres (0x822C38C8, 0x820D3254).
+const EDGE_TURNED: f32 = 0.9;
+/// It looks again after this long, seconds (0x822C38C8, 0x820BAF0C).
+const EDGE_AGAIN: f32 = 0.3;
 /// A person's search height on foot, metres (0x822C1520: 0x820BB6AC).
 const SEARCH_HEIGHT: f32 = 1.5;
 /// The search manager's budget (0x822E7CE0): `PATH_STEPS` steps for
@@ -2168,6 +2180,8 @@ pub struct Npc {
     in_view: bool,
     /// A patrol's look ahead for what is in its way ([`Walker`]).
     walker: Walker,
+    /// His steering's look for a ledge ahead ([`Npc::steer_to`]).
+    edge: EdgeWatch,
     since_shot: f32,
     /// Running from gunfire: where to, and for how much longer.
     flee: Option<(Vec3, f32)>,
@@ -2961,6 +2975,7 @@ impl Npc {
             fire_cycle: FireCycle::default(),
             in_view: true,
             walker: Walker::default(),
+            edge: EdgeWatch::default(),
             since_shot: f32::INFINITY,
             flee: None,
             panic_flag: None,
@@ -3048,6 +3063,7 @@ impl Npc {
         self.post_at = None;
         self.returning = false;
         self.route = Route::default();
+        self.edge = EdgeWatch::default();
         self.route_near = f32::INFINITY;
         self.route_stall = 0.0;
         self.through = false;
@@ -5239,7 +5255,9 @@ impl Npc {
             }
         }
         match self.walker.past {
-            Some(past) if (past - at).with_y(0.0).length() > 0.6 => self.steer_to(past, speed, dt),
+            Some(past) if (past - at).with_y(0.0).length() > 0.6 => {
+                self.steer_to(physics, past, speed, dt)
+            }
             _ => {
                 if self.walker.past.take().is_some() {
                     self.route = Route::default();
@@ -5262,11 +5280,18 @@ impl Npc {
     /// that every on-foot move eases (the 360 eases when its caller asks).
     /// Not ported: the "arrived" message within 3 m of the way's end
     /// (nothing here waits on it).
-    fn steer_to(&mut self, goal: Vec3, speed: f32, dt: f32) -> Vec3 {
-        fight_time::time(fight_time::STEER, || self.steer_to_untimed(goal, speed, dt))
+    ///
+    /// With no way (none found, or the search still on) he stops before a
+    /// ledge ([`EdgeWatch`]), as the 360's steer does (0x822C38C8, its bit
+    /// 0x20 set by 0x822BE240 when the mind has no path). Not ported: that
+    /// the 360 also looks with a path while something is in its way.
+    fn steer_to(&mut self, physics: &Physics, goal: Vec3, speed: f32, dt: f32) -> Vec3 {
+        fight_time::time(fight_time::STEER, || {
+            self.steer_to_untimed(physics, goal, speed, dt)
+        })
     }
 
-    fn steer_to_untimed(&mut self, goal: Vec3, speed: f32, dt: f32) -> Vec3 {
+    fn steer_to_untimed(&mut self, physics: &Physics, goal: Vec3, speed: f32, dt: f32) -> Vec3 {
         let at = self.character.position;
         let flat = |v: Vec3| v.with_y(0.0);
         let d2 = flat(goal - at).length_squared();
@@ -5305,7 +5330,26 @@ impl Npc {
         if s > 0.0001 && s < SLOWEST {
             s = SLOWEST;
         }
-        to * (s / (d + 0.01))
+        let wanted = to * (s / (d + 0.01));
+        if (self.route.way.as_ref()).is_some_and(|w| w.points.len() >= 2) {
+            self.edge = EdgeWatch::default();
+            return wanted;
+        }
+        if let Some((edge, fall)) = self.edge.look(physics, at, wanted, dt)
+            && EDGE_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200
+        {
+            eprintln!(
+                "people: {:08x} stops at {at:.1}, {:.1} m short of an edge with {fall:.1} m of fall, making for {goal:.1} ({})",
+                self.spawn.unwrap_or(u32::MAX),
+                flat(edge - at).length(),
+                if self.route.asked || self.route.pending.is_some() {
+                    "still looking for a way"
+                } else {
+                    "no way found"
+                }
+            );
+        }
+        if self.edge.held { Vec3::ZERO } else { wanted }
     }
 
     /// The step's caller after a move given up with no path held
@@ -5461,7 +5505,7 @@ impl Npc {
             Some(spot) => {
                 let d = (spot - at).with_y(0.0).length();
                 if d > MOVER_THERE {
-                    wanted = self.steer_to(spot, to_cover, dt);
+                    wanted = self.steer_to(physics, spot, to_cover, dt);
                     if d < self.cover_best - COVER_PROGRESS {
                         self.cover_best = d;
                         self.cover_stuck = 0.0;
@@ -5530,7 +5574,7 @@ impl Npc {
                 // Kept from walking there, he is done when the walk's time is.
                 InvestigateDo::Walk(_) if stays => {}
                 InvestigateDo::Walk(to) => {
-                    wanted = self.steer_to(to, self.push(1.0), dt);
+                    wanted = self.steer_to(physics, to, self.push(1.0), dt);
                 }
                 InvestigateDo::Done { callout } => {
                     eprintln!(
@@ -5756,10 +5800,10 @@ impl Npc {
                     let speed = self
                         .step_speed
                         .unwrap_or_else(|| self.push(self.ai.combat_speed));
-                    wanted = self.steer_to(target, speed, dt);
+                    wanted = self.steer_to(physics, target, speed, dt);
                 }
             } else if (dest - at).with_y(0.0).length() > MOVER_THERE {
-                wanted = self.steer_to(dest, self.push(speed), dt);
+                wanted = self.steer_to(physics, dest, self.push(speed), dt);
             }
         }
         // Within reach of her, with nothing between: the 360's
@@ -6761,7 +6805,9 @@ impl Npc {
             // first stand there; while more than 1 m from it (squared, in
             // 3D) and in the living world, they walk back to it, and stop
             // once within it again: the same test each think, no other
-            // arrival.
+            // arrival. The walk back is any move's: a path is looked for
+            // (0x822BF7A8) and steered along (0x822B1900), and dropped
+            // once he is there (0x822E23B8).
             Brain::Post { facing } => {
                 let spot = *self.post_at.get_or_insert(at);
                 let off = spot - at;
@@ -6769,9 +6815,12 @@ impl Npc {
                     && off.length_squared() > LIVING_WORLD_SLACK * LIVING_WORLD_SLACK;
                 let flat = off.with_y(0.0);
                 if self.returning && flat.length() > 0.0 {
-                    wanted = flat.normalize() * speed;
+                    sought = Some((spot, speed));
                 } else {
                     self.returning = false;
+                    if self.route.goal.is_some() {
+                        self.route = Route::default();
+                    }
                     face = Some(scan.unwrap_or(*facing));
                 }
             }
@@ -6863,15 +6912,24 @@ impl Npc {
                     if left < self.route_near - 0.1 {
                         self.route_near = left;
                         self.route_stall = 0.0;
-                    } else if !(seeks && (self.route.asked || self.route.pending.is_some())) {
+                    } else if !(seeks
+                        && (self.route.asked || self.route.pending.is_some() || self.edge.held))
+                    {
+                        // (Stopped before a ledge is not stuck.)
                         self.route_stall += dt;
                     }
                     // Getting no nearer the next point (a wall, a door, a
                     // ledge their path climbs, which the game's own
                     // vaults and climbs would take): they go on over or
                     // through it to the point (invented: the alpha has no
-                    // climbing, nor the game's navigation).
-                    if self.route_stall > ROUTE_STALL {
+                    // climbing, nor the game's navigation). Not with no way
+                    // and a ledge on the straight line: that would take
+                    // them off a roof the 360's steering keeps them on.
+                    if self.route_stall > ROUTE_STALL
+                        && !(seeks
+                            && round.is_none()
+                            && ledge_between(physics, at, point).is_some())
+                    {
                         self.through = true;
                     }
                     if self.through {
@@ -6898,7 +6956,7 @@ impl Npc {
             self.ended = true;
         }
         if let Some((place, pace)) = sought {
-            wanted = self.steer_to(place, pace, dt);
+            wanted = self.steer_to(physics, place, pace, dt);
         }
         if let Some((node, speed)) = leg {
             wanted = self.walk_leg(physics, rng, node, speed, dt);
@@ -7091,6 +7149,64 @@ pub struct Route {
     pending: Option<Box<m2_engine::path_search::Pending>>,
 }
 
+/// The ledge on the straight line from someone's feet at `from` to `to`,
+/// if there is one ([`m2_engine::path_search::ledge`], 0x822E46B0): where
+/// it is and how far the floor falls there, metres.
+fn ledge_between(physics: &Physics, from: Vec3, to: Vec3) -> Option<(Vec3, f32)> {
+    let hints = |_: m2_engine::StaticKey| Vec::new();
+    let mut world = OnFoot {
+        physics,
+        hints: &hints,
+    };
+    m2_engine::path_search::ledge(&mut world, from, to).map(|(o, _, fall)| (o.point, fall))
+}
+
+/// The steering's own look for a ledge ahead of someone who holds no way.
+///
+/// From the 360 code (0x822C38C8, which calls 0x822C2908): the ledge test
+/// of the path search (0x822E46B0: where the line leaves the box of the
+/// body underfoot, a floor more than
+/// [`LEDGE_FALL`](m2_engine::path_search::LEDGE_FALL) lower) is made from
+/// them to [`EDGE_AHEAD`] s on at the speed asked for, every [`EDGE_AGAIN`]
+/// s. A ledge found asks no speed of them until the next look, or until
+/// they head elsewhere ([`EDGE_TURNED`]).
+///
+/// Ours on purpose, both so that nobody creeps over the edge: the 360 lets
+/// the one think that looks move, and passes the look over when its frame
+/// has spent its time for minds (+0x7F0's 4, 0x822F8270); here the look
+/// that finds a ledge stops them at once, and none is passed over. Turning
+/// makes ours look again while they walk too, not only once stopped.
+#[derive(Clone, Copy, Debug, Default)]
+struct EdgeWatch {
+    /// Seconds to the next look.
+    wait: f32,
+    /// Stopped before a ledge.
+    held: bool,
+    /// The travel last looked along, [`EDGE_TRAVEL`] s of it.
+    along: Vec3,
+}
+
+impl EdgeWatch {
+    /// A tick of someone at `at` asked to go at `wanted`: sets
+    /// [`held`](Self::held). The ledge and its fall when they stop for it
+    /// now.
+    fn look(&mut self, physics: &Physics, at: Vec3, wanted: Vec3, dt: f32) -> Option<(Vec3, f32)> {
+        self.wait -= dt;
+        let turned = wanted.normalize_or_zero().dot(self.along) < EDGE_TURNED;
+        if self.wait > 0.0 && !turned {
+            return None;
+        }
+        self.wait = EDGE_AGAIN;
+        self.along = wanted * EDGE_TRAVEL;
+        let found = ledge_between(physics, at, at + wanted * EDGE_AHEAD);
+        let was = std::mem::replace(&mut self.held, found.is_some());
+        found.filter(|_| !was)
+    }
+}
+
+/// How many stops before a ledge have been logged (the first 200).
+static EDGE_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// A patrol's look along its leg for what is in its way, as the 360's
 /// on-foot mover keeps it (0x822E2770 on the list 0x822C1390 made).
 ///
@@ -7101,9 +7217,10 @@ pub struct Route {
 /// asks for a way past it: to the point on the list 1.6 m beyond the
 /// furthest of what a 0.8 m wide, 1.5 m high box swept 8 m on along the
 /// list meets (0x822E2DF8, 0x822E38F0), by the path search
-/// (0x822E64A8), whose way 0x822BF1C0 splices into the list. Nothing in
-/// it keeps him off a drop; the search's ledge check does
-/// ([`m2_engine::path_search::Pending::begin_on_foot`]).
+/// (0x822E64A8), whose way 0x822BF1C0 splices into the list. What keeps
+/// him off a drop is the search's ledge check
+/// ([`m2_engine::path_search::Pending::begin_on_foot`]) and, with no path
+/// held or something in the way, the steering's ([`EdgeWatch`]).
 ///
 /// Stand-ins: the sweep's box is the search's (his width, 1.25 m high,
 /// 0x822E6FD8's), toward the point [`m2_engine::path_search::lookahead`]
@@ -12302,16 +12419,19 @@ impl People {
                 _ => ", no way found",
             };
         }
+        if n.edge.held {
+            how += ", held before a ledge";
+        }
         if n.landed && !n.character.grounded {
             how += ", in the air";
         }
         Some((n.character.position, how))
     }
 
-    /// Whether the person of spawn `entity` is stopped before a ledge:
-    /// nobody is yet, their steering doesn't look for one.
-    pub fn held_before_ledge(&self, _entity: u32) -> bool {
-        false
+    /// Whether the person of spawn `entity`, alive, is stopped before a
+    /// ledge ([`EdgeWatch`]).
+    pub fn held_before_ledge(&self, entity: u32) -> bool {
+        self.one(entity).is_some_and(|n| n.edge.held)
     }
 
     /// Where the person of spawn `entity` was last put.
@@ -12346,6 +12466,7 @@ impl People {
             n.flee = None;
             n.ended = false;
             n.route = Route::default();
+            n.edge = EdgeWatch::default();
             n.route_near = f32::INFINITY;
             n.route_stall = 0.0;
             n.through = false;
@@ -18916,6 +19037,177 @@ pub(crate) mod tests {
         on
     }
 
+    /// A roof `top` metres up, 10 m square about the origin, a body of its
+    /// own (no terrain); with `stairs`, steps of 0.25 m lead down from its
+    /// +z edge.
+    fn roof(top: f32, stairs: bool) -> Physics {
+        let mut physics = ground();
+        let (mut v, mut t) = (Vec::new(), Vec::new());
+        let mut quad = |a: (f32, f32), b: (f32, f32)| {
+            let n = v.len() as u32;
+            let at = |x: f32, (y, z): (f32, f32)| Vec3::new(x, y, z);
+            v.extend([at(-5.0, a), at(5.0, a), at(5.0, b), at(-5.0, b)]);
+            t.extend([[n, n + 1, n + 2], [n, n + 2, n + 3]]);
+        };
+        quad((top, -5.0), (top, 5.0));
+        quad((0.0, -5.0), (top, -5.0));
+        let steps = if stairs { (top / 0.25) as usize } else { 0 };
+        let (mut y, mut z) = (top, 5.0);
+        for _ in 0..steps {
+            quad((y, z), (y - 0.25, z));
+            y -= 0.25;
+            quad((y, z), (y, z + 0.5));
+            z += 0.5;
+        }
+        quad((y, z), (0.0, z));
+        let shape = CollisionShape::mesh(&v, &t).unwrap();
+        physics.add_static(StaticKey::Object(9), &shape, Vec3::ZERO, Quat::IDENTITY);
+        physics.step(1.0 / 60.0);
+        physics
+    }
+
+    /// A soldier set down on the middle of a roof `top` metres up.
+    fn set_down_on(top: f32, brain: Brain) -> People {
+        let mut n = Npc::new(0, &rig(), Vec3::Y * top, 0.0, brain, Some(0xb52ee));
+        n.landed = true;
+        let mut people = People::default();
+        people.npcs.push(n);
+        people
+    }
+
+    /// Sent to `to`, as an outpost's script sends one for its flag.
+    fn sent(to: Vec3) -> Brain {
+        Brain::Route {
+            route: vec![to],
+            next: 0,
+        }
+    }
+
+    /// Plays `seconds`, she far off: how low he got.
+    fn lowest(people: &mut People, physics: &mut Physics, seconds: f32) -> f32 {
+        let far = Vec3::new(50.0, 0.0, -50.0);
+        let mut low = f32::INFINITY;
+        for _ in 0..(seconds * 60.0) as usize {
+            people.update(physics, &[], far, None, 1.0 / 60.0);
+            low = low.min(people.npcs[0].character.position.y);
+        }
+        low
+    }
+
+    const BELOW: Vec3 = Vec3::new(0.0, 0.0, 30.0);
+
+    // 0x822C38C8: with no way down, he stops before the edge, and stays
+    // stopped for longer than someone stuck waits to glide to the goal.
+    #[test]
+    fn one_sent_off_a_roof_with_no_way_down_stays_on_it() {
+        for top in [2.5, 5.0, 8.0] {
+            let mut physics = roof(top, false);
+            let mut people = set_down_on(top, sent(BELOW));
+            let low = lowest(&mut people, &mut physics, 10.0);
+            let n = &people.npcs[0];
+            assert!(low > top - 0.1, "{top} m: got down to {low}");
+            assert!(n.route.pending.is_none() && n.route.way.is_none());
+            assert!(n.alive && n.edge.held && !n.through);
+            assert!(matches!(n.brain, Brain::Route { .. }), "still sent");
+        }
+    }
+
+    // Set down right at the edge he does not take the first step.
+    #[test]
+    fn one_set_down_at_the_edge_does_not_step_off_it() {
+        let mut physics = roof(5.0, false);
+        let mut people = set_down_on(5.0, sent(BELOW));
+        people.npcs[0].character.position.z = 4.9;
+        assert!(lowest(&mut people, &mut physics, 5.0) > 4.9);
+        let z = people.npcs[0].character.position.z;
+        assert!((z - 4.9).abs() < 0.05, "{z}");
+    }
+
+    // Nor does he go while the search is still on (here never served).
+    #[test]
+    fn one_whose_way_is_still_looked_for_waits_at_the_edge() {
+        let physics = roof(5.0, false);
+        let mut people = set_down_on(5.0, sent(BELOW));
+        let n = &mut people.npcs[0];
+        let mut rng = Rng::default();
+        for _ in 0..60 * 10 {
+            n.update(&physics, &mut rng, None, 1.0 / 60.0);
+        }
+        assert!(n.route.asked);
+        let y = n.character.position.y;
+        assert!(y > 4.9 && n.edge.held, "{y}");
+    }
+
+    // Stopped by something else on a roof, far from its edge, he does not
+    // glide through it and the air to the goal.
+    #[test]
+    fn one_stuck_on_a_roof_does_not_glide_off_it() {
+        let mut physics = ground();
+        let slab = CollisionShape::cuboid(Vec3::new(40.0, 0.5, 40.0));
+        physics.add_static(
+            StaticKey::Object(9),
+            &slab,
+            Vec3::new(0.0, 4.5, 0.0),
+            Quat::IDENTITY,
+        );
+        // A pen all round him.
+        let wall = CollisionShape::cuboid(Vec3::new(2.0, 2.0, 0.1));
+        for k in 0..4 {
+            let turn = Quat::from_rotation_y(k as f32 * std::f32::consts::FRAC_PI_2);
+            let at = turn * Vec3::new(0.0, 7.0, 1.9);
+            physics.add_static(StaticKey::Object(10 + k), &wall, at, turn);
+        }
+        physics.step(1.0 / 60.0);
+        let mut people = set_down_on(5.0, sent(Vec3::new(0.0, 0.0, 60.0)));
+        let low = lowest(&mut people, &mut physics, 10.0);
+        let n = &people.npcs[0];
+        assert!(low > 4.9 && !n.through, "{low}, {}", n.character.position);
+        assert!(n.character.position.z < 2.0, "{}", n.character.position);
+    }
+
+    // 0x822B1BD0: the walk back to a post is steered too.
+    #[test]
+    fn one_whose_post_is_below_the_roof_does_not_walk_off_to_it() {
+        let mut physics = roof(5.0, false);
+        let mut people = set_down_on(5.0, Brain::Post { facing: 0.0 });
+        people.npcs[0].living_world = true;
+        people.npcs[0].post_at = Some(Vec3::new(0.0, 0.0, 9.0));
+        let low = lowest(&mut people, &mut physics, 10.0);
+        assert!(people.npcs[0].returning);
+        assert!(low > 4.9, "got down to {low}");
+    }
+
+    // On flat ground, pushed off his post, he walks back to within a metre
+    // of it, twice from different sides, and keeps no old way.
+    #[test]
+    fn one_pushed_off_his_post_on_flat_ground_walks_back() {
+        let mut physics = ground();
+        let mut people = set_down_on(0.0, Brain::Post { facing: 0.0 });
+        people.npcs[0].living_world = true;
+        people.npcs[0].post_at = Some(Vec3::ZERO);
+        for from in [Vec3::new(3.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -3.0)] {
+            people.npcs[0].character.position = from;
+            lowest(&mut people, &mut physics, 5.0);
+            let n = &people.npcs[0];
+            let off = n.character.position.length();
+            assert!((0.5..1.05).contains(&off), "{from}: {off} m off");
+            assert!(!n.returning && n.route.goal.is_none());
+        }
+    }
+
+    // Ways down that are no ledge: a fall of less than 2 m, and stairs.
+    #[test]
+    fn a_low_step_and_stairs_are_still_walked_down() {
+        for (top, stairs) in [(0.5, false), (1.5, false), (1.9, false), (5.0, true)] {
+            let mut physics = roof(top, stairs);
+            let mut people = set_down_on(top, sent(BELOW));
+            lowest(&mut people, &mut physics, 12.0);
+            let n = &people.npcs[0];
+            let left = (n.character.position - BELOW).length();
+            assert!(n.alive && left < 2.0, "{top} {stairs}: {left} m short");
+        }
+    }
+
     /// Where she is below him, the roof between them.
     const STREET: Vec3 = Vec3::new(0.0, 1.2, -30.0);
 
@@ -19800,7 +20092,7 @@ pub(crate) mod tests {
         for x in [-1.0, 1.0] {
             let post = Brain::Post { facing: 0.0 };
             let mut n = Npc::new(0, &rig(), Vec3::new(x, 0.0, 0.0), 0.0, post, Some(1));
-            n.steer_to(Vec3::new(x, 0.0, 14.0), 3.0, 1.0 / 60.0);
+            n.steer_to(&physics, Vec3::new(x, 0.0, 14.0), 3.0, 1.0 / 60.0);
             assert!(n.route.asked);
             people.npcs.push(n);
         }

@@ -46,10 +46,11 @@ alert without a sighting.
 - **Ledges (recovered code).** The investigate walk (0x822B49C8) has no ledge
   check of its own. People's path search has one (set in 0x822BEA78), but when
   no way is found the mover heads straight for the goal (0x822D19C8,
-  0x822BF1C0). As far as read, one who investigates could walk off an edge.
+  0x822BF1C0). The steering under it then tests for a ledge itself and stops
+  him (0x822C38C8; corrected 2027-01-01, see [roof-edges.md](roof-edges.md)).
 
-So the original can send him to look, and it is **not established** that it
-would not have here.
+So the original can send him to look, but would probably have stopped him at
+the edge (inferred).
 
 ## What the port does now (inferred)
 
@@ -101,7 +102,8 @@ The -10 and the turning are the original's. These are assumed:
   for this, nor for the rest of an attitude to her.
 - Armed people investigate at attitudes above -10 while their faction pursues
   her.
-- The walk has no ledge check. At -10 or below a VIP can still walk off.
+- At -10 or below a VIP still goes to look. Since 2027-01-01 that walk stops
+  before a ledge ([roof-edges.md](roof-edges.md)).
 
 ## Play check (not done)
 

@@ -2863,13 +2863,17 @@ impl Hijacks {
         let facing = p.facing;
         let local = at.inverse().transform_point3(place);
         eprintln!(
-            "boarding: her exit clips end at local {:.2?}",
-            local.to_array()
+            "boarding: her exit clips end at local {:.2?}, the clip's own height {:.2}",
+            local.to_array(),
+            at.inverse().transform_point3(end).y
         );
         // Where she stands is kept unless it is not clear (0x822A2648 asks
-        // 0x8229A8D8, which also fails her standing on a vehicle all round:
-        // a tank's exit clips leave her on its hull); then the clear point
-        // search's first place she fits (0x822A13D0, 0x8239F440). Here
+        // 0x8229A8D8); then the clear point search's first place she fits
+        // (0x822A13D0, 0x8239F440). On the vehicle itself is not clear
+        // either in ours. The 360 does not ask that here (0x822A2998 passes
+        // on its callers' zero, from 0x822A5D04, 0x822A5D44 and 0x8229BC28)
+        // and leaves her on the hull: not done, the height a tank's clip
+        // ends at is not measured (docs/fidelity/gaps/roof-edges.md). Here
         // "on the vehicle" is its body under her feet
         // ([`crate::game::on_vehicle`]) and "fits" is a clear
         // ray from the vehicle's middle at chest height; with none, she
